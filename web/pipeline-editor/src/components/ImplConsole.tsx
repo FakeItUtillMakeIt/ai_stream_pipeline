@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo, waitState } from '../api/client';
 import { PipelineDoc, getPath, setPath, Overrides, TemplateDef, detectOverrides } from '../types';
+import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
 import { RULE_SCHEMA } from '../schema/ruleSchema';
 import {
   ALERT_CATEGORIES, RULE_META, categoryLabel,
@@ -103,14 +104,17 @@ function applyOverrides(base: PipelineDoc, ov: Overrides, e: { url: string; push
 // 用新 id 克隆：替换 id + 各 URL 里出现的旧 id
 function reId(doc: PipelineDoc, newId: string, oldId: string): PipelineDoc {
   const d = clone(doc); d.id = newId;
-  if (!oldId) return d;
-  const rep = (s: string) => s.split(oldId).join(newId);
-  for (const n of d.graph.nodes) {
-    for (const k of ['url', 'output_url', 'play_url']) {
-      if (typeof (n.params as any)[k] === 'string') (n.params as any)[k] = rep((n.params as any)[k]);
+  if (oldId) {
+    const rep = (s: string) => s.split(oldId).join(newId);
+    for (const n of d.graph.nodes) {
+      for (const k of ['url', 'output_url', 'play_url']) {
+        if (typeof (n.params as any)[k] === 'string') (n.params as any)[k] = rep((n.params as any)[k]);
+      }
     }
   }
-  return d;
+  // 模板里的推流地址不一定含旧 id；必须按新实例名生成独立 stream key，
+  // 否则所有实例都会推到同一个 RTMP/HLS 地址，预览只剩最后一路。
+  return ensureInstanceSinkUrls(d, newId);
 }
 
 // 相对时间
@@ -282,7 +286,13 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
       return;
     }
     let doc = applyOverrides(edit.draft, edit.ov, { ...edit, url: finalUrl });
-    if (edit.mode === 'new') doc = reId(doc, edit.name.trim(), edit.origId);
+    if (edit.mode === 'new') {
+      doc = reId(doc, edit.name.trim(), edit.origId);
+    } else {
+      // 已有多路实例可能是旧版本创建的，共用同一 stream key；
+      // 重新保存时按当前实例名修正，保存一次即可迁移。
+      doc = ensureInstanceSinkUrls(doc, edit.name.trim());
+    }
     const r = await api.build(settings, doc, edit.mode === 'edit');
     if (r.ok) { await api.saveConfig(settings, doc); await api.start(settings, doc.id); setEdit(null); applyList(true); }
     else setErr('保存/重建失败: ' + JSON.stringify(r.json));
@@ -620,7 +630,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
               {edit.mode === 'new' && (
                 <div className="impl-field"><label>实例名称(管道 id)</label>
                   <input type="text" value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} />
-                  <div className="impl-hint">基于模板「{edit.origId}」实例化，推流/播放地址里的实例名自动替换</div></div>
+                  <div className="impl-hint">基于模板「{edit.origId}」实例化，推流/播放地址会自动使用实例名，避免多路串流</div></div>
               )}
               {edit.ov.source_url && (
                 <div className="impl-field"><label>{edit.ov.source_url.label || '拉流地址'}</label>
