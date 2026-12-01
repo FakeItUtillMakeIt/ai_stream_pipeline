@@ -174,7 +174,7 @@
 
 ## GET /metrics — Prometheus 指标
 
-返回 `text/plain` Prometheus 格式：各节点处理量/丢包/延迟/FPS + 系统 GPU 显存/GPU 利用率/进程内存/CPU/管道数 + 推理调度目标/实际 FPS。
+返回 `text/plain` Prometheus 格式：各节点处理量/丢包/延迟/FPS + 系统 GPU 显存/GPU 利用率/进程内存/CPU/管道数 + 推理调度目标/实际 FPS + 共享批量推理 worker 指标（`ai_stream_batch_worker_frames_total`、`ai_stream_batch_worker_batches_total`、`ai_stream_batch_worker_avg_batch`、`ai_stream_batch_worker_avg_wait_ms`、`ai_stream_batch_worker_avg_infer_ms`）。worker 指标只在同一组 `HELP/TYPE` 下输出一次，多个 worker 以 `model` 标签区分；未启用合批时只保留空指标元数据。
 
 ## GET /api/v1/metrics — 全量 JSON 指标
 
@@ -206,6 +206,15 @@
         "target_fps": 0, "actual_fps": 24.8, "skip_fps": 0,
         "latency_ms": 12.4, "infer_count": 100, "skip_count": 0
       }
+    ],
+    "batch_workers": [
+      {
+        "label": "models/yolov8n/yolov8n.engine#1a2b3c4d",
+        "model_path": "models/yolov8n/yolov8n.engine",
+        "max_batch": 8, "wait_ms": 25, "queue_depth": 0,
+        "batches": 12, "frames": 34,
+        "avg_batch": 2.83, "avg_wait_ms": 3.2, "avg_infer_ms": 11.7
+      }
     ]
   }
 }
@@ -214,6 +223,11 @@
 `target_fps=0` 表示不限制（单路低负载保持原行为）；多路或 GPU/内存压力升高时，
 调度器会按优先级和运行路数下发目标 FPS，检测节点按帧时间戳门控推理，
 跳过的帧复用最近一次检测结果并继续输出，因此 draw/sink 帧率不下降。
+
+`inference.batch_workers` 为共享批量推理 worker 快照，未启用合批时为空数组。
+`label` 由模型路径和配置哈希组成，用于 Prometheus series 区分；`avg_batch`
+为每批平均帧数，`avg_wait_ms` 为请求平均排队等待（按请求统计），`avg_infer_ms`
+为每批平均推理耗时，`queue_depth` 为当前排队请求数。
 
 `gpu_util_percent=-1` 表示当前平台不可读。Jetson 走 sysfs，x86 优先动态加载 NVML，不依赖硬链接。
 
@@ -224,12 +238,17 @@
 | `AI_STREAM_MAX_PIPELINES` | `16` | 容量准入的最大并行路数；`<=0` 关闭路数限制 |
 | `AI_STREAM_MIN_FREE_GPU_MB` | `0` | 启动新管道要求的最小 GPU 空闲显存；`0` 默认关闭，GPU 部署建议设为 `512` |
 | `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，目前覆盖 detection_infer）；会串行推理并关闭 CUDA Graph |
+| `AI_STREAM_BATCH_INFERENCE` | `0` | 设为 `1` 时所有检测节点默认开启跨路合批推理；节点 `detector_config.batch_inference` 配置优先 |
+| `AI_STREAM_BATCH_MAX` | `8` | 合批最大帧数，限制在 `1..32`；节点默认 `max_batch=8` |
+| `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批最大等待毫秒数；缺失、非法或负数时回退 `25` |
 | `AI_STREAM_GPU_LOAD_PATH` | 空 | 覆盖 Jetson GPU 负载 sysfs 路径 |
 
 单节点也可在 `detector_config.inference` 中配置：
 `{"enabled":true,"min_fps":2,"max_fps":0,"priority":1}`，其中 `max_fps=0`
 表示单路低负载不限制、多路/高负载时按 15 FPS 自动上限。`detector_config.share_model`
-可对单个节点开启共享模型池。
+可对单个节点开启共享模型池。`detector_config.batch_inference`（默认 `false`）
+开启跨路合批：同模型多路共享一个引擎并按 batch 推理，默认最大 batch 为 `8`、
+凑批等待 `25ms`，可通过上述环境变量覆盖。
 
 ## POST /api/v1/metrics — 单管道节点指标
 

@@ -5,6 +5,7 @@
 #include "ai_stream/core/alert_store.h"
 #include "ai_stream/core/alert_catalog.h"
 #include "ai_stream/hal/backend_diagnostics.h"
+#include "src/nodes/infer/shared_batch_worker_pool.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 #include <nlohmann/json.hpp>
 #include <chrono>
@@ -1796,7 +1797,9 @@ void ApiServer::handleMetricsPrometheus(const httplib::Request& /*req*/, httplib
         mc.setTotalPipelines(static_cast<int>(pipelines_.size()));
     }
 
-    res.set_content(mc.formatPrometheus(), "text/plain; charset=utf-8");
+    std::string body = mc.formatPrometheus();
+    body += nodes::SharedBatchWorkerPool::instance().formatPrometheus();
+    res.set_content(body, "text/plain; charset=utf-8");
 }
 
 void ApiServer::handleMetricsJson(const httplib::Request& /*req*/, httplib::Response& res) {
@@ -1812,7 +1815,17 @@ void ApiServer::handleMetricsJson(const httplib::Request& /*req*/, httplib::Resp
         mc.setTotalPipelines(static_cast<int>(pipelines_.size()));
     }
 
-    res.set_content(mc.formatJson(), "application/json");
+    const std::string payload = mc.formatJson();
+    try {
+        json j = json::parse(payload);
+        j["inference"]["batch_workers"] =
+            nodes::SharedBatchWorkerPool::instance().snapshot();
+        res.set_content(j.dump(2), "application/json");
+    } catch (const std::exception& e) {
+        // 理论上 formatJson 始终合法；解析失败时退回原始指标，避免接口整体 500。
+        LOG_ERROR_FMT("[Metrics] attach batch workers failed: {}", e.what());
+        res.set_content(payload, "application/json");
+    }
 }
 
 void ApiServer::handleMetricsPipeline(const httplib::Request& req, httplib::Response& res) {

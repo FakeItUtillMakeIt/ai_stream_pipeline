@@ -89,6 +89,12 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       'detector_config.nms_threshold': { type: 'number', label: 'NMS阈值', default: 0.4, min: 0, max: 1, step: 0.05 },
       'detector_config.input_size': { type: 'json', label: '输入尺寸', default: { width: 640, height: 640 } },
       'detector_config.batch_size': { type: 'int', label: 'batch', default: 1, min: 1 },
+      'detector_config.batch_inference': {
+        type: 'bool',
+        label: '跨路合批推理',
+        default: false,
+        hint: '同模型多路共享一个引擎并按 batch 推理；默认 max_batch=8、等待 25ms',
+      },
       'detector_config.model_class_names': { type: 'stringList', label: '类别名(顺序=通道)', hint: '顺序须与模型导出一致' },
       'detector_config.model_role': { type: 'string', label: '模型角色', hint: 'person_behavior_det / scene_det / boundary_det' },
       'detector_config.model_categories': { type: 'stringList', label: '支持场景类别', hint: 'ITEM_PERSON_BEHAVIOR / ITEM_SCENE_RECOGNITION / ITEM_RELATION_RECOGNITION / ITEM_ACTION_RECOGNITION' },

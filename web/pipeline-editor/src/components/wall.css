@@ -134,6 +134,19 @@
 .wall-infer-row > b { color: #cfeaff; font-weight: 400; white-space: nowrap; }
 .wall-infer-row > i { grid-column: 1 / 2; font-style: normal; color: #7fb8df; font-size: 9px; }
 .wall-infer-row > .wall-progress { grid-column: 1 / 3; height: 3px; }
+.wall-infer-sub {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(42, 154, 255, .16);
+  font-size: 9px;
+  letter-spacing: 1px;
+  color: var(--wall-muted);
+}
+.wall-batch-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; font-size: 10px; color: var(--wall-muted); }
+.wall-batch-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #cfeaff; }
+.wall-batch-row > b { color: var(--wall-cyan); font-weight: 400; white-space: nowrap; }
+.wall-batch-row > i { grid-column: 1 / 2; font-style: normal; color: #7fb8df; font-size: 9px; }
+.wall-batch-row > .wall-progress { grid-column: 1 / 3; height: 3px; }
 
 .wall-center {
   min-width: 0;

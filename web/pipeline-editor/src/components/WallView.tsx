@@ -37,8 +37,22 @@ interface InferNode {
   priority?: number;
 }
 
+interface BatchWorker {
+  label?: string;
+  model_path?: string;
+  max_batch?: number;
+  wait_ms?: number;
+  queue_depth?: number;
+  batches?: number;
+  frames?: number;
+  avg_batch?: number;
+  avg_wait_ms?: number;
+  avg_infer_ms?: number;
+}
+
 interface InferenceState {
   nodes?: InferNode[];
+  batch_workers?: BatchWorker[];
   active_nodes?: number;
   load?: number;
   gpu_util_percent?: number;
@@ -84,6 +98,11 @@ function alertTitle(a: AlertItem): string {
 
 function alertSnap(a: AlertItem): string {
   return a.snapshot || a.alert?.snapshot_path || '';
+}
+
+function modelBasename(path?: string): string {
+  const p = String(path || '');
+  return p.split(/[\\/]/).filter(Boolean).pop() || 'model';
 }
 
 export default function WallView({ settings, onBack }: Props) {
@@ -167,6 +186,10 @@ export default function WallView({ settings, onBack }: Props) {
   const deviceModel = system.device_model || '—';
   const inferNodes = useMemo(
     () => (Array.isArray(inference.nodes) ? inference.nodes : []),
+    [inference],
+  );
+  const batchWorkers = useMemo(
+    () => (Array.isArray(inference.batch_workers) ? inference.batch_workers : []),
     [inference],
   );
   const inferByPipeline = useMemo(() => {
@@ -280,7 +303,11 @@ export default function WallView({ settings, onBack }: Props) {
           <section className="wall-panel wall-infer">
             <div className="wall-panel-head">
               <span>推理调度</span>
-              <em>{inferNodes.length ? `${inferNodes.length} NODES` : 'OFF'}</em>
+              <em>
+                {inferNodes.length === 0 && batchWorkers.length === 0
+                  ? 'OFF'
+                  : `${inferNodes.length} NODES${batchWorkers.length ? ` · ${batchWorkers.length} BATCH` : ''}`}
+              </em>
             </div>
             <div className="wall-infer-list">
               {inferNodes.map((n) => {
@@ -299,6 +326,21 @@ export default function WallView({ settings, onBack }: Props) {
                 );
               })}
               {inferNodes.length === 0 && <div className="wall-empty">暂无调度节点</div>}
+              <div className="wall-infer-sub">跨路合批</div>
+              {batchWorkers.map((w, i) => {
+                const depth = Number(w.queue_depth || 0);
+                const maxBatch = Number(w.max_batch || 0);
+                const queueRatio = maxBatch > 0 ? Math.min(100, (depth / maxBatch) * 100) : 0;
+                return (
+                  <div className="wall-batch-row" key={w.label || w.model_path || i} title={w.model_path || ''}>
+                    <span>{modelBasename(w.model_path)}</span>
+                    <b>batch {Number(w.avg_batch || 0).toFixed(2)}</b>
+                    <i>推理 {Number(w.avg_infer_ms || 0).toFixed(1)} ms · 队列 {depth}</i>
+                    <div className="wall-progress"><i style={{ width: `${queueRatio}%` }} /></div>
+                  </div>
+                );
+              })}
+              {batchWorkers.length === 0 && <div className="wall-empty">未启用</div>}
             </div>
           </section>
         </aside>
