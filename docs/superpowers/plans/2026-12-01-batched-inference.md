@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - 同一 worker 的 key 必须包含：模型路径、input size、precision、device_id、backend、input_nv12、类别名、置信度阈值。
-- 默认 `max_batch=8`，`batch_wait_ms=25`；环境变量 `AI_STREAM_BATCH_MAX`、`AI_STREAM_BATCH_WAIT_MS` 可覆盖，`AI_STREAM_BATCH_MAX` 限制在 `1..32`。
+- 默认 `max_batch=8`，`batch_wait_ms=25`；环境变量 `AI_STREAM_BATCH_MAX`、`AI_STREAM_BATCH_WAIT_MS` 可覆盖，`AI_STREAM_BATCH_MAX` 限制在 `1..32`，`AI_STREAM_BATCH_WAIT_MS` 限制在 `0..200` 且必须小于 submit 超时。
 - 开启方式：环境变量 `AI_STREAM_BATCH_INFERENCE=1` 或节点 `detector_config.batch_inference=true`；节点显式配置优先于环境变量。
 - batched worker 内只允许一个推理线程；不同模型可以有不同 worker 并行。
 - 节点必须保持逐帧输出；推理合批不能降低 draw/sink 输出帧率。
@@ -254,6 +254,7 @@ Expected: 编译失败，提示 pool header 不存在。
 实现要求：
 
 - pool 只保存 `std::weak_ptr<SharedBatchWorker>`；节点对象持有 `shared_ptr` lease，最后一个 lease 释放后 worker 自动析构。
+- `AI_STREAM_BATCH_MAX` 覆盖 spec 并 clamp `1..32`；`AI_STREAM_BATCH_WAIT_MS` 覆盖等待并 clamp `0..200`。
 - `acquire` 在 pool mutex 内查表；命中且未过期直接返回。
 - 未命中时创建 `DetectionInferNode` 作为执行器：
   - `setName("batch_worker")`。
@@ -337,6 +338,13 @@ TEST_F(InferenceSchedulerTest, BatchedNodesIgnoreFairShareButHonorExplicitMax) {
     scheduler().tick(2000, 100, 8000, 10, 100, 16);
     snap = scheduler().snapshot();
     EXPECT_DOUBLE_EQ(findNode(snap, "p3", "c").value("target_fps", -1.0), 10.0);
+
+    // 混合部署：batched 节点不能把非 batched 的公平分配分母抬高。
+    scheduler().registerNode("p4", "d", 2, 15, 1, false);
+    scheduler().registerNode("p5", "e", 2, 15, 1, false);
+    scheduler().tick(3000, 100, 8000, 10, 100, 16);
+    snap = scheduler().snapshot();
+    EXPECT_DOUBLE_EQ(findNode(snap, "p4", "d").value("target_fps", -1.0), 10.606601717798211);
 }
 ```
 
@@ -415,7 +423,7 @@ Expected: 编译失败，`registerNode` 没有第 6 个参数 / `setBatchWorkerF
 - `onStartup`：
   - 若 `batch_worker_` 已存在（stop/start 场景）直接复用。
   - 否则 batched 时构造 `SharedBatchWorkerSpec` 并 `pool.acquire`。
-  - 成功则 `batch_worker_` 保存；失败则记录错误、关闭 batched、调用 `initEngine(model_path_)` 回退。
+  - 成功则 `batch_worker_` 保存；失败则记录错误、关闭 batched，并调用 `loadModel(model_path_)` 重新走完整文件检查/本地引擎路径；模型缺失必须返回 false，不能静默 mock。
   - 调用 `scheduler.registerNode(..., batch_worker_ != nullptr)`。
 - `flushBatch`：
   - 有 `batch_worker_` 时用 `batch_worker_->submit(run_frames)` 替代 `processBatch(run_frames)`。
@@ -430,6 +438,7 @@ Expected: 编译失败，`registerNode` 没有第 6 个参数 / `setBatchWorkerF
 
 - `registerNode` 增加 `batched` 参数并写入 NodeState。
 - `tick` 对 `st.batched` 分支直接设置 target 后 `continue`，但仍更新 measured fps。
+- `tick` 的 `nodes_per_pipeline`、`pipeline_count`、`siblings` 只统计非 batched 节点，避免 batched 节点污染非 batched 的公平分配。
 - `snapshot` 增加 `"batched"`。
 
 - [ ] **Step 5: 运行调度测试与节点测试**

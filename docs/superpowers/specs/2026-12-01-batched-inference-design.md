@@ -82,8 +82,8 @@ DetectionInferNode (pipeline A)
 默认参数：
 
 - `AI_STREAM_BATCH_INFERENCE=1`：全局开启。
-- `AI_STREAM_BATCH_MAX=8`：单个 worker 的最大 batch。
-- `AI_STREAM_BATCH_WAIT_MS=25`：从第一个请求到达开始的最长等待时间。
+- `AI_STREAM_BATCH_MAX=8`：单个 worker 的最大 batch，限制 `1..32`。
+- `AI_STREAM_BATCH_WAIT_MS=25`：从第一个请求到达开始的最长等待时间，限制 `0..200`，必须小于 submit 超时。
 
 规则：
 
@@ -134,7 +134,7 @@ DetectionInferNode (pipeline A)
 
 ## 7. 失败与降级
 
-- worker 创建失败或模型不支持动态 batch：记录错误，节点回退到本地单节点引擎，保持原有单路行为。
+- worker 创建失败或模型不支持动态 batch：记录错误，节点关闭 batched 后重新走完整 `loadModel` 本地路径；模型文件缺失必须失败，不能静默进入 mock。
 - worker 初始化时读取 TensorRT optimization profile 的最大 batch：
   - 实际可用 batch 取 `min(AI_STREAM_BATCH_MAX, profile_max)`；
   - 小于 2 时视为不支持合批，回退本地引擎；

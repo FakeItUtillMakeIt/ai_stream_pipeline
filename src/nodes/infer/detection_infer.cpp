@@ -167,10 +167,12 @@ bool DetectionInferNode::onStartup() {
                          model_path_);
         } else {
             // 后端不支持合批/worker 创建失败：回退本地单节点引擎。
+            // 必须走 loadModel 重新做文件存在性检查；直接 initEngine 会让
+            // 缺失模型在 AUTO 后端下静默进入 mock，管道看似启动成功。
             LOG_ERROR_FMT("[DetectionInfer] Failed to acquire shared batch worker for {}, "
                           "falling back to local engine", model_path_);
             batch_inference_enabled_ = false;
-            if (!initEngine(model_path_)) {
+            if (!loadModel(model_path_)) {
                 LOG_ERROR_FMT("[DetectionInfer] Local fallback failed for model: {}",
                               model_path_);
                 return false;

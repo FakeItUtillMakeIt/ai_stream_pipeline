@@ -97,6 +97,17 @@ TEST_F(InferenceSchedulerTest, BatchedNodesIgnoreFairShareButHonorExplicitMax) {
     scheduler().tick(3000, 100, 8000, 95, 100, 16);
     snap = scheduler().snapshot();
     EXPECT_DOUBLE_EQ(findNode(snap, "p3", "c").value("target_fps", -1.0), 10.0);
+
+    // 混合部署：batched 节点不能把非 batched 的公平分配分母抬高。
+    // 低负载下只有 p4/p5 两个非 batched pipeline，target = 15/sqrt(2)。
+    scheduler().registerNode("p4", "d", 2, 15, 1, false);
+    scheduler().registerNode("p5", "e", 2, 15, 1, false);
+    scheduler().tick(4000, 100, 8000, 10, 100, 16);
+    snap = scheduler().snapshot();
+    EXPECT_DOUBLE_EQ(findNode(snap, "p4", "d").value("target_fps", -1.0),
+                     10.606601717798211);
+    EXPECT_DOUBLE_EQ(findNode(snap, "p5", "e").value("target_fps", -1.0),
+                     10.606601717798211);
 }
 
 TEST_F(InferenceSchedulerTest, HighGpuLoadReducesTargetImmediately) {

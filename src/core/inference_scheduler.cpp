@@ -127,7 +127,11 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
     else if (load_ < 0.55) constrained_ = false;
 
     std::unordered_map<std::string, int> nodes_per_pipeline;
-    for (const auto& [key, _] : nodes_) nodes_per_pipeline[key.pipeline]++;
+    for (const auto& [key, st] : nodes_) {
+        // batched 节点由共享 worker 限流，不参与非 batched 的公平分配；
+        // 统计时排除它们，避免抬高 pipeline/sibling 分母拉低其他节点。
+        if (!st.batched) nodes_per_pipeline[key.pipeline]++;
+    }
     const int pipeline_count = static_cast<int>(nodes_per_pipeline.size());
     // 同一 pipeline 的多个检测模型不算“多路”，否则单路双模型会被默认降频。
     const bool constrained = pipeline_count > 1 || constrained_;

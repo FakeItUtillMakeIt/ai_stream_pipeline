@@ -33,7 +33,8 @@ struct SharedBatchWorkerSpec {
     std::string key() const;
 };
 
-// 读取 AI_STREAM_BATCH_WAIT_MS（毫秒）；缺失、非法或负数时返回默认 25ms。
+// 读取 AI_STREAM_BATCH_WAIT_MS（毫秒）；缺失、非法或负数时返回默认 25ms，
+// 合法值限制在 0..200，避免超过 submit 超时导致每批都失败。
 int sharedBatchWaitMsFromEnv();
 
 // 读取 AI_STREAM_BATCH_MAX（存在时覆盖 spec 值），并限制在 1..32。

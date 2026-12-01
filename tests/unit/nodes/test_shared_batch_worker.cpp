@@ -518,6 +518,19 @@ TEST(SharedBatchWorkerPoolTest, EnvOverridesWaitAndClampsMaxBatch) {
         EXPECT_EQ(sharedBatchWaitMsFromEnv(), 0);
     }
     {
+        ScopedEnv wait("AI_STREAM_BATCH_WAIT_MS", "200");
+        EXPECT_EQ(sharedBatchWaitMsFromEnv(), 200);
+    }
+    {
+        // 必须小于 submit 超时：超过上限的配置 clamp 到 200，而不是透传。
+        ScopedEnv wait("AI_STREAM_BATCH_WAIT_MS", "999");
+        EXPECT_EQ(sharedBatchWaitMsFromEnv(), 200);
+    }
+    {
+        ScopedEnv wait("AI_STREAM_BATCH_WAIT_MS", "999999");
+        EXPECT_EQ(sharedBatchWaitMsFromEnv(), 200);
+    }
+    {
         ScopedEnv wait("AI_STREAM_BATCH_WAIT_MS", "-3");
         EXPECT_EQ(sharedBatchWaitMsFromEnv(), 25);
     }

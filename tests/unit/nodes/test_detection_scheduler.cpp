@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -465,4 +467,56 @@ TEST_F(DetectionSchedulerTest, BatchedWorkerLeaseSurvivesPipelineRestart) {
 
     infer->stop();
     collect->stop();
+}
+
+TEST_F(DetectionSchedulerTest, BatchedMissingModelFailsStartupInsteadOfMock) {
+    // batched 客户端 configure 阶段只记录路径；worker acquire 失败后的本地
+    // 回退必须重新做文件检查，不能借 AUTO 后端把缺失模型静默降级为 mock。
+    const std::string missing =
+        testing::TempDir() + "/batched_missing_model_for_startup.engine";
+    std::remove(missing.c_str());
+
+    auto infer = std::make_shared<DetectionInferNode>();
+    nlohmann::json params = {
+        {"detector_config", {
+            {"batch_size", 8},
+            {"batch_inference", true},
+            {"model_path", missing}
+        }}
+    };
+
+    infer->setName("infer_batch_missing");
+    ASSERT_TRUE(infer->configure("infer_batch_missing", params));
+    EXPECT_FALSE(infer->start());
+    EXPECT_FALSE(infer->isRunning());
+
+    std::remove(missing.c_str());
+}
+
+TEST_F(DetectionSchedulerTest, BatchedExistingModelStillFallsBackToMockWhenUnsupported) {
+    // 旧行为保留：文件存在但 AUTO 后端无法加载（如 CPU 构建）时允许 mock；
+    // 这与“模型路径不存在必须启动失败”是两个不同分支。
+    const std::string path =
+        testing::TempDir() + "/batched_mock_fallback_model.engine";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << "not a real engine";
+    }
+
+    auto infer = std::make_shared<DetectionInferNode>();
+    nlohmann::json params = {
+        {"detector_config", {
+            {"batch_size", 8},
+            {"batch_inference", true},
+            {"model_path", path}
+        }}
+    };
+
+    infer->setName("infer_batch_mock_fallback");
+    ASSERT_TRUE(infer->configure("infer_batch_mock_fallback", params));
+    EXPECT_TRUE(infer->start());
+    EXPECT_TRUE(infer->isRunning());
+    infer->stop();
+
+    std::remove(path.c_str());
 }

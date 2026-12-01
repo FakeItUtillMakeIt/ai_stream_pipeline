@@ -240,7 +240,7 @@
 | `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，目前覆盖 detection_infer）；会串行推理并关闭 CUDA Graph |
 | `AI_STREAM_BATCH_INFERENCE` | `0` | 设为 `1` 时所有检测节点默认开启跨路合批推理；节点 `detector_config.batch_inference` 配置优先 |
 | `AI_STREAM_BATCH_MAX` | `8` | 合批最大帧数，限制在 `1..32`；节点默认 `max_batch=8` |
-| `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批最大等待毫秒数；缺失、非法或负数时回退 `25` |
+| `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批最大等待毫秒数；缺失/非法回退 `25`，并限制在 `0..200`，必须明显小于 submit 超时 |
 | `AI_STREAM_GPU_LOAD_PATH` | 空 | 覆盖 Jetson GPU 负载 sysfs 路径 |
 
 单节点也可在 `detector_config.inference` 中配置：

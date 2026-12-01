@@ -20,6 +20,7 @@ namespace {
 
 // 与计划默认值保持一致：拿到首个请求后最多再等 25ms 凑批。
 constexpr int kDefaultBatchWaitMs = 25;
+constexpr int kMaxBatchWaitMs = 200;
 constexpr int kMaxSharedBatchCap = 32;
 constexpr int kMinSharedBatch = 2;
 
@@ -63,7 +64,8 @@ int sharedBatchWaitMsFromEnv() {
     if (!readEnvInt("AI_STREAM_BATCH_WAIT_MS", value) || value < 0) {
         return kDefaultBatchWaitMs;
     }
-    return value;
+    // 必须明显小于 submit 的 5s 超时；稀疏单路最多等 200ms 凑批。
+    return std::min(value, kMaxBatchWaitMs);
 }
 
 int resolveSharedBatchMax(int spec_max_batch) {
