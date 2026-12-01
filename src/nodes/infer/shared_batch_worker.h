@@ -44,6 +44,7 @@ public:
         std::vector<std::shared_ptr<core::VideoFramePacket>> frames);
 
     nlohmann::json snapshot() const;
+    // 只返回样本行，不包含 # HELP/# TYPE；元数据由 SharedBatchWorkerPool 统一输出。
     std::string formatPrometheus() const;
 
 private:

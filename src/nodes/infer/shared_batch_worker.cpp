@@ -151,31 +151,23 @@ std::string SharedBatchWorker::formatPrometheus() const {
     const auto snap = snapshot();
     const std::string labels = "{model=\"" + escapePromLabel(snap.value("label", std::string())) + "\"}";
 
+    // 只输出样本行。同名指标的 HELP/TYPE 由 SharedBatchWorkerPool 统一输出一次，
+    // 多个 worker 各自输出会造成重复元数据，Prometheus 解析失败。
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2);
 
-    oss << "# HELP ai_stream_batch_worker_frames_total Total frames processed by batch worker\n";
-    oss << "# TYPE ai_stream_batch_worker_frames_total counter\n";
     oss << "ai_stream_batch_worker_frames_total" << labels << " "
         << snap.value("frames", 0ULL) << "\n";
 
-    oss << "# HELP ai_stream_batch_worker_batches_total Total batches processed by batch worker\n";
-    oss << "# TYPE ai_stream_batch_worker_batches_total counter\n";
     oss << "ai_stream_batch_worker_batches_total" << labels << " "
         << snap.value("batches", 0ULL) << "\n";
 
-    oss << "# HELP ai_stream_batch_worker_avg_batch Average frames per batch\n";
-    oss << "# TYPE ai_stream_batch_worker_avg_batch gauge\n";
     oss << "ai_stream_batch_worker_avg_batch" << labels << " "
         << snap.value("avg_batch", 0.0) << "\n";
 
-    oss << "# HELP ai_stream_batch_worker_avg_wait_ms Average request wait before batching (ms)\n";
-    oss << "# TYPE ai_stream_batch_worker_avg_wait_ms gauge\n";
     oss << "ai_stream_batch_worker_avg_wait_ms" << labels << " "
         << snap.value("avg_wait_ms", 0.0) << "\n";
 
-    oss << "# HELP ai_stream_batch_worker_avg_infer_ms Average batch inference time (ms)\n";
-    oss << "# TYPE ai_stream_batch_worker_avg_infer_ms gauge\n";
     oss << "ai_stream_batch_worker_avg_infer_ms" << labels << " "
         << snap.value("avg_infer_ms", 0.0) << "\n";
 

@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -321,6 +322,10 @@ TEST(SharedBatchWorkerTest, PrometheusUsesModelLabel) {
     const std::string text = worker.formatPrometheus();
     const std::string label = "model=\"yolov8n\"";
 
+    // worker 只输出样本行；HELP/TYPE 元数据由 pool 统一输出一次，
+    // 否则多 worker 汇总后会出现重复的 HELP/TYPE，导致 Prometheus scrape 失败。
+    EXPECT_EQ(text.find("# HELP"), std::string::npos);
+    EXPECT_EQ(text.find("# TYPE"), std::string::npos);
     EXPECT_NE(text.find("ai_stream_batch_worker_frames_total{" + label + "} 2"),
               std::string::npos);
     EXPECT_NE(text.find("ai_stream_batch_worker_batches_total{" + label + "} 1"),
@@ -331,4 +336,15 @@ TEST(SharedBatchWorkerTest, PrometheusUsesModelLabel) {
               std::string::npos);
     EXPECT_NE(text.find("ai_stream_batch_worker_avg_infer_ms{" + label + "}"),
               std::string::npos);
+
+    // 只有 5 条样本行，且每行都以指标名开头。
+    size_t lines = 0;
+    std::istringstream stream(text);
+    std::string line;
+    while (std::getline(stream, line)) {
+        ASSERT_FALSE(line.empty());
+        EXPECT_EQ(line.rfind("ai_stream_batch_worker_", 0), 0u) << line;
+        ++lines;
+    }
+    EXPECT_EQ(lines, 5u);
 }
