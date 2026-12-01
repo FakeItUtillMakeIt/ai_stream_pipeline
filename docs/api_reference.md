@@ -209,7 +209,7 @@
     ],
     "batch_workers": [
       {
-        "label": "models/yolov8n/yolov8n.engine#1a2b3c4d",
+        "label": "models/yolov8n/yolov8n.engine#1a2b3c4d5e6f7788",
         "model_path": "models/yolov8n/yolov8n.engine",
         "max_batch": 8, "wait_ms": 25, "queue_depth": 0,
         "batches": 12, "frames": 34,
