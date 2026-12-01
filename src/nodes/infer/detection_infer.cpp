@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 
 #ifdef WITH_TENSORRT
 #include <NvInfer.h>
@@ -126,6 +127,10 @@ void DetectionInferNode::setBatchWorkerForTest(std::shared_ptr<SharedBatchWorker
     batch_worker_ = std::move(worker);
 }
 
+void DetectionInferNode::setBatchProcessFailureForTest(bool fail) {
+    force_batch_process_failure_for_test_ = fail;
+}
+
 int DetectionInferNode::getMaxSupportedBatchSize() const {
     if (!engine_) {
         return 1;
@@ -136,7 +141,9 @@ int DetectionInferNode::getMaxSupportedBatchSize() const {
 std::vector<std::shared_ptr<core::InferenceResultPacket>>
 DetectionInferNode::processBatchForShared(
     const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
-    return processBatch(frames);
+    // 共享 worker 路径必须把推理失败抛出去，否则 worker 会把空 detections
+    // 当成功返回，客户端用空结果覆盖 last_detections_，缓存复用不可达。
+    return processBatch(frames, /*propagate_failure=*/true);
 }
 
 bool DetectionInferNode::onStartup() {
@@ -386,7 +393,8 @@ void DetectionInferNode::flushBatch() {
 // 多 batch 推理核心 - 双流 + Pinned Memory
 // ============================================================
 std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::processBatch(
-    const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+    const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames,
+    bool propagate_failure) {
 
     int actual_batch = static_cast<int>(frames.size());
     std::vector<std::shared_ptr<core::InferenceResultPacket>> results;
@@ -400,6 +408,20 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
         result->source_frame = frames[b];
         result->frame_id = frames[b]->frame_id;
         results.push_back(result);
+    }
+
+    // 本地路径保持“记录并返回空结果”；共享路径抛给 worker，让整批失败。
+    const auto batchFailure = [&](const std::string& message)
+        -> std::vector<std::shared_ptr<core::InferenceResultPacket>> {
+        if (propagate_failure) {
+            throw std::runtime_error(message);
+        }
+        return results;
+    };
+
+    if (force_batch_process_failure_for_test_.exchange(false)) {
+        LOG_ERROR_FMT("[DetectionInfer] Forced batch inference failure (test)");
+        return batchFailure("forced batch inference failure (test)");
     }
 
     if (!engine_) {
@@ -478,7 +500,7 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
 
         if (valid_batch == 0) {
             LOG_WARN_FMT("[DetectionInfer] No valid frames in batch");
-            return results;
+            return batchFailure("no valid frames in batch");
         }
 
 
@@ -489,7 +511,8 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
             nvinfer1::Dims4 input_dims(valid_batch, 3, input_height_, input_width_);
             if (!raw_context->setInputShape(input_name_.c_str(), input_dims)) {
                 LOG_ERROR_FMT("[DetectionInfer] setInputShape failed for batch={}", valid_batch);
-                return results;
+                return batchFailure("setInputShape failed for batch=" +
+                                    std::to_string(valid_batch));
             }
         }
 #endif
@@ -578,14 +601,16 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
                 LOG_WARN_FMT("[DetectionInfer] CUDA Graph execution failed, fallback to normal");
                 if (!engine_->inferAsync(compute_stream_)) {
                     LOG_ERROR_FMT("[DetectionInfer] inferAsync failed for batch={}", valid_batch);
-                    return results;
+                    return batchFailure("inferAsync failed for batch=" +
+                                        std::to_string(valid_batch));
                 }
                 engine_->synchronize(compute_stream_);
             }
         } else {
             if (!engine_->inferAsync(compute_stream_)) {
                 LOG_ERROR_FMT("[DetectionInfer] inferAsync failed for batch={}", valid_batch);
-                return results;
+                return batchFailure("inferAsync failed for batch=" +
+                                    std::to_string(valid_batch));
             }
             engine_->synchronize(compute_stream_);
         }
@@ -742,6 +767,10 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
                         continue;
                     }
                     LOG_WARN_FMT("[DetectionInfer] NV12 infer failed for frame {}", b);
+                    if (propagate_failure) {
+                        return batchFailure("NV12 infer failed for frame " +
+                                            std::to_string(b));
+                    }
                     continue;
                 }
             }
@@ -772,7 +801,8 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
             engine_->setInputTensor(input_name_, dst);
             if (!engine_->infer()) {
                 LOG_ERROR_FMT("[DetectionInfer] Host engine infer failed for frame {}", b);
-                return results;
+                return batchFailure("host engine infer failed for frame " +
+                                    std::to_string(b));
             }
 
             const int64_t n = *static_cast<const int64_t*>(engine_->getOutputTensor(num_dets_name_));
@@ -801,7 +831,7 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
 
         if (slot == 0) {
             LOG_WARN_FMT("[DetectionInfer] No valid frames in batch (host path)");
-            return results;
+            return batchFailure("no valid frames in batch (host path)");
         }
 
         // 复用成员 h_* 缓冲供 postprocessBatch 消费
@@ -829,6 +859,10 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
 #endif // 主机引擎路径结束
 
     } catch (const std::exception& e) {
+        if (propagate_failure) {
+            // 保留原始异常类型/消息，让 SharedBatchWorker 失败整批请求。
+            throw;
+        }
         LOG_ERROR_FMT("[DetectionInfer] Batch inference exception: {}", e.what());
     }
 

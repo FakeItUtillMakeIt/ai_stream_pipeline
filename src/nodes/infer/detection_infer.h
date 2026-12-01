@@ -100,6 +100,9 @@ public:
 
     // 测试注入：跳过 pool.acquire，直接使用给定 worker。
     void setBatchWorkerForTest(std::shared_ptr<SharedBatchWorker> worker);
+    // 测试注入：让下一次批推理走显式失败路径，验证共享路径向上抛异常、
+    // 本地路径仍返回空结果。
+    void setBatchProcessFailureForTest(bool fail);
 
     void setDetectorType(DetectorType type) override { detector_type_ = type; }
     DetectorType getDetectorType() const override { return detector_type_; }
@@ -163,8 +166,11 @@ private:
     void flushBatch();
     bool initEngine(const std::string& engine_path);
 
+    // propagate_failure=true 时（shared worker 路径）把内部推理异常/显式失败
+    // 转成异常抛给 SharedBatchWorker；false 时保持本地路径“记录并返回空结果”。
     std::vector<std::shared_ptr<core::InferenceResultPacket>> processBatch(
-        const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames);
+        const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames,
+        bool propagate_failure = false);
 
     // GPU 预处理
     void preprocessBatchGpu(const std::vector<void*>& d_ptrs, const std::vector<size_t>& pitches,
@@ -258,6 +264,7 @@ private:
     // batched 模式：模型延迟到共享 worker 中加载，本节点只持有 worker lease。
     std::string model_path_;
     std::shared_ptr<SharedBatchWorker> batch_worker_;
+    std::atomic<bool> force_batch_process_failure_for_test_{false};
     // worker 的 batch 上限由 AI_STREAM_BATCH_MAX 覆盖；节点本地 batch 固定 1。
     static constexpr int kDefaultSharedBatchSize = 8;
 

@@ -340,22 +340,58 @@ TEST_F(DetectionSchedulerTest, BatchFailureReusesCachedDetections) {
     collect->stop();
 }
 
+TEST_F(DetectionSchedulerTest, SharedBatchProcessFailurePropagatesThroughWorker) {
+    auto executor = std::make_shared<DetectionInferNode>();
+    executor->setBatchProcessFailureForTest(true);
+
+    SharedBatchWorker worker("propagate", 8, 0,
+        [executor](const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+            return executor->processBatchForShared(frames);
+        });
+
+    // 共享路径内部显式失败必须抛给 worker，而不是返回空 detections 冒充成功。
+    EXPECT_THROW(worker.submit({makeFrame(1, 1000)}), std::runtime_error);
+}
+
+TEST_F(DetectionSchedulerTest, LocalBatchProcessFailureStillReturnsEmptyResults) {
+    auto infer = std::make_shared<DetectionInferNode>();
+    auto collect = std::make_shared<CollectNode>();
+    nlohmann::json params = {{"queue", {{"capacity", 64}}}};
+
+    infer->setName("infer_local_fail");
+    ASSERT_TRUE(infer->configure("infer_local_fail", params));
+    infer->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(infer->start());
+
+    infer->setBatchProcessFailureForTest(true);
+    infer->pushData(makeFrame(1, 1000));
+    ASSERT_TRUE(waitUntil([&] { return collect->size() >= 1; }));
+
+    // 非共享路径保持原行为：记录错误并返回空结果，不抛到节点线程。
+    auto result = std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->at(0));
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->detections.empty());
+    EXPECT_FALSE(result->inference_skipped);
+
+    infer->stop();
+    collect->stop();
+}
+
 TEST_F(DetectionSchedulerTest, BatchedClientSubmitsSingleFramePerRequest) {
     std::mutex mu;
-    int calls = 0;
-    int max_batch_seen = 0;
+    std::vector<size_t> submit_sizes;
     auto fake = std::make_shared<SharedBatchWorker>("fake_single", 8, 1,
         [&](const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
             std::lock_guard<std::mutex> lock(mu);
-            ++calls;
-            max_batch_seen = std::max(max_batch_seen, static_cast<int>(frames.size()));
+            submit_sizes.push_back(frames.size());
             return echoInference(frames);
         });
 
     auto infer = std::make_shared<DetectionInferNode>();
     auto collect = std::make_shared<CollectNode>();
     nlohmann::json params = {
-        {"queue", {{"capacity", 64}}},
+        {"queue", {{"capacity", 64}, {"drop_policy", "block"}, {"push_timeout_ms", 2000}}},
         {"detector_config", {
             {"batch_size", 8},
             {"batch_inference", true}
@@ -369,16 +405,17 @@ TEST_F(DetectionSchedulerTest, BatchedClientSubmitsSingleFramePerRequest) {
     ASSERT_TRUE(collect->start());
     ASSERT_TRUE(infer->start());
 
-    // 即使配置 batch_size=8，batched 客户端每个请求也只能提交 1 帧。
+    // 连续快速 push，不逐帧等待。若本地 batch 没有被强制为 1，
+    // 节点会把 8 帧合成一个请求，下面的断言必须失败。
     for (int i = 0; i < 8; ++i) {
         infer->pushData(makeFrame(i, 1000 + i * 40));
-        ASSERT_TRUE(waitUntil([&] { return collect->size() >= static_cast<size_t>(i + 1); }));
     }
+    ASSERT_TRUE(waitUntil([&] { return collect->size() >= 8; }));
 
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        EXPECT_EQ(calls, 8);
-        EXPECT_EQ(max_batch_seen, 1);
+    std::lock_guard<std::mutex> lock(mu);
+    ASSERT_GE(submit_sizes.size(), 8u);
+    for (size_t frames_per_submit : submit_sizes) {
+        EXPECT_EQ(frames_per_submit, 1u);
     }
 
     infer->stop();
