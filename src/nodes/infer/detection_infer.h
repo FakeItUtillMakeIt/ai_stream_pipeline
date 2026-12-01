@@ -91,6 +91,13 @@ public:
     void setClassNames(const std::vector<std::string>& names) override { class_names_ = names; }
     std::vector<std::string> getClassNames() const override;
 
+    // 跨流水线共享批量推理接口（由 SharedBatchWorkerPool 使用）。
+    // 本任务只提供接口；batched 模式的 loadModel/onStartup/flushBatch 接入在 Task 3。
+    void setBatchInferenceEnabled(bool enabled);
+    int getMaxSupportedBatchSize() const;
+    std::vector<std::shared_ptr<core::InferenceResultPacket>> processBatchForShared(
+        const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames);
+
     void setDetectorType(DetectorType type) override { detector_type_ = type; }
     DetectorType getDetectorType() const override { return detector_type_; }
 
@@ -241,6 +248,7 @@ private:
     std::atomic<bool> cuda_graph_enabled_{false};
     bool cuda_graph_ready_ = false;
     bool input_nv12_ = false;   // NV12 直通：直接把帧 NV12 喂给 NV12 输入模型
+    std::atomic<bool> batch_inference_enabled_{false};
 
     // 常量
     static constexpr int MAX_DETS = 200;

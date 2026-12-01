@@ -4,13 +4,17 @@
 #include <gtest/gtest.h>
 
 #include "infer/shared_batch_worker.h"
+#include "infer/shared_batch_worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -58,6 +62,46 @@ bool waitUntil(const std::function<bool()>& pred, int timeout_ms = 3000) {
     }
     return pred();
 }
+
+size_t countOccurrences(const std::string& haystack, const std::string& needle) {
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+// 临时设置环境变量，析构时恢复原值，避免污染同进程内其他测试。
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        const char* old = std::getenv(name);
+        if (old) {
+            had_value_ = true;
+            old_value_ = old;
+        }
+        if (value) {
+            ::setenv(name_.c_str(), value, 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+
+    ~ScopedEnv() {
+        if (had_value_) {
+            ::setenv(name_.c_str(), old_value_.c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+
+private:
+    std::string name_;
+    std::string old_value_;
+    bool had_value_ = false;
+};
 
 // 让所有线程在同一时刻提交，避免线程启动抖动导致偶发只看到 1 个请求。
 class StartGate {
@@ -347,4 +391,157 @@ TEST(SharedBatchWorkerTest, PrometheusUsesModelLabel) {
         ++lines;
     }
     EXPECT_EQ(lines, 5u);
+}
+
+// ============================================================
+// SharedBatchWorkerPool
+// ============================================================
+
+TEST(SharedBatchWorkerPoolTest, SameSpecSharesKeyAndDifferentSpecDoesNot) {
+    SharedBatchWorkerSpec a;
+    a.model_path = "/models/a.engine";
+    a.input_width = 640;
+    a.input_height = 640;
+    a.max_batch = 8;
+    a.class_names = {"person", "helmet"};
+
+    SharedBatchWorkerSpec b = a;
+    EXPECT_EQ(a.key(), b.key());
+
+    b.precision = "fp32";
+    EXPECT_NE(a.key(), b.key());
+
+    b = a;
+    b.class_names = {"person"};
+    EXPECT_NE(a.key(), b.key());
+
+    b = a;
+    b.input_nv12 = true;
+    EXPECT_NE(a.key(), b.key());
+
+    b = a;
+    b.confidence = 0.4f;
+    EXPECT_NE(a.key(), b.key());
+}
+
+TEST(SharedBatchWorkerPoolTest, KeyCoversEverySpecField) {
+    SharedBatchWorkerSpec base;
+    base.model_path = "/models/a.engine";
+    base.precision = "fp16";
+    base.input_width = 640;
+    base.input_height = 640;
+    base.device_id = 0;
+    base.max_batch = 8;
+    base.backend = 1;
+    base.input_nv12 = false;
+    base.class_names = {"person", "helmet"};
+    base.confidence = 0.25f;
+
+    const std::string expected = base.key();
+    const auto changed = [&](auto mutate) {
+        SharedBatchWorkerSpec spec = base;
+        mutate(spec);
+        return spec.key() != expected;
+    };
+
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.model_path = "/models/b.engine"; }));
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.precision = "fp32"; }));
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.input_width = 1280; }));
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.input_height = 1280; }));
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.device_id = 1; }));
+    // max_batch 不进入 key：同模型不同批次上限仍复用同一份引擎，实际批次在 acquire 内收敛。
+    EXPECT_FALSE(changed([](SharedBatchWorkerSpec& s) { s.max_batch = 4; }));
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.backend = 2; }));
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.input_nv12 = true; }));
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.class_names.push_back("vest"); }));
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.confidence = 0.5f; }));
+}
+
+TEST(SharedBatchWorkerPoolTest, PrometheusMetadataEmittedOnceWithoutWorkers) {
+    auto& pool = SharedBatchWorkerPool::instance();
+    pool.reset();
+
+    const nlohmann::json snapshot = pool.snapshot();
+    ASSERT_TRUE(snapshot.is_array());
+    EXPECT_TRUE(snapshot.empty());
+
+    const std::string text = pool.formatPrometheus();
+    for (const char* metric : {
+             "ai_stream_batch_worker_frames_total",
+             "ai_stream_batch_worker_batches_total",
+             "ai_stream_batch_worker_avg_batch",
+             "ai_stream_batch_worker_avg_wait_ms",
+             "ai_stream_batch_worker_avg_infer_ms",
+         }) {
+        const std::string name(metric);
+        EXPECT_EQ(countOccurrences(text, "# HELP " + name + " "), 1u) << name;
+        EXPECT_EQ(countOccurrences(text, "# TYPE " + name + " "), 1u) << name;
+    }
+}
+
+TEST(SharedBatchWorkerPoolTest, AcquireReturnsNullWhenBackendCannotBatch) {
+    auto& pool = SharedBatchWorkerPool::instance();
+    pool.reset();
+
+    // 有效路径 + AUTO 后端：CPU 构建会落到 mock 模式，最大 batch 为 1，
+    // acquire 必须返回 nullptr，且失败结果不能进入 pool 缓存。
+    const std::string path = testing::TempDir() + "/shared_batch_pool_probe.engine";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << "not a real engine";
+    }
+
+    SharedBatchWorkerSpec spec;
+    spec.model_path = path;
+    spec.max_batch = 8;
+    spec.backend = 0;  // hal::DetectionBackend::AUTO
+
+    EXPECT_EQ(pool.acquire(spec), nullptr);
+    EXPECT_EQ(pool.acquire(spec), nullptr);
+    EXPECT_TRUE(pool.snapshot().empty());
+
+    std::remove(path.c_str());
+    pool.reset();
+}
+
+TEST(SharedBatchWorkerPoolTest, EnvOverridesWaitAndClampsMaxBatch) {
+    {
+        ScopedEnv wait("AI_STREAM_BATCH_WAIT_MS", nullptr);
+        EXPECT_EQ(sharedBatchWaitMsFromEnv(), 25);
+    }
+    {
+        ScopedEnv wait("AI_STREAM_BATCH_WAIT_MS", "5");
+        EXPECT_EQ(sharedBatchWaitMsFromEnv(), 5);
+    }
+    {
+        ScopedEnv wait("AI_STREAM_BATCH_WAIT_MS", "0");
+        EXPECT_EQ(sharedBatchWaitMsFromEnv(), 0);
+    }
+    {
+        ScopedEnv wait("AI_STREAM_BATCH_WAIT_MS", "-3");
+        EXPECT_EQ(sharedBatchWaitMsFromEnv(), 25);
+    }
+    {
+        ScopedEnv wait("AI_STREAM_BATCH_WAIT_MS", "not-a-number");
+        EXPECT_EQ(sharedBatchWaitMsFromEnv(), 25);
+    }
+
+    {
+        ScopedEnv max("AI_STREAM_BATCH_MAX", nullptr);
+        EXPECT_EQ(resolveSharedBatchMax(8), 8);
+        EXPECT_EQ(resolveSharedBatchMax(0), 1);
+        EXPECT_EQ(resolveSharedBatchMax(100), 32);
+    }
+    {
+        ScopedEnv max("AI_STREAM_BATCH_MAX", "16");
+        EXPECT_EQ(resolveSharedBatchMax(4), 16);
+    }
+    {
+        ScopedEnv max("AI_STREAM_BATCH_MAX", "64");
+        EXPECT_EQ(resolveSharedBatchMax(8), 32);
+    }
+    {
+        ScopedEnv max("AI_STREAM_BATCH_MAX", "0");
+        EXPECT_EQ(resolveSharedBatchMax(8), 1);
+    }
 }

@@ -124,6 +124,47 @@ int TensorrtDetectionEngine::getMaxBatchSize() const {
     return max_batch_size_;
 }
 
+int TensorrtDetectionEngine::getMaxSupportedBatchSize() const {
+    auto* engine = static_cast<nvinfer1::ICudaEngine*>(core_.engine());
+    if (!engine) {
+        return 1;
+    }
+
+    std::string input_name = input_name_;
+    if (input_name.empty()) {
+        for (const auto& meta : core_.tensors()) {
+            if (meta.is_input) {
+                input_name = meta.name;
+                break;
+            }
+        }
+    }
+    if (input_name.empty()) {
+        return 1;
+    }
+
+    // 动态 batch 引擎以 optimization profile 的 kMAX 为准；多个 profile
+    // 时取覆盖 batch 最大的那个。静态引擎没有 profile，回退静态 shape。
+    const int profiles = engine->getNbOptimizationProfiles();
+    if (profiles > 0) {
+        int max_batch = 0;
+        for (int i = 0; i < profiles; ++i) {
+            const auto dims = engine->getProfileShape(
+                input_name.c_str(), i, nvinfer1::OptProfileSelector::kMAX);
+            if (dims.nbDims > 0 && dims.d[0] > max_batch) {
+                max_batch = static_cast<int>(dims.d[0]);
+            }
+        }
+        return max_batch > 0 ? max_batch : 1;
+    }
+
+    const auto dims = engine->getTensorShape(input_name.c_str());
+    if (dims.nbDims > 0 && dims.d[0] > 0) {
+        return static_cast<int>(dims.d[0]);
+    }
+    return 1;
+}
+
 bool TensorrtDetectionEngine::isAvailable() const {
 #ifdef WITH_CUDA
     int device_count = 0;

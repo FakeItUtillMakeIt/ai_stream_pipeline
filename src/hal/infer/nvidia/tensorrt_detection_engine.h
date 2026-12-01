@@ -46,6 +46,7 @@ public:
     std::vector<std::string> getOutputNames() const override;
     std::pair<int, int> getInputSize() const override;
     int getMaxBatchSize() const override;
+    int getMaxSupportedBatchSize() const override;
     std::string getBackendName() const override { return "TensorRT (NVIDIA)"; }
     bool isAvailable() const override;
 

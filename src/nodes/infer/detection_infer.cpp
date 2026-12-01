@@ -99,6 +99,23 @@ std::vector<std::string> DetectionInferNode::getClassNames() const {
     return class_names_;
 }
 
+void DetectionInferNode::setBatchInferenceEnabled(bool enabled) {
+    batch_inference_enabled_ = enabled;
+}
+
+int DetectionInferNode::getMaxSupportedBatchSize() const {
+    if (!engine_) {
+        return 1;
+    }
+    return engine_->getMaxSupportedBatchSize();
+}
+
+std::vector<std::shared_ptr<core::InferenceResultPacket>>
+DetectionInferNode::processBatchForShared(
+    const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+    return processBatch(frames);
+}
+
 bool DetectionInferNode::onStartup() {
     if (!engine_) {
         LOG_WARN_FMT("[DetectionInfer] No model loaded, will use mock inference");
