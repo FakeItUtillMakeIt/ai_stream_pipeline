@@ -78,6 +78,27 @@ TEST_F(InferenceSchedulerTest, MultiPipelineSharesBudget) {
     }
 }
 
+TEST_F(InferenceSchedulerTest, BatchedNodesIgnoreFairShareButHonorExplicitMax) {
+    scheduler().registerNode("p1", "a", 2, 0, 1, true);
+    scheduler().registerNode("p2", "b", 2, 0, 1, true);
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+
+    auto snap = scheduler().snapshot();
+    EXPECT_DOUBLE_EQ(findNode(snap, "p1", "a").value("target_fps", -1.0), 0.0);
+    EXPECT_DOUBLE_EQ(findNode(snap, "p2", "b").value("target_fps", -1.0), 0.0);
+    EXPECT_TRUE(findNode(snap, "p1", "a").value("batched", false));
+
+    scheduler().registerNode("p3", "c", 2, 10, 1, true);
+    scheduler().tick(2000, 100, 8000, 10, 100, 16);
+    snap = scheduler().snapshot();
+    EXPECT_DOUBLE_EQ(findNode(snap, "p3", "c").value("target_fps", -1.0), 10.0);
+
+    // batched 节点不走 GPU 压力降频：显式 max_fps 在高负载下保持不变。
+    scheduler().tick(3000, 100, 8000, 95, 100, 16);
+    snap = scheduler().snapshot();
+    EXPECT_DOUBLE_EQ(findNode(snap, "p3", "c").value("target_fps", -1.0), 10.0);
+}
+
 TEST_F(InferenceSchedulerTest, HighGpuLoadReducesTargetImmediately) {
     scheduler().registerNode("p1", "infer", 2, 15, 1);
 

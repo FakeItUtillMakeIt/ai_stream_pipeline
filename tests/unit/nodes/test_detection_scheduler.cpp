@@ -4,11 +4,14 @@
 #include <gtest/gtest.h>
 
 #include "infer/detection_infer.h"
+#include "infer/shared_batch_worker.h"
 #include "ai_stream/core/inference_scheduler.h"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -64,6 +67,19 @@ std::shared_ptr<core::VideoFramePacket> makeFrame(int index, int64_t ts_ms) {
     frame->width = 640;
     frame->height = 640;
     return frame;
+}
+
+std::vector<std::shared_ptr<core::InferenceResultPacket>> echoInference(
+    const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+    std::vector<std::shared_ptr<core::InferenceResultPacket>> out;
+    out.reserve(frames.size());
+    for (const auto& frame : frames) {
+        auto result = std::make_shared<core::InferenceResultPacket>();
+        result->frame_id = frame->frame_id;
+        result->source_frame = frame;
+        out.push_back(result);
+    }
+    return out;
 }
 
 } // namespace
@@ -260,6 +276,155 @@ TEST_F(DetectionSchedulerTest, OutOfOrderPtsDoesNotTriggerExtraInference) {
     }
     ASSERT_FALSE(node.empty());
     EXPECT_LE(node.value("stale_count", 999ULL), 1ULL);
+
+    infer->stop();
+    collect->stop();
+}
+
+TEST_F(DetectionSchedulerTest, BatchFailureReusesCachedDetections) {
+    int calls = 0;
+    auto fake = std::make_shared<SharedBatchWorker>("fake", 8, 1,
+        [&](const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+            if (++calls == 2) throw std::runtime_error("fake batch failure");
+            auto r = std::make_shared<core::InferenceResultPacket>();
+            r->frame_id = frames[0]->frame_id;
+            r->source_frame = frames[0];
+            for (int i = 0; i < 3; ++i) {
+                core::InferenceResultPacket::BBox box;
+                box.confidence = 0.9f;
+                r->detections.push_back(box);
+            }
+            return std::vector<std::shared_ptr<core::InferenceResultPacket>>{r};
+        });
+
+    auto infer = std::make_shared<DetectionInferNode>();
+    auto collect = std::make_shared<CollectNode>();
+    nlohmann::json params = {
+        {"queue", {{"capacity", 64}}},
+        {"detector_config", {
+            {"batch_size", 8},
+            {"batch_inference", true}
+        }}
+    };
+
+    infer->setName("infer_batch_fail");
+    ASSERT_TRUE(infer->configure("infer_batch_fail", params));
+    infer->setBatchWorkerForTest(fake);
+    infer->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(infer->start());
+
+    infer->pushData(makeFrame(1, 1000));
+    ASSERT_TRUE(waitUntil([&] { return collect->size() >= 1; }));
+    infer->pushData(makeFrame(2, 2000));
+    ASSERT_TRUE(waitUntil([&] { return collect->size() >= 2; }));
+
+    // 失败帧必须复用上一轮缓存并标记 skipped，不能把缓存清空。
+    auto first = std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->at(0));
+    auto second = std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->at(1));
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(first->source_frame);
+    ASSERT_TRUE(second->source_frame);
+    EXPECT_EQ(first->source_frame->frame_id, 1);
+    EXPECT_EQ(second->source_frame->frame_id, 2);
+    EXPECT_FALSE(first->inference_skipped);
+    EXPECT_EQ(first->detections.size(), 3u);
+    EXPECT_TRUE(second->inference_skipped);
+    EXPECT_EQ(second->detections.size(), 3u);
+    for (const auto& det : second->detections) {
+        EXPECT_TRUE(det.stale);
+    }
+
+    infer->stop();
+    collect->stop();
+}
+
+TEST_F(DetectionSchedulerTest, BatchedClientSubmitsSingleFramePerRequest) {
+    std::mutex mu;
+    int calls = 0;
+    int max_batch_seen = 0;
+    auto fake = std::make_shared<SharedBatchWorker>("fake_single", 8, 1,
+        [&](const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+            std::lock_guard<std::mutex> lock(mu);
+            ++calls;
+            max_batch_seen = std::max(max_batch_seen, static_cast<int>(frames.size()));
+            return echoInference(frames);
+        });
+
+    auto infer = std::make_shared<DetectionInferNode>();
+    auto collect = std::make_shared<CollectNode>();
+    nlohmann::json params = {
+        {"queue", {{"capacity", 64}}},
+        {"detector_config", {
+            {"batch_size", 8},
+            {"batch_inference", true}
+        }}
+    };
+
+    infer->setName("infer_batch_single");
+    ASSERT_TRUE(infer->configure("infer_batch_single", params));
+    infer->setBatchWorkerForTest(fake);
+    infer->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(infer->start());
+
+    // 即使配置 batch_size=8，batched 客户端每个请求也只能提交 1 帧。
+    for (int i = 0; i < 8; ++i) {
+        infer->pushData(makeFrame(i, 1000 + i * 40));
+        ASSERT_TRUE(waitUntil([&] { return collect->size() >= static_cast<size_t>(i + 1); }));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        EXPECT_EQ(calls, 8);
+        EXPECT_EQ(max_batch_seen, 1);
+    }
+
+    infer->stop();
+    collect->stop();
+}
+
+TEST_F(DetectionSchedulerTest, BatchedWorkerLeaseSurvivesPipelineRestart) {
+    int calls = 0;
+    auto fake = std::make_shared<SharedBatchWorker>("fake_restart", 8, 1,
+        [&](const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+            ++calls;
+            return echoInference(frames);
+        });
+
+    auto infer = std::make_shared<DetectionInferNode>();
+    auto collect = std::make_shared<CollectNode>();
+    nlohmann::json params = {
+        {"queue", {{"capacity", 64}}},
+        {"detector_config", {
+            {"batch_size", 1},
+            {"batch_inference", true}
+        }}
+    };
+
+    infer->setName("infer_batch_restart");
+    ASSERT_TRUE(infer->configure("infer_batch_restart", params));
+    infer->setBatchWorkerForTest(fake);
+    infer->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(infer->start());
+
+    infer->pushData(makeFrame(1, 1000));
+    ASSERT_TRUE(waitUntil([&] { return collect->size() >= 1; }));
+    infer->stop();
+
+    // stop/start 必须复用节点持有的 worker lease，而不是重新 acquire/加载。
+    ASSERT_TRUE(infer->start());
+    infer->pushData(makeFrame(2, 2000));
+    ASSERT_TRUE(waitUntil([&] { return collect->size() >= 2; }));
+
+    EXPECT_EQ(calls, 2);
+    const auto second =
+        std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->at(1));
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(second->source_frame);
+    EXPECT_EQ(second->source_frame->frame_id, 2);
 
     infer->stop();
     collect->stop();

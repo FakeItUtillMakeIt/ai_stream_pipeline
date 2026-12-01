@@ -9,6 +9,7 @@
 #include "ai_stream/hal/i_detection_capabilities.h"
 #include "ai_stream/hal/detection_inference_engine_factory.h"
 #include "detection_engine_pool.h"
+#include "shared_batch_worker.h"
 
 #ifdef WITH_CUDA
 #include <cuda_runtime_api.h>
@@ -92,11 +93,13 @@ public:
     std::vector<std::string> getClassNames() const override;
 
     // 跨流水线共享批量推理接口（由 SharedBatchWorkerPool 使用）。
-    // 本任务只提供接口；batched 模式的 loadModel/onStartup/flushBatch 接入在 Task 3。
     void setBatchInferenceEnabled(bool enabled);
     int getMaxSupportedBatchSize() const;
     std::vector<std::shared_ptr<core::InferenceResultPacket>> processBatchForShared(
         const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames);
+
+    // 测试注入：跳过 pool.acquire，直接使用给定 worker。
+    void setBatchWorkerForTest(std::shared_ptr<SharedBatchWorker> worker);
 
     void setDetectorType(DetectorType type) override { detector_type_ = type; }
     DetectorType getDetectorType() const override { return detector_type_; }
@@ -115,6 +118,8 @@ public:
             input_nv12_ = value.get<bool>();
         } else if (key == "share_model" && value.is_boolean()) {
             share_model_ = value.get<bool>();
+        } else if (key == "batch_inference" && value.is_boolean()) {
+            setBatchInferenceEnabled(value.get<bool>());
         }
     }
 
@@ -126,7 +131,7 @@ public:
     }
 
     // 设置置信度阈值
-    void setConfidenceThreshold(float thresh) { confidence_threshold_ = thresh; }
+    void setConfidenceThreshold(float thresh) override { confidence_threshold_ = thresh; }
 
     // 设置推理后端类型
     void setInferenceBackend(hal::DetectionBackend backend) { backend_type_ = backend; }
@@ -249,6 +254,12 @@ private:
     bool cuda_graph_ready_ = false;
     bool input_nv12_ = false;   // NV12 直通：直接把帧 NV12 喂给 NV12 输入模型
     std::atomic<bool> batch_inference_enabled_{false};
+
+    // batched 模式：模型延迟到共享 worker 中加载，本节点只持有 worker lease。
+    std::string model_path_;
+    std::shared_ptr<SharedBatchWorker> batch_worker_;
+    // worker 的 batch 上限由 AI_STREAM_BATCH_MAX 覆盖；节点本地 batch 固定 1。
+    static constexpr int kDefaultSharedBatchSize = 8;
 
     // 常量
     static constexpr int MAX_DETS = 200;

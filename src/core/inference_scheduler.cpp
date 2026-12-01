@@ -36,13 +36,15 @@ InferenceScheduler& InferenceScheduler::instance() {
 
 void InferenceScheduler::registerNode(const std::string& pipeline_id,
                                       const std::string& node_id,
-                                      int min_fps, int max_fps, int priority) {
+                                      int min_fps, int max_fps, int priority,
+                                      bool batched) {
     std::lock_guard<std::mutex> lock(mutex_);
     NodeKey key{pipeline_id, node_id};
     auto& st = nodes_[key];
     st.min_fps = std::max(1, min_fps);
     st.max_fps = std::max(0, max_fps);
     st.priority = std::clamp(priority, 0, 2);
+    st.batched = batched;
     if (st.target_fps > 0.0) {
         st.target_fps = clampFps(st.target_fps, st.min_fps, st.max_fps);
     }
@@ -142,6 +144,13 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
         st.tick_skip_count = st.skip_count;
         st.last_tick_ms = now_ms;
 
+        // 共享合批节点由 worker 的 batch 队列限流，调度器只执行显式
+        // max_fps 门控；不参与 pipeline 公平分配、优先级权重或负载降频。
+        if (st.batched) {
+            st.target_fps = static_cast<double>(st.max_fps);
+            continue;
+        }
+
         double desired = 0.0;
         if (constrained) {
             // 未显式配置上限时，多路/高负载场景按 15 FPS 作为自动上限。
@@ -231,6 +240,7 @@ nlohmann::json InferenceScheduler::snapshot() const {
             {"min_fps", st.min_fps},
             {"max_fps", st.max_fps},
             {"priority", st.priority},
+            {"batched", st.batched},
             {"target_fps", st.target_fps},
             {"actual_fps", st.measured_fps},
             {"skip_fps", st.measured_skip_fps},

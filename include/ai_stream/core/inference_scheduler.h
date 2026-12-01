@@ -18,8 +18,10 @@ public:
 
     // priority: 0=低, 1=普通, 2=高；max_fps=0 表示由调度器按负载自动决定上限。
     // target FPS 最终限制在 [min_fps, max_fps]（max_fps>0 时）。
+    // batched: 节点走跨路共享合批，不参与公平分配与 GPU 压力降频；
+    // 未配置 max_fps 时不限速，配置了则直接使用该显式上限。
     void registerNode(const std::string& pipeline_id, const std::string& node_id,
-                      int min_fps, int max_fps, int priority);
+                      int min_fps, int max_fps, int priority, bool batched = false);
     void unregisterNode(const std::string& pipeline_id, const std::string& node_id);
 
     // 高频调用：是否允许本帧推理；不允许时调用方应复用上次结果并继续向下游发帧。
@@ -65,6 +67,7 @@ private:
         int min_fps = 2;
         int max_fps = 0;              // 0 = 自动上限
         int priority = 1;
+        bool batched = false;
         double target_fps = 0.0;      // 0 = 不限制（跟随输入帧率）
         double ewma_latency_ms = 0.0;
         double measured_fps = 0.0;    // 最近调度周期的真实推理 FPS

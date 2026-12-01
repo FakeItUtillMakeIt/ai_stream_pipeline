@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 #include <algorithm>
 
@@ -484,22 +485,44 @@ void AsyncPipelineManager::processLoadTask(PipelineTask& task) {
             LOG_INFO_FMT("[AsyncPipelineManager] Auto-batch: recommended={}, free_mem={}MB",
                          recommended_batch, free_mem_mb);
 
+            // 合批节点的本地 batch 必须保持 1，且 worker 上限由
+            // AI_STREAM_BATCH_MAX 控制；auto_batch 不能再写更大的 batch_size。
+            const char* env_batch_raw = std::getenv("AI_STREAM_BATCH_INFERENCE");
+            const bool env_batch = env_batch_raw && *env_batch_raw &&
+                                   std::string(env_batch_raw) != "0";
+
             if (graph.contains("nodes") && graph["nodes"].is_array()) {
                 for (auto& node_cfg : graph["nodes"]) {
-                    if (node_cfg.contains("type") &&
-                        node_cfg["type"].get<std::string>().find("infer") != std::string::npos) {
-
-                        if (!node_cfg.contains("params")) {
-                            node_cfg["params"] = nlohmann::json::object();
-                        }
-                        if (!node_cfg["params"].contains("detector_config")) {
-                            node_cfg["params"]["detector_config"] = nlohmann::json::object();
-                        }
-
-                        node_cfg["params"]["detector_config"]["batch_size"] = recommended_batch;
-                        LOG_INFO_FMT("[AsyncPipelineManager] Set batch_size={} for node: {}",
-                                     recommended_batch, node_cfg.value("id", "unknown"));
+                    if (!node_cfg.contains("type") ||
+                        node_cfg["type"].get<std::string>().find("infer") == std::string::npos) {
+                        continue;
                     }
+
+                    bool node_batched = env_batch;
+                    if (node_cfg.contains("params") &&
+                        node_cfg["params"].is_object() &&
+                        node_cfg["params"].contains("detector_config") &&
+                        node_cfg["params"]["detector_config"].is_object()) {
+                        // 节点显式配置优先于环境变量默认值（与节点 configure 一致）。
+                        node_batched = node_cfg["params"]["detector_config"]
+                                           .value("batch_inference", node_batched);
+                    }
+                    if (node_batched) {
+                        LOG_INFO_FMT("[AsyncPipelineManager] Auto-batch skipped for batched node: {}",
+                                     node_cfg.value("id", "unknown"));
+                        continue;
+                    }
+
+                    if (!node_cfg.contains("params")) {
+                        node_cfg["params"] = nlohmann::json::object();
+                    }
+                    if (!node_cfg["params"].contains("detector_config")) {
+                        node_cfg["params"]["detector_config"] = nlohmann::json::object();
+                    }
+
+                    node_cfg["params"]["detector_config"]["batch_size"] = recommended_batch;
+                    LOG_INFO_FMT("[AsyncPipelineManager] Set batch_size={} for node: {}",
+                                 recommended_batch, node_cfg.value("id", "unknown"));
                 }
             }
         }

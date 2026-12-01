@@ -105,8 +105,16 @@ public:
             const auto& input_size = detector_config["input_size"];
             setInputSize(input_size.value("width", 640), input_size.value("height", 640));
         }
+        // batch_inference 必须先于 batch_size 解析：batched 客户端会把
+        // 本地 batch_size 固定为 1，避免单个请求占满共享 worker 的 batch。
+        if (detector_config.contains("batch_inference")) {
+            setExtraParam("batch_inference", detector_config["batch_inference"]);
+        }
         if (detector_config.contains("batch_size")) {
             setBatchSize(detector_config["batch_size"].get<int>());
+        }
+        if (detector_config.contains("conf_threshold")) {
+            setConfidenceThreshold(detector_config["conf_threshold"].get<float>());
         }
         if (detector_config.contains("device_id")) {
             setDeviceId(detector_config["device_id"].get<int>());
@@ -158,6 +166,9 @@ public:
     virtual void setExtraParam(const std::string& key, const nlohmann::json& value) {
         (void)key; (void)value;
     }
+
+    // 置信度阈值（检测类节点覆盖；其他推理节点可忽略）
+    virtual void setConfidenceThreshold(float /*threshold*/) {}
 
     // 后端名称（"auto"/"tensorrt"/"openvino"/"cpu"...），默认忽略
     virtual void setInferenceBackendName(const std::string& /*name*/) {}
