@@ -95,6 +95,11 @@ public:
     bool hasPipeline(const std::string& pipeline_id) const;
 
     /**
+     * @brief 最近一次启动失败原因（如容量准入拒绝）；空串表示无错误
+     */
+    std::string getLastError(const std::string& pipeline_id) const;
+
+    /**
      * @brief 获取所有流水线 ID
      * @return 流水线 ID 列表
      */
@@ -140,12 +145,14 @@ private:
     std::queue<std::unique_ptr<PipelineTask>> task_queue_;
     std::unordered_map<std::string, std::shared_ptr<Pipeline>> pipelines_;
     std::unordered_map<std::string, PipelineState> states_;
+    std::unordered_map<std::string, std::string> last_errors_;
 
     std::thread worker_thread_;
     std::thread monitor_thread_;
     std::atomic<bool> running_{true};
 
     mutable std::atomic<int> gpu_memory_mb_{0};
+    mutable std::atomic<int> gpu_free_mb_{-1};
     mutable std::atomic<int> cpu_usage_percent_{0};
 };
 

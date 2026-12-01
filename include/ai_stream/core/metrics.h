@@ -48,6 +48,8 @@ public:
     void recordDropped(const std::string& pipeline_id, const std::string& node_name);
 
     void setGpuMemoryMb(int mb);
+    void setGpuMemoryTotalMb(int mb);
+    void setGpuUtilPercent(int pct);
     void setCpuUsagePercent(int pct);
     void setProcessCpuPercent(int pct);
     void setMemoryMb(int mb);
@@ -66,9 +68,18 @@ public:
 
     struct SystemMetrics {
         int gpu_memory_mb = 0;          // 本进程 NvMap（GPU 专用/共享）占用；-1 表示不可读
+        int gpu_memory_total_mb = 0;    // GPU 总显存；0 表示不可读
+        int gpu_util_percent = -1;      // GPU 利用率；-1 表示不可读
         int cpu_usage_percent = 0;      // 整机所有核心平均（0~100）
         int process_cpu_percent = 0;    // 本进程 CPU%（100 = 1 个核）
-        int memory_mb = 0;          // 当前进程 RSS
+        int memory_mb = 0;              // 当前进程 RSS
+        int memory_total_mb = 0;        // 系统总内存
+        int memory_used_mb = 0;         // 系统已用内存
+        double disk_total_gb = 0.0;     // 根分区总容量
+        double disk_used_gb = 0.0;      // 根分区已用容量
+        int cpu_cores = 0;
+        int uptime_s = 0;
+        std::string device_model;       // 设备型号/架构
         int active_pipelines = 0;
         int total_pipelines = 0;
     };
@@ -99,6 +110,8 @@ private:
     std::unordered_map<NodeKey, NodeMetrics, NodeKeyHash> metrics_;
 
     std::atomic<int> gpu_memory_mb_{0};
+    std::atomic<int> gpu_memory_total_mb_{0};
+    std::atomic<int> gpu_util_percent_{-1};
     std::atomic<int> cpu_usage_percent_{0};
     std::atomic<int> process_cpu_percent_{0};
     std::atomic<int> memory_mb_{0};
@@ -116,6 +129,10 @@ int processGpuMemoryMb();
 
 /** 当前进程 CPU 使用率（100 = 1 个核心），需周期性调用（约 1s 一次） */
 int processCpuPercentSample();
+
+/** 当前 GPU 利用率（0~100）；不可读返回 -1。
+ *  Jetson 走 sysfs，x86 优先动态加载 NVML，不引入硬链接依赖。 */
+int gpuUtilizationPercent();
 
 /** 将 glibc arena 中已释放的空闲页归还 OS（非 glibc 平台为空操作） */
 void trimAllocator();

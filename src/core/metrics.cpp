@@ -1,9 +1,12 @@
 // src/core/metrics.cpp
 #include "ai_stream/core/metrics.h"
+#include "ai_stream/core/inference_scheduler.h"
 #include "3rd_party/log_mgr/log_mgr.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <mutex>
 #include <cctype>
 #include <fstream>
 #include <sstream>
@@ -11,8 +14,11 @@
 #include <vector>
 #include <nlohmann/json.hpp>
 #if defined(__linux__)
+#include <dlfcn.h>
 #include <unistd.h>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
 #endif
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -36,6 +42,140 @@ std::string escapePromLabel(const std::string& s) {
     }
     return out;
 }
+
+void readSystemMemory(int& total_mb, int& used_mb) {
+    total_mb = 0;
+    used_mb = 0;
+#ifdef __linux__
+    std::ifstream f("/proc/meminfo");
+    long total_kb = 0, avail_kb = 0;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemTotal:", 0) == 0) {
+            std::istringstream iss(line.substr(9));
+            iss >> total_kb;
+        } else if (line.rfind("MemAvailable:", 0) == 0) {
+            std::istringstream iss(line.substr(13));
+            iss >> avail_kb;
+        }
+        if (total_kb > 0 && avail_kb > 0) break;
+    }
+    if (total_kb > 0) {
+        total_mb = static_cast<int>(total_kb / 1024);
+        used_mb = static_cast<int>((total_kb - avail_kb) / 1024);
+    }
+#endif
+}
+
+void readDiskUsage(double& total_gb, double& used_gb) {
+    total_gb = 0.0;
+    used_gb = 0.0;
+#ifdef __linux__
+    struct statvfs st {};
+    if (statvfs("/", &st) != 0 || st.f_frsize == 0) return;
+    const double total = static_cast<double>(st.f_blocks) * st.f_frsize;
+    const double freeb = static_cast<double>(st.f_bfree) * st.f_frsize;
+    total_gb = total / (1024.0 * 1024.0 * 1024.0);
+    used_gb = (total - freeb) / (1024.0 * 1024.0 * 1024.0);
+#endif
+}
+
+std::string readDeviceModel() {
+#ifdef __linux__
+    std::ifstream f("/proc/device-tree/model");
+    if (f.is_open()) {
+        std::string model;
+        std::getline(f, model);
+        while (!model.empty() && (model.back() == '\0' || model.back() == '\n' || model.back() == ' ')) model.pop_back();
+        if (!model.empty()) return model;
+    }
+    struct utsname u {};
+    if (uname(&u) == 0) {
+        return std::string(u.machine ? u.machine : "linux");
+    }
+#endif
+    return "unknown";
+}
+
+int readUptimeSeconds() {
+#ifdef __linux__
+    std::ifstream f("/proc/uptime");
+    double seconds = 0.0;
+    if (f >> seconds) return static_cast<int>(seconds);
+#endif
+    return 0;
+}
+
+int readCpuCores() {
+#ifdef __linux__
+    const long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n > 0) return static_cast<int>(n);
+#endif
+    return 0;
+}
+
+#if defined(__linux__)
+// Jetson 的 GPU 负载节点返回 0~1000（千分比）。Orin 在 gpu.0/load，
+// 部分老平台在 platform/gpu.0/load。环境变量可覆盖自定义路径。
+int readSysfsGpuUtilPercent() {
+    const char* env = std::getenv("AI_STREAM_GPU_LOAD_PATH");
+    const char* paths[] = {
+        "/sys/devices/gpu.0/load",
+        "/sys/devices/platform/gpu.0/load",
+        "/sys/devices/platform/17000000.gpu/load",
+    };
+    auto readOne = [](const char* path) -> int {
+        std::ifstream f(path);
+        int raw = -1;
+        if (!(f >> raw) || raw < 0) return -1;
+        // Jetson 的 gpu.0/load 固定为 0~1000 千分比；80 表示 8%，不是 80%。
+        return std::clamp(raw / 10, 0, 100);
+    };
+    if (env && *env) return readOne(env);
+    for (const char* p : paths) {
+        const int v = readOne(p);
+        if (v >= 0) return v;
+    }
+    return -1;
+}
+
+struct NvmlApi {
+    void* library = nullptr;
+    void* device = nullptr;
+    bool ready = false;
+    int (*get_utilization)(void*, void*) = nullptr;
+};
+
+NvmlApi& nvmlApi() {
+    static NvmlApi api;
+    static std::mutex init_mutex;
+    std::lock_guard<std::mutex> lock(init_mutex);
+    if (api.library || api.ready) return api;
+
+    api.library = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!api.library) api.library = dlopen("libnvidia-ml.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!api.library) return api;
+
+    using InitFn = int (*)();
+    using GetHandleFn = int (*)(unsigned int, void**);
+    using GetUtilFn = int (*)(void*, void*);
+
+    auto init = reinterpret_cast<InitFn>(dlsym(api.library, "nvmlInit_v2"));
+    if (!init) init = reinterpret_cast<InitFn>(dlsym(api.library, "nvmlInit"));
+    auto get_handle = reinterpret_cast<GetHandleFn>(
+        dlsym(api.library, "nvmlDeviceGetHandleByIndex_v2"));
+    if (!get_handle) get_handle = reinterpret_cast<GetHandleFn>(
+        dlsym(api.library, "nvmlDeviceGetHandleByIndex"));
+    api.get_utilization = reinterpret_cast<GetUtilFn>(
+        dlsym(api.library, "nvmlDeviceGetUtilizationRates"));
+
+    if (!init || !get_handle || !api.get_utilization) return api;
+    if (init() != 0) return api;
+    if (get_handle(0, &api.device) != 0 || !api.device) return api;
+    api.ready = true;
+    return api;
+}
+#endif
 } // namespace
 
 int processRssMb() {
@@ -135,6 +275,24 @@ int processCpuPercentSample() {
 #endif
 }
 
+int gpuUtilizationPercent() {
+#if defined(__linux__)
+    const int sysfs = readSysfsGpuUtilPercent();
+    if (sysfs >= 0) return sysfs;
+
+    auto& api = nvmlApi();
+    if (!api.ready) return -1;
+    struct Utilization {
+        unsigned int gpu;
+        unsigned int memory;
+    } util{0, 0};
+    if (api.get_utilization(api.device, &util) != 0) return -1;
+    return static_cast<int>(std::min(util.gpu, 100u));
+#else
+    return -1;
+#endif
+}
+
 void trimAllocator() {
 #if defined(__GLIBC__)
     malloc_trim(0);
@@ -225,6 +383,14 @@ void MetricsCollector::setGpuMemoryMb(int mb) {
     gpu_memory_mb_.store(mb);
 }
 
+void MetricsCollector::setGpuMemoryTotalMb(int mb) {
+    gpu_memory_total_mb_.store(mb);
+}
+
+void MetricsCollector::setGpuUtilPercent(int pct) {
+    gpu_util_percent_.store(pct);
+}
+
 void MetricsCollector::setCpuUsagePercent(int pct) {
     cpu_usage_percent_.store(pct);
 }
@@ -281,9 +447,16 @@ std::unordered_map<std::string, std::vector<NodeMetrics>> MetricsCollector::getA
 MetricsCollector::SystemMetrics MetricsCollector::getSystemMetrics() const {
     SystemMetrics s;
     s.gpu_memory_mb = gpu_memory_mb_.load();
+    s.gpu_memory_total_mb = gpu_memory_total_mb_.load();
+    s.gpu_util_percent = gpu_util_percent_.load();
     s.cpu_usage_percent = cpu_usage_percent_.load();
     s.process_cpu_percent = process_cpu_percent_.load();
     s.memory_mb = memory_mb_.load();
+    readSystemMemory(s.memory_total_mb, s.memory_used_mb);
+    readDiskUsage(s.disk_total_gb, s.disk_used_gb);
+    s.cpu_cores = readCpuCores();
+    s.uptime_s = readUptimeSeconds();
+    s.device_model = readDeviceModel();
     s.active_pipelines = active_pipelines_.load();
     s.total_pipelines = total_pipelines_.load();
     return s;
@@ -336,12 +509,22 @@ std::string MetricsCollector::formatJson() const {
     j["pipelines"] = pipelines_json;
     j["system"] = {
         {"gpu_memory_mb", sys.gpu_memory_mb},
+        {"gpu_memory_total_mb", sys.gpu_memory_total_mb},
+        {"gpu_util_percent", sys.gpu_util_percent},
         {"cpu_percent", sys.cpu_usage_percent},
         {"process_cpu_percent", sys.process_cpu_percent},
         {"memory_mb", sys.memory_mb},
+        {"memory_total_mb", sys.memory_total_mb},
+        {"memory_used_mb", sys.memory_used_mb},
+        {"disk_total_gb", sys.disk_total_gb},
+        {"disk_used_gb", sys.disk_used_gb},
+        {"cpu_cores", sys.cpu_cores},
+        {"uptime_s", sys.uptime_s},
+        {"device_model", sys.device_model},
         {"active_pipelines", sys.active_pipelines},
         {"total_pipelines", sys.total_pipelines}
     };
+    j["inference"] = InferenceScheduler::instance().snapshot();
 
     return j.dump(2);
 }
@@ -408,9 +591,48 @@ std::string MetricsCollector::formatPrometheus() const {
         }
     }
 
+    {
+        const auto sched = InferenceScheduler::instance().snapshot();
+        oss << "\n# HELP ai_stream_inference_target_fps Per-node inference target FPS (0 = unlimited)\n";
+        oss << "# TYPE ai_stream_inference_target_fps gauge\n";
+        for (const auto& n : sched.at("nodes")) {
+            const std::string epid = escapePromLabel(n.value("pipeline", ""));
+            const std::string enode = escapePromLabel(n.value("node", ""));
+            oss << "ai_stream_inference_target_fps{pipeline=\"" << epid
+                << "\",node=\"" << enode << "\"} "
+                << n.value("target_fps", 0.0) << "\n";
+        }
+        oss << "\n# HELP ai_stream_inference_actual_fps Per-node actual inference FPS\n";
+        oss << "# TYPE ai_stream_inference_actual_fps gauge\n";
+        for (const auto& n : sched.at("nodes")) {
+            const std::string epid = escapePromLabel(n.value("pipeline", ""));
+            const std::string enode = escapePromLabel(n.value("node", ""));
+            oss << "ai_stream_inference_actual_fps{pipeline=\"" << epid
+                << "\",node=\"" << enode << "\"} "
+                << n.value("actual_fps", 0.0) << "\n";
+        }
+        oss << "\n# HELP ai_stream_inference_skipped_total Total frames skipped by inference scheduler\n";
+        oss << "# TYPE ai_stream_inference_skipped_total counter\n";
+        for (const auto& n : sched.at("nodes")) {
+            const std::string epid = escapePromLabel(n.value("pipeline", ""));
+            const std::string enode = escapePromLabel(n.value("node", ""));
+            oss << "ai_stream_inference_skipped_total{pipeline=\"" << epid
+                << "\",node=\"" << enode << "\"} "
+                << n.value("skip_count", 0ULL) << "\n";
+        }
+    }
+
     oss << "\n# HELP ai_stream_system_gpu_memory_mb Process GPU dedicated memory (NvMap) in MB, -1 if unavailable\n";
     oss << "# TYPE ai_stream_system_gpu_memory_mb gauge\n";
     oss << "ai_stream_system_gpu_memory_mb " << sys.gpu_memory_mb << "\n";
+
+    oss << "\n# HELP ai_stream_system_gpu_memory_total_mb GPU total memory in MB, 0 if unavailable\n";
+    oss << "# TYPE ai_stream_system_gpu_memory_total_mb gauge\n";
+    oss << "ai_stream_system_gpu_memory_total_mb " << sys.gpu_memory_total_mb << "\n";
+
+    oss << "\n# HELP ai_stream_system_gpu_util_percent GPU utilization percent, -1 if unavailable\n";
+    oss << "# TYPE ai_stream_system_gpu_util_percent gauge\n";
+    oss << "ai_stream_system_gpu_util_percent " << sys.gpu_util_percent << "\n";
 
     oss << "\n# HELP ai_stream_system_memory_mb Process resident memory usage in MB\n";
     oss << "# TYPE ai_stream_system_memory_mb gauge\n";

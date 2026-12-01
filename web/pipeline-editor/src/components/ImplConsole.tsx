@@ -478,8 +478,12 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                   onChange={(e) => setSel((current) => ({ ...current, [i.id]: e.target.checked }))}
                   aria-label={`选择 ${i.id}`}
                 />
-                <div><div className="impl-name">{i.id}</div><div className="impl-tpl">child_intrusion_fighting_fusion</div></div>
-                <span className={'impl-st ' + i.info.state}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span>
+                <div>
+                  <div className="impl-name">{i.id}</div>
+                  <div className="impl-tpl">child_intrusion_fighting_fusion</div>
+                  {i.info.last_error && <div style={{ color: '#ff7a86', fontSize: 10, marginTop: 2 }} title={i.info.last_error}>{i.info.last_error}</div>}
+                </div>
+                <span className={'impl-st ' + i.info.state} title={i.info.last_error || ''}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span>
               </div>
               {i.info.state === 'running' && i.push && i.info.play_url && <CardPreview url={i.info.play_url} />}
               <div className={'impl-alert' + (i.last ? ' hot' : '')} onClick={() => onOpenAlerts(i.id)} title="查看该管道告警记录">
@@ -545,8 +549,11 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                 return (
                   <tr key={i.id} className={bad ? 'bad' : ''}>
                     <td className="ilc-chk"><input type="checkbox" checked={!!sel[i.id]} onChange={(e) => setSel((s) => ({ ...s, [i.id]: e.target.checked }))} /></td>
-                    <td><span className={'impl-st ' + i.info.state}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span></td>
-                    <td><div className="impl-name">{i.id}</div></td>
+                    <td><span className={'impl-st ' + i.info.state} title={i.info.last_error || ''}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span></td>
+                    <td>
+                      <div className="impl-name">{i.id}</div>
+                      {i.info.last_error && <div style={{ color: '#ff7a86', fontSize: 10, marginTop: 2 }} title={i.info.last_error}>{i.info.last_error}</div>}
+                    </td>
                     <td><span className="impl-url">{i.loading ? '载入中…' : (i.sourceUrl || '—')}</span></td>
                     <td><div className="impl-chips">{i.rules.length ? i.rules.map((r) => <span key={r.type} className="impl-chip on">{ruleLabel(r.type)}</span>) : <span className="impl-chip">—</span>}</div></td>
                     <td><span className={'impl-sw' + (i.push ? ' on' : '')}>{i.push ? '开' : '关'}</span></td>

@@ -14,6 +14,7 @@ import GlobalNav from './components/GlobalNav';
 import type { NavView } from './components/GlobalNav';
 import ImplConsole from './components/ImplConsole';
 import AlertsView from './components/AlertsView';
+import WallView from './components/WallView';
 import LoginView from './components/LoginView';
 import { defaultParams } from './schema/nodeSchema';
 import { toFlow, fromFlow } from './graph/flow';
@@ -32,7 +33,7 @@ interface SrvInfo { running: boolean; state: string; }
 const sig = (d: unknown) => JSON.stringify(d);
 
 // URL(hash) 入口：#/impl=实施台，#/preview=预览，#/alerts=告警记录，其余=研发编辑器
-type ViewName = 'editor' | 'preview' | 'impl' | 'alerts';
+type ViewName = 'editor' | 'preview' | 'impl' | 'wall' | 'alerts';
 function hashPath(): string {
   const raw = (location.hash || '').replace(/^#\/?/, '');
   return raw.split('?')[0].toLowerCase();
@@ -44,6 +45,7 @@ function hashParams(): URLSearchParams {
 function viewFromHash(): ViewName {
   const h = hashPath();
   if (h.includes('impl')) return 'impl';
+  if (h.includes('wall')) return 'wall';
   if (h.includes('preview')) return 'preview';
   if (h.includes('alert')) return 'alerts';
   return 'editor';
@@ -189,6 +191,8 @@ function Editor() {
       setPreviewId('');
       setPreviewFrom(view === 'impl' ? 'impl' : 'editor');
     } else if (next === 'impl' && view === 'editor') {
+      commitActive();
+    } else if (next === 'wall' && view === 'editor') {
       commitActive();
     }
     setView(next);
@@ -470,6 +474,10 @@ function Editor() {
   if (!checked) return <div className={`app theme-${theme}`}><div className="login-splash">正在校验登录状态…</div></div>;
   if (authEnabled && role !== 'dev' && role !== 'impl')
     return <div className={`app theme-${theme}`}><LoginView settings={settings} setSettings={setSettings} /></div>;
+
+  if (view === 'wall') {
+    return <WallView settings={settings} onBack={() => { setView('impl'); refreshStatus(); }} />;
+  }
 
   if (view === 'impl') {
     return (

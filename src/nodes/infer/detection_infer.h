@@ -8,6 +8,7 @@
 #include "ai_stream/hal/i_detection_inference_engine.h"
 #include "ai_stream/hal/i_detection_capabilities.h"
 #include "ai_stream/hal/detection_inference_engine_factory.h"
+#include "detection_engine_pool.h"
 
 #ifdef WITH_CUDA
 #include <cuda_runtime_api.h>
@@ -54,6 +55,7 @@ cudaError_t cudaMallocHost(T** ptr, size_t size) {
 }
 #endif
 
+#include <algorithm>
 #include <thread>
 #include <atomic>
 #include <vector>
@@ -61,6 +63,8 @@ cudaError_t cudaMallocHost(T** ptr, size_t size) {
 #include <memory>
 #include <deque>
 #include <chrono>
+#include <mutex>
+#include <unordered_map>
 
 namespace ai_stream {
 namespace nodes {
@@ -102,7 +106,16 @@ public:
             cuda_graph_enabled_ = value.get<bool>();
         } else if (key == "input_nv12" && value.is_boolean()) {
             input_nv12_ = value.get<bool>();
+        } else if (key == "share_model" && value.is_boolean()) {
+            share_model_ = value.get<bool>();
         }
+    }
+
+    void setInferenceBudget(bool enabled, int min_fps, int max_fps, int priority) override {
+        inference_scheduling_enabled_ = enabled;
+        min_inference_fps_ = std::max(1, min_fps);
+        max_inference_fps_ = std::max(0, max_fps);
+        inference_priority_ = std::max(0, std::min(2, priority));
     }
 
     // 设置置信度阈值
@@ -176,6 +189,11 @@ private:
     hal::IGraphCapturable* graph_engine_ = nullptr;
     hal::INv12Input* nv12_engine_ = nullptr;
     hal::DetectionBackend backend_type_ = hal::DetectionBackend::AUTO;
+
+    // P3 共享模型池：同模型多路复用一个引擎，调用侧用共享 mutex 串行化。
+    bool share_model_ = false;
+    std::shared_ptr<SharedDetectionEngine> shared_engine_;
+    std::shared_ptr<std::mutex> engine_mutex_;
 
     // 双流架构：compute_stream 用于推理，transfer_stream 用于内存传输
     cudaStream_t compute_stream_ = nullptr;
@@ -260,6 +278,20 @@ private:
 
     std::chrono::milliseconds batch_timeout_ms_{20};
     std::atomic<int> max_batch_size_{1};
+
+    // 全局推理预算：按目标 FPS 做时间门控，跳过的帧复用最近一次检测结果。
+    bool inference_scheduling_enabled_ = true;
+    int min_inference_fps_ = 2;
+    int max_inference_fps_ = 0;   // 0 = 单路低负载不限制，多路/高负载自动降频
+    int inference_priority_ = 1;
+    bool scheduler_registered_ = false;
+    std::string scheduled_pipeline_id_;
+    std::string scheduled_node_id_;
+    std::unordered_map<std::string, std::vector<core::InferenceResultPacket::BBox>>
+        last_detections_;
+    // 调度使用帧到达本节点的墙钟时间（与 GPU 负载的时间口径一致），
+    // 不直接使用媒体 PTS：B 帧解码顺序或文件循环会让 PTS 回退。
+    std::vector<int64_t> batch_decision_ts_;
 
     // 置信度阈值
     float confidence_threshold_ = 0.25f;

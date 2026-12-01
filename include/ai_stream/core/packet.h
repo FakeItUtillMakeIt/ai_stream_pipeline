@@ -433,6 +433,10 @@ struct InferenceResultPacket : public BasePacket {
         float smooth_y;
         float smooth_w;
         float smooth_h;
+
+        // 该框来自上一轮推理缓存（当前帧未真正观测到），下游跟踪/告警
+        // 不应把它当作新观测推进状态；绘制仍可使用。
+        bool stale = false;
         
         BBox() = default;
         BBox(float x_, float y_, float w_, float h_, float conf, int cls_id, const std::string& cls_name = "")
@@ -475,6 +479,10 @@ struct InferenceResultPacket : public BasePacket {
         float confidence = 0.0f;        // 标定后的关系分
         int64_t timestamp_ms = 0;
     };
+
+    // 本帧未执行推理，detections 复用上一轮结果。下游可据此避免把
+    // 重复框当作新的观测（例如不做轨迹状态推进），同时继续输出当前帧。
+    bool inference_skipped = false;
 
     std::vector<BBox> detections;                       // 检测结果列表
     std::vector<PoseResult> pose_results;

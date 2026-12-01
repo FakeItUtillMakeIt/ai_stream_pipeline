@@ -8,6 +8,7 @@ add_executable(test_core
     core/test_packet.cpp
     core/test_metrics.cpp
     core/test_alert_catalog.cpp
+    core/test_inference_scheduler.cpp
 )
 
 target_include_directories(test_core PRIVATE
@@ -30,6 +31,8 @@ add_executable(test_nodes
     nodes/test_falling_rule.cpp
     nodes/test_alert_node.cpp
     nodes/test_source_lifecycle.cpp
+    nodes/test_detection_scheduler.cpp
+    nodes/test_engine_pool.cpp
 )
 
 target_compile_definitions(test_nodes PRIVATE

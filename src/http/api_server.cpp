@@ -1,6 +1,7 @@
 // src/http/api_server.cpp
 #include "api_server.h"
 #include "ai_stream/core/metrics.h"
+#include "ai_stream/core/inference_scheduler.h"
 #include "ai_stream/core/alert_store.h"
 #include "ai_stream/core/alert_catalog.h"
 #include "ai_stream/hal/backend_diagnostics.h"
@@ -24,6 +25,7 @@
 #include <poll.h>
 #include "utils/http_util.h"
 #include "utils/evidence_path.h"
+#include "utils/time_util.h"
 
 #ifdef WITH_CUDA
 #include <cuda_runtime.h>
@@ -982,15 +984,22 @@ void ApiServer::monitorSystemResources() {
         // GPU 专用内存：优先本进程 NvMap（Jetson，与 jtop 口径一致）；
         // x86 没有 /run/nvmap 时退回 CUDA 全局显存，保持原有指标可用。
         int gpu_mb = core::processGpuMemoryMb();
+        int gpu_total_mb = 0;
 #ifdef WITH_CUDA
-        if (gpu_mb < 0) {
+        {
             size_t free_mem = 0, total_mem = 0;
             if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && total_mem > 0) {
-                gpu_mb = static_cast<int>((total_mem - free_mem) / (1024 * 1024));
+                gpu_total_mb = static_cast<int>(total_mem / (1024 * 1024));
+                if (gpu_mb < 0) {
+                    gpu_mb = static_cast<int>((total_mem - free_mem) / (1024 * 1024));
+                }
             }
         }
 #endif
+        const int gpu_util = core::gpuUtilizationPercent();
         mc.setGpuMemoryMb(gpu_mb);
+        mc.setGpuMemoryTotalMb(gpu_total_mb);
+        mc.setGpuUtilPercent(gpu_util);
         mc.setMemoryMb(core::processRssMb());
 
         const auto now = std::chrono::steady_clock::now();
@@ -1005,6 +1014,8 @@ void ApiServer::monitorSystemResources() {
             }
             last_trim = now;
         }
+        const int process_cpu = core::processCpuPercentSample();
+        mc.setProcessCpuPercent(process_cpu);
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             now - last_time).count();
         if (elapsed >= 1000) {
@@ -1028,7 +1039,6 @@ void ApiServer::monitorSystemResources() {
                             const int usage = static_cast<int>(
                                 100.0 * static_cast<double>(total_diff - idle_diff) / total_diff);
                             mc.setCpuUsagePercent(std::clamp(usage, 0, 100));
-                            mc.setProcessCpuPercent(core::processCpuPercentSample());
                         }
                         last_idle = current_idle;
                         last_total = current_total;
@@ -1038,6 +1048,11 @@ void ApiServer::monitorSystemResources() {
 #endif
             last_time = now;
         }
+
+        const int cores = static_cast<int>(std::thread::hardware_concurrency());
+        core::InferenceScheduler::instance().tick(
+            static_cast<int64_t>(utils::TimeUtil::currentTimeMs()),
+            gpu_mb, gpu_total_mb, gpu_util, process_cpu, cores > 0 ? cores : 1);
 
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
@@ -1225,6 +1240,35 @@ void ApiServer::handlePipelineStartSync(const httplib::Request& req, httplib::Re
                 return;
             }
             pipeline = it->second;
+        }
+
+        if (pipeline->isRunning()) {
+            res.set_content(json{{"status", "ok"}, {"id", pipeline_id}, {"running", true}}.dump(),
+                            "application/json");
+            return;
+        }
+
+        int running = 0;
+        {
+            std::lock_guard<std::mutex> lock(pipelines_mutex_);
+            for (const auto& [_, p] : pipelines_) {
+                if (p && p->isRunning()) running++;
+            }
+        }
+        int gpu_free_mb = -1;
+#ifdef WITH_CUDA
+        {
+            size_t free_mem = 0, total_mem = 0;
+            if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
+                gpu_free_mb = static_cast<int>(free_mem / (1024 * 1024));
+            }
+        }
+#endif
+        auto admission = core::InferenceScheduler::instance().canAdmit(running, gpu_free_mb);
+        if (!admission.ok) {
+            res.status = 503;
+            res.set_content(json{{"error", admission.reason}}.dump(), "application/json");
+            return;
         }
 
         // 启动（可能涉及线程/资源）放在锁外
@@ -1489,6 +1533,8 @@ void ApiServer::handlePipelineListAsync(const httplib::Request& /*req*/, httplib
                 {"state", core::AsyncPipelineManager::stateToString(state)},
                 {"running", manager_->getPipelineState(id)}
             };
+            const auto last_error = manager_->getLastError(id);
+            if (!last_error.empty()) item["last_error"] = last_error;
             {
                 std::lock_guard<std::mutex> mlk(meta_mutex_);
                 auto mit = meta_.find(id);
@@ -1527,6 +1573,8 @@ void ApiServer::handlePipelineStatusAsync(const httplib::Request& req, httplib::
             {"state", core::AsyncPipelineManager::stateToString(state)},
             {"running", manager_->getPipelineState(pipeline_id)}
         };
+        const auto last_error = manager_->getLastError(pipeline_id);
+        if (!last_error.empty()) response["last_error"] = last_error;
         res.set_content(response.dump(), "application/json");
     }
     catch (const std::exception& e) {

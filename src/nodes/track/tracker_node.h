@@ -80,6 +80,11 @@ private:
     std::unordered_map<int, TrackMemory> track_memory_;  // 归并后 id -> 最近位置
 
 
+    // 最近一次真实跟踪结果（含 track_id 与平滑框）。推理降频跳过的帧
+    // 直接复用这份结果，既不推进 Kalman/轨迹状态，也不让画面丢框。
+    std::vector<core::InferenceResultPacket::BBox> last_tracked_detections_;
+    bool has_last_tracked_ = false;
+
     // 用于清理过期轨迹的 ID 集合
     std::unordered_set<int> active_track_ids_;
 

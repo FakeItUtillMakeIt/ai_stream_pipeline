@@ -93,6 +93,8 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       'detector_config.model_role': { type: 'string', label: '模型角色', hint: 'person_behavior_det / scene_det / boundary_det' },
       'detector_config.model_categories': { type: 'stringList', label: '支持场景类别', hint: 'ITEM_PERSON_BEHAVIOR / ITEM_SCENE_RECOGNITION / ITEM_RELATION_RECOGNITION / ITEM_ACTION_RECOGNITION' },
       'detector_config.cuda_graph': { type: 'bool', label: 'CUDA Graph', default: true },
+      'detector_config.share_model': { type: 'bool', label: '共享模型池', default: false, hint: '多路同模型复用引擎节省显存；会串行推理并自动关闭 CUDA Graph' },
+      'detector_config.inference': { type: 'json', label: '推理预算', hint: '{"enabled":true,"min_fps":2,"max_fps":0,"priority":1}，max_fps=0 表示多路/高负载时自动降频' },
     },
   },
   pose_infer: {

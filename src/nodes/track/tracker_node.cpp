@@ -6,6 +6,7 @@
 #include "3rd_party/log_mgr/log_mgr.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <unordered_set>
 
 // 注意：不包含 ocsort_adapter.h 和 bytetrack_adapter.h
@@ -87,6 +88,8 @@ void TrackerNode::onShutdown() {
     raw_last_frame_.clear();
     track_memory_.clear();
     stitch_frame_counter_ = 0;
+    last_tracked_detections_.clear();
+    has_last_tracked_ = false;
     LOG_INFO_FMT("[TrackerNode] Stopped");
 }
 
@@ -116,7 +119,42 @@ void TrackerNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         return;
     }
     LOG_DEBUG_FMT("[TrackerNode] {} Processing packet from stream {},expected: {}", tracker_id_, infer_result->source_id, sub_stream_id_);
-        
+
+    // 检测节点降频跳过推理，或融合包里的框全部来自上一轮缓存：
+    // 复用上一次跟踪结果（含 track_id/平滑框），不推进 Kalman 与轨迹寿命。
+    const bool all_stale = !infer_result->detections.empty() &&
+        std::all_of(infer_result->detections.begin(), infer_result->detections.end(),
+                    [](const core::InferenceResultPacket::BBox& det) { return det.stale; });
+    if (infer_result->inference_skipped || all_stale) {
+        if (has_last_tracked_) {
+            infer_result->detections = last_tracked_detections_;
+        }
+        packet->cost_ms = utils::TimeUtil::currentTimeMs() - in_time_ms_;
+        packet->cost_time_map[name_] = packet->cost_ms;
+        broadcast(packet);
+        return;
+    }
+
+    // 融合场景可能同时包含新鲜观测和缓存框：只把新鲜框喂给跟踪器，
+    // 缓存框仅用于绘制/展示，避免用旧框推进轨迹状态。
+    std::vector<core::InferenceResultPacket::BBox> original_detections;
+    std::vector<size_t> fresh_positions;
+    bool has_stale = false;
+    for (size_t i = 0; i < infer_result->detections.size(); ++i) {
+        if (infer_result->detections[i].stale) {
+            has_stale = true;
+        } else {
+            fresh_positions.push_back(i);
+        }
+    }
+    if (has_stale) {
+        original_detections = infer_result->detections;
+        std::vector<core::InferenceResultPacket::BBox> fresh;
+        fresh.reserve(fresh_positions.size());
+        for (size_t idx : fresh_positions) fresh.push_back(original_detections[idx]);
+        infer_result->detections = std::move(fresh);
+    }
+
     // 执行跟踪
     auto tracks = tracker_->update(infer_result->detections);
 
@@ -232,6 +270,48 @@ void TrackerNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         LOG_DEBUG_FMT("[TrackerNode] Detection: Class ID: {}, Confidence: {}, Track ID: {}, Age: {}, Active: {}",
                      det.class_id, det.confidence, det.track_id, det.track_age, det.track_active);
     }   
+    if (has_stale) {
+        auto tracked_fresh = std::move(infer_result->detections);
+        infer_result->detections = std::move(original_detections);
+
+        for (size_t k = 0; k < fresh_positions.size() && k < tracked_fresh.size(); ++k) {
+            infer_result->detections[fresh_positions[k]] = tracked_fresh[k];
+        }
+
+        // 缓存框沿用上一轮同类别、最近位置的 track_id/平滑框，
+        // 保证绘制标签连续，但不参与本轮 Kalman 更新。
+        for (auto& det : infer_result->detections) {
+            if (!det.stale) continue;
+            const core::InferenceResultPacket::BBox* best = nullptr;
+            float best_dist = std::numeric_limits<float>::max();
+            const float cx = det.x + det.w * 0.5f;
+            const float cy = det.y + det.h * 0.5f;
+            for (const auto& prev : last_tracked_detections_) {
+                if (prev.class_id != det.class_id && prev.class_name != det.class_name) continue;
+                const float dx = (prev.x + prev.w * 0.5f) - cx;
+                const float dy = (prev.y + prev.h * 0.5f) - cy;
+                const float dist = dx * dx + dy * dy;
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best = &prev;
+                }
+            }
+            if (best) {
+                det.track_id = best->track_id;
+                det.track_age = best->track_age;
+                det.track_active = best->track_active;
+                det.smooth_x = best->smooth_x;
+                det.smooth_y = best->smooth_y;
+                det.smooth_w = best->smooth_w;
+                det.smooth_h = best->smooth_h;
+            }
+        }
+    }
+
+    // 缓存真实跟踪结果，供后续跳过推理的帧复用。
+    last_tracked_detections_ = infer_result->detections;
+    has_last_tracked_ = true;
+
     packet->cost_ms = utils::TimeUtil::currentTimeMs() - in_time_ms_;
     packet->cost_time_map.insert({name_, packet->cost_ms});
     std::string cost_time_str;

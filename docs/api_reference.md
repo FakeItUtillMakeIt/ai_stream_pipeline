@@ -174,7 +174,7 @@
 
 ## GET /metrics — Prometheus 指标
 
-返回 `text/plain` Prometheus 格式：各节点处理量/丢包/延迟/FPS + 系统 GPU 显存/进程内存/CPU/管道数。
+返回 `text/plain` Prometheus 格式：各节点处理量/丢包/延迟/FPS + 系统 GPU 显存/GPU 利用率/进程内存/CPU/管道数 + 推理调度目标/实际 FPS。
 
 ## GET /api/v1/metrics — 全量 JSON 指标
 
@@ -186,9 +186,50 @@
        "min_latency_ms": 0, "max_latency_ms": 0, "fps": 310.7}
     ]
   },
-  "system": {"gpu_memory_mb": 0, "cpu_percent": 0, "memory_mb": 0, "active_pipelines": 1, "total_pipelines": 1}
+  "system": {
+    "gpu_memory_mb": 0, "gpu_memory_total_mb": 0, "gpu_util_percent": 0,
+    "cpu_percent": 0, "process_cpu_percent": 0,
+    "memory_mb": 0, "memory_total_mb": 0, "memory_used_mb": 0,
+    "disk_total_gb": 0, "disk_used_gb": 0, "cpu_cores": 0,
+    "uptime_s": 0, "device_model": "",
+    "active_pipelines": 1, "total_pipelines": 1
+  },
+  "inference": {
+    "active_nodes": 1,
+    "gpu_util_percent": 0,
+    "load": 0.12,
+    "constrained": false,
+    "nodes": [
+      {
+        "pipeline": "my_pipeline", "node": "infer_yolov8",
+        "min_fps": 2, "max_fps": 0, "priority": 1,
+        "target_fps": 0, "actual_fps": 24.8, "skip_fps": 0,
+        "latency_ms": 12.4, "infer_count": 100, "skip_count": 0
+      }
+    ]
+  }
 }
 ```
+
+`target_fps=0` 表示不限制（单路低负载保持原行为）；多路或 GPU/内存压力升高时，
+调度器会按优先级和运行路数下发目标 FPS，检测节点按帧时间戳门控推理，
+跳过的帧复用最近一次检测结果并继续输出，因此 draw/sink 帧率不下降。
+
+`gpu_util_percent=-1` 表示当前平台不可读。Jetson 走 sysfs，x86 优先动态加载 NVML，不依赖硬链接。
+
+### 推理调度相关环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `AI_STREAM_MAX_PIPELINES` | `16` | 容量准入的最大并行路数；`<=0` 关闭路数限制 |
+| `AI_STREAM_MIN_FREE_GPU_MB` | `0` | 启动新管道要求的最小 GPU 空闲显存；`0` 默认关闭，GPU 部署建议设为 `512` |
+| `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，目前覆盖 detection_infer）；会串行推理并关闭 CUDA Graph |
+| `AI_STREAM_GPU_LOAD_PATH` | 空 | 覆盖 Jetson GPU 负载 sysfs 路径 |
+
+单节点也可在 `detector_config.inference` 中配置：
+`{"enabled":true,"min_fps":2,"max_fps":0,"priority":1}`，其中 `max_fps=0`
+表示单路低负载不限制、多路/高负载时按 15 FPS 自动上限。`detector_config.share_model`
+可对单个节点开启共享模型池。
 
 ## POST /api/v1/metrics — 单管道节点指标
 

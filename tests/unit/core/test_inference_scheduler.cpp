@@ -1,0 +1,172 @@
+// tests/unit/core/test_inference_scheduler.cpp
+#include <gtest/gtest.h>
+
+#include "ai_stream/core/inference_scheduler.h"
+
+#include <cstdlib>
+
+using ai_stream::core::InferenceScheduler;
+
+namespace {
+
+nlohmann::json findNode(const nlohmann::json& snap, const std::string& pipeline,
+                        const std::string& node) {
+    for (const auto& n : snap.at("nodes")) {
+        if (n.value("pipeline", "") == pipeline && n.value("node", "") == node) {
+            return n;
+        }
+    }
+    return nlohmann::json::object();
+}
+
+} // namespace
+
+class InferenceSchedulerTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        unsetenv("AI_STREAM_MAX_PIPELINES");
+        unsetenv("AI_STREAM_MIN_FREE_GPU_MB");
+        InferenceScheduler::instance().reset();
+    }
+
+    void TearDown() override {
+        InferenceScheduler::instance().reset();
+    }
+
+    InferenceScheduler& scheduler() { return InferenceScheduler::instance(); }
+};
+
+TEST_F(InferenceSchedulerTest, UnlimitedByDefaultBeforeFirstTick) {
+    scheduler().registerNode("p1", "infer", 2, 0, 1);
+
+    EXPECT_TRUE(scheduler().shouldRun("p1", "infer", 1000));
+    EXPECT_TRUE(scheduler().shouldRun("p1", "infer", 1000));
+}
+
+TEST_F(InferenceSchedulerTest, SingleNodeStaysUnlimitedWhenLoadIsLow) {
+    scheduler().registerNode("p1", "infer", 2, 0, 1);
+
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+
+    auto node = findNode(scheduler().snapshot(), "p1", "infer");
+    ASSERT_FALSE(node.empty());
+    EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 0.0);
+}
+
+TEST_F(InferenceSchedulerTest, SamePipelineMultipleNodesStayUnlimitedWhenLowLoad) {
+    scheduler().registerNode("p1", "infer_a", 2, 0, 1);
+    scheduler().registerNode("p1", "infer_b", 2, 0, 1);
+
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+
+    auto snap = scheduler().snapshot();
+    EXPECT_FALSE(snap.value("constrained", true));
+    EXPECT_DOUBLE_EQ(findNode(snap, "p1", "infer_a").value("target_fps", -1.0), 0.0);
+    EXPECT_DOUBLE_EQ(findNode(snap, "p1", "infer_b").value("target_fps", -1.0), 0.0);
+}
+
+TEST_F(InferenceSchedulerTest, MultiPipelineSharesBudget) {
+    for (int i = 0; i < 4; ++i) {
+        scheduler().registerNode("p" + std::to_string(i), "infer", 2, 15, 1);
+    }
+
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+
+    for (int i = 0; i < 4; ++i) {
+        auto node = findNode(scheduler().snapshot(), "p" + std::to_string(i), "infer");
+        EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 7.5);
+    }
+}
+
+TEST_F(InferenceSchedulerTest, HighGpuLoadReducesTargetImmediately) {
+    scheduler().registerNode("p1", "infer", 2, 15, 1);
+
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    EXPECT_DOUBLE_EQ(findNode(scheduler().snapshot(), "p1", "infer").value("target_fps", -1.0), 15.0);
+
+    scheduler().tick(2000, 100, 8000, 92, 100, 16);
+    EXPECT_DOUBLE_EQ(findNode(scheduler().snapshot(), "p1", "infer").value("target_fps", -1.0), 7.5);
+}
+
+TEST_F(InferenceSchedulerTest, LoadHysteresisAvoidsFrequentOscillation) {
+    scheduler().registerNode("p1", "infer", 2, 0, 1);
+
+    scheduler().tick(1000, 100, 8000, 92, 100, 16);
+    EXPECT_DOUBLE_EQ(findNode(scheduler().snapshot(), "p1", "infer").value("target_fps", -1.0), 7.5);
+
+    // 回落到 65%：仍保留约束，不立刻切回“不限速”。
+    scheduler().tick(2000, 100, 8000, 65, 100, 16);
+    auto mid = scheduler().snapshot();
+    EXPECT_TRUE(mid.value("constrained", false));
+    EXPECT_GT(findNode(mid, "p1", "infer").value("target_fps", -1.0), 0.0);
+
+    // 低于 55% 才退出约束。
+    scheduler().tick(3000, 100, 8000, 50, 100, 16);
+    auto low = scheduler().snapshot();
+    EXPECT_FALSE(low.value("constrained", false));
+    EXPECT_DOUBLE_EQ(findNode(low, "p1", "infer").value("target_fps", -1.0), 0.0);
+}
+
+TEST_F(InferenceSchedulerTest, PriorityGetsMoreBudget) {
+    scheduler().registerNode("low", "infer", 2, 15, 0);
+    scheduler().registerNode("mid", "infer", 2, 15, 1);
+    scheduler().registerNode("high", "infer", 2, 15, 2);
+    scheduler().registerNode("filler", "infer", 2, 15, 1);
+
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+
+    auto snap = scheduler().snapshot();
+    const double low = findNode(snap, "low", "infer").value("target_fps", -1.0);
+    const double mid = findNode(snap, "mid", "infer").value("target_fps", -1.0);
+    const double high = findNode(snap, "high", "infer").value("target_fps", -1.0);
+    EXPECT_LT(low, mid);
+    EXPECT_LT(mid, high);
+}
+
+TEST_F(InferenceSchedulerTest, SlowInferenceCapsTargetByLatency) {
+    for (int i = 0; i < 4; ++i) {
+        scheduler().registerNode("p" + std::to_string(i), "infer", 2, 0, 1);
+    }
+
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    scheduler().reportInference("p0", "infer", 500.0);
+    scheduler().tick(2000, 100, 8000, 10, 100, 16);
+
+    auto node = findNode(scheduler().snapshot(), "p0", "infer");
+    EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 2.0);
+}
+
+TEST_F(InferenceSchedulerTest, GatingFollowsTargetFps) {
+    scheduler().registerNode("p1", "infer", 2, 10, 1);
+    scheduler().tick(1000, 100, 8000, 92, 100, 16);
+
+    auto node = findNode(scheduler().snapshot(), "p1", "infer");
+    ASSERT_DOUBLE_EQ(node.value("target_fps", -1.0), 5.0);
+
+    EXPECT_TRUE(scheduler().shouldRun("p1", "infer", 1000));
+    EXPECT_FALSE(scheduler().shouldRun("p1", "infer", 1100));
+    EXPECT_TRUE(scheduler().shouldRun("p1", "infer", 1200));
+}
+
+TEST_F(InferenceSchedulerTest, UnregisterRemovesNode) {
+    scheduler().registerNode("p1", "infer", 2, 15, 1);
+    scheduler().unregisterNode("p1", "infer");
+
+    auto snap = scheduler().snapshot();
+    EXPECT_TRUE(snap.at("nodes").empty());
+    EXPECT_TRUE(scheduler().shouldRun("p1", "infer", 1000));
+}
+
+TEST_F(InferenceSchedulerTest, AdmissionRejectsBeyondPipelineLimit) {
+    EXPECT_TRUE(scheduler().canAdmit(15, 4096).ok);
+    auto rejected = scheduler().canAdmit(16, 4096);
+    EXPECT_FALSE(rejected.ok);
+    EXPECT_FALSE(rejected.reason.empty());
+}
+
+TEST_F(InferenceSchedulerTest, AdmissionRejectsWhenGpuMemoryIsTight) {
+    setenv("AI_STREAM_MIN_FREE_GPU_MB", "512", 1);
+    EXPECT_FALSE(scheduler().canAdmit(1, 256).ok);
+    EXPECT_TRUE(scheduler().canAdmit(1, 4096).ok);
+    EXPECT_TRUE(scheduler().canAdmit(1, -1).ok);
+}

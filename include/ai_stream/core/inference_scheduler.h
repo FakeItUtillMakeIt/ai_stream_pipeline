@@ -1,0 +1,97 @@
+// include/ai_stream/core/inference_scheduler.h
+// 全局推理预算调度器：按运行路数、节点优先级、GPU/CPU 压力和推理延迟，
+// 给各推理节点下发 target FPS；节点通过 shouldRun() 做墙钟时间门控。
+#pragma once
+
+#include <cstdint>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <unordered_map>
+
+namespace ai_stream {
+namespace core {
+
+class InferenceScheduler {
+public:
+    static InferenceScheduler& instance();
+
+    // priority: 0=低, 1=普通, 2=高；max_fps=0 表示由调度器按负载自动决定上限。
+    // target FPS 最终限制在 [min_fps, max_fps]（max_fps>0 时）。
+    void registerNode(const std::string& pipeline_id, const std::string& node_id,
+                      int min_fps, int max_fps, int priority);
+    void unregisterNode(const std::string& pipeline_id, const std::string& node_id);
+
+    // 高频调用：是否允许本帧推理；不允许时调用方应复用上次结果并继续向下游发帧。
+    // now_ms 使用帧到达本节点的墙钟时间，保证目标 FPS 与 GPU 负载同一时间口径。
+    bool shouldRun(const std::string& pipeline_id, const std::string& node_id, int64_t now_ms);
+
+    // 真实推理完成后回报单帧耗时（批总耗时 / 批内帧数）
+    void reportInference(const std::string& pipeline_id, const std::string& node_id,
+                         double latency_ms);
+
+    // 资源监控线程每 500ms 调用；gpu_util_percent < 0 表示不可读。
+    void tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
+              int gpu_util_percent, int process_cpu_percent, int cpu_cores);
+
+    // 启动新 pipeline 前的容量准入检查。running_pipelines 为当前运行路数，
+    // gpu_free_mb < 0 表示不可读（不做显存拒绝）。
+    struct Admission {
+        bool ok = true;
+        std::string reason;
+    };
+    Admission canAdmit(int running_pipelines, int gpu_free_mb) const;
+
+    nlohmann::json snapshot() const;
+
+    // 仅用于测试/进程退出清理
+    void reset();
+
+private:
+    InferenceScheduler() = default;
+
+    struct NodeKey {
+        std::string pipeline;
+        std::string node;
+        bool operator==(const NodeKey& o) const { return pipeline == o.pipeline && node == o.node; }
+    };
+    struct NodeKeyHash {
+        size_t operator()(const NodeKey& k) const {
+            return std::hash<std::string>{}(k.pipeline) ^
+                   (std::hash<std::string>{}(k.node) << 1);
+        }
+    };
+    struct NodeState {
+        int min_fps = 2;
+        int max_fps = 0;              // 0 = 自动上限
+        int priority = 1;
+        double target_fps = 0.0;      // 0 = 不限制（跟随输入帧率）
+        double ewma_latency_ms = 0.0;
+        double measured_fps = 0.0;    // 最近调度周期的真实推理 FPS
+        double measured_skip_fps = 0.0;
+        int64_t last_run_ms = 0;
+        int64_t last_tick_ms = 0;
+        uint64_t infer_count = 0;
+        uint64_t skip_count = 0;
+        uint64_t stale_count = 0;
+        uint64_t backward_count = 0;
+        uint64_t jump_count = 0;
+        uint64_t tick_infer_count = 0;
+        uint64_t tick_skip_count = 0;
+        bool has_reported_latency = false;
+    };
+
+    mutable std::mutex mutex_;
+    std::unordered_map<NodeKey, NodeState, NodeKeyHash> nodes_;
+    int gpu_used_mb_ = 0;
+    int gpu_total_mb_ = 0;
+    int gpu_util_percent_ = -1;
+    int process_cpu_percent_ = 0;
+    int cpu_cores_ = 0;
+    double load_ = 0.0;
+    bool constrained_ = false;   // 高负载滞回：0.70 进入，0.55 才退出
+    int64_t last_tick_ms_ = 0;
+};
+
+} // namespace core
+} // namespace ai_stream

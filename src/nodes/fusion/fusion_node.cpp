@@ -414,6 +414,13 @@ namespace ai_stream
             merged->frame_id = first.frame_id;
             merged->timestamp_ms = first.timestamp_ms;
             merged->source_frame = first.source_frame;
+            // 所有推理源都跳过了本帧推理时，合并包也只能标记为 stale；
+            // 混合新鲜/缓存源时保留每个 BBox 自己的 stale 标记。
+            merged->inference_skipped = std::all_of(
+                parts.begin(), parts.end(),
+                [](const std::shared_ptr<core::InferenceResultPacket>& p) {
+                    return p && p->inference_skipped;
+                });
 
             size_t total_dets = 0;
             for (const auto& part : parts)

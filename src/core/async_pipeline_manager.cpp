@@ -2,6 +2,8 @@
 // 【加速优化】异步流水线管理器 - 支持动态批处理和资源调度
 #include "async_pipeline_manager.h"
 #include "ai_stream/core/metrics.h"
+#include "ai_stream/core/inference_scheduler.h"
+#include "utils/time_util.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 #include <fstream>
 #include <sstream>
@@ -200,6 +202,12 @@ bool AsyncPipelineManager::hasPipeline(const std::string& pipeline_id) const {
     return states_.count(pipeline_id) > 0;
 }
 
+std::string AsyncPipelineManager::getLastError(const std::string& pipeline_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = last_errors_.find(pipeline_id);
+    return it == last_errors_.end() ? std::string() : it->second;
+}
+
 std::vector<std::string> AsyncPipelineManager::getAllPipelineIds() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::string> ids;
@@ -271,11 +279,56 @@ void AsyncPipelineManager::processTask(PipelineTask& task) {
                 }
 
                 if (pipeline) {
+                    if (pipeline->isRunning()) {
+                        LOG_INFO_FMT("[AsyncPipelineManager] Pipeline already running: {}", task.pipeline_id);
+                        break;
+                    }
+
+                    // P2 容量准入：路数与 GPU 空闲显存不足时拒绝启动，
+                    // 避免先 OOM/卡死再排障。阈值可用环境变量调整。
+                    // 路数在 load 阶段已限制；这里排除自身，主要检查启动瞬时的 GPU 余量。
+                    int loaded = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        for (const auto& [_, state] : states_) {
+                            if (state != PipelineState::LOAD_FAILED) loaded++;
+                        }
+                    }
+                    int free_mb = gpu_free_mb_.load();
+#ifdef WITH_CUDA
+                    {
+                        size_t free_mem = 0, total_mem = 0;
+                        if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
+                            free_mb = static_cast<int>(free_mem / (1024 * 1024));
+                        }
+                    }
+#endif
+                    auto admission = InferenceScheduler::instance().canAdmit(
+                        std::max(0, loaded - 1), free_mb);
+                    if (!admission.ok) {
+                        setLifecycleState(task.pipeline_id, PipelineState::STOPPED);
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            last_errors_[task.pipeline_id] = admission.reason;
+                        }
+                        LOG_ERROR_FMT("[AsyncPipelineManager] Start rejected '{}': {}",
+                                      task.pipeline_id, admission.reason);
+                        break;
+                    }
+
                     if (pipeline->start()) {
                         setLifecycleState(task.pipeline_id, PipelineState::RUNNING);
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            last_errors_.erase(task.pipeline_id);
+                        }
                         LOG_INFO_FMT("[AsyncPipelineManager] Pipeline started: {}", task.pipeline_id);
                     } else {
                         setLifecycleState(task.pipeline_id, PipelineState::STOPPED);
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            last_errors_[task.pipeline_id] = "启动失败，请查看服务日志";
+                        }
                         LOG_ERROR_FMT("[AsyncPipelineManager] Failed to start pipeline: {}", task.pipeline_id);
                     }
                 } else {
@@ -313,6 +366,7 @@ void AsyncPipelineManager::processTask(PipelineTask& task) {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     states_.erase(task.pipeline_id);
+                    last_errors_.erase(task.pipeline_id);
                     auto it = pipelines_.find(task.pipeline_id);
                     if (it != pipelines_.end()) {
                         pipeline = it->second;
@@ -374,6 +428,36 @@ void AsyncPipelineManager::processLoadTask(PipelineTask& task) {
         : task.pipeline_id;
     nlohmann::json graph = config.contains("graph") ? config["graph"] : config;
 
+    // 2.5 容量准入放在加载模型之前：build 阶段就会分配引擎/显存，
+    // 等 start 再拒绝已经太晚。已加载（含停止待命）的管道也计入路数。
+    {
+        int loaded = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& [_, state] : states_) {
+                if (state != PipelineState::LOAD_FAILED) loaded++;
+            }
+        }
+        int free_mb = gpu_free_mb_.load();
+#ifdef WITH_CUDA
+        {
+            size_t free_mem = 0, total_mem = 0;
+            if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
+                free_mb = static_cast<int>(free_mem / (1024 * 1024));
+            }
+        }
+#endif
+        auto admission = InferenceScheduler::instance().canAdmit(loaded, free_mb);
+        if (!admission.ok) {
+            if (!pipeline_id.empty()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                last_errors_[pipeline_id] = admission.reason;
+            }
+            failLoad(admission.reason);
+            return;
+        }
+    }
+
     // 3. 【加速优化】动态批处理配置：根据 GPU 显存自动调整推理节点 batch_size
     if (config.contains("optimization")) {
         const auto& opt_cfg = config["optimization"];
@@ -432,6 +516,7 @@ void AsyncPipelineManager::processLoadTask(PipelineTask& task) {
         std::lock_guard<std::mutex> lock(mutex_);
         pipelines_[pipeline_id] = pipeline;
         states_[pipeline_id] = PipelineState::STOPPED;
+        last_errors_.erase(pipeline_id);
     }
 
     LOG_INFO_FMT("[AsyncPipelineManager] Pipeline loaded: {}", pipeline_id);
@@ -444,15 +529,23 @@ void AsyncPipelineManager::monitorResourceUsage() {
     while (running_) {
         // GPU 专用内存：优先本进程 NvMap（Jetson）；x86 无 NvMap 时退回 CUDA 全局显存
         int gpu_mb = processGpuMemoryMb();
+        int gpu_total_mb = 0;
+        int gpu_free_mb = -1;
 #ifdef WITH_CUDA
-        if (gpu_mb < 0) {
+        {
             size_t free_mem = 0, total_mem = 0;
             if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && total_mem > 0) {
-                gpu_mb = static_cast<int>((total_mem - free_mem) / (1024 * 1024));
+                gpu_total_mb = static_cast<int>(total_mem / (1024 * 1024));
+                gpu_free_mb = static_cast<int>(free_mem / (1024 * 1024));
+                if (gpu_mb < 0) {
+                    gpu_mb = static_cast<int>((total_mem - free_mem) / (1024 * 1024));
+                }
             }
         }
 #endif
         gpu_memory_mb_.store(gpu_mb);
+        gpu_free_mb_.store(gpu_free_mb);
+        const int gpu_util = gpuUtilizationPercent();
 
         // 简单的 CPU 使用率估算
         static auto last_time = std::chrono::steady_clock::now();
@@ -504,10 +597,18 @@ void AsyncPipelineManager::monitorResourceUsage() {
 
         // Feed resource stats into MetricsCollector
         auto& mc = MetricsCollector::instance();
+        const int process_cpu = processCpuPercentSample();
         mc.setGpuMemoryMb(gpu_memory_mb_.load());
+        mc.setGpuMemoryTotalMb(gpu_total_mb);
+        mc.setGpuUtilPercent(gpu_util);
         mc.setCpuUsagePercent(cpu_usage_percent_.load());
-        mc.setProcessCpuPercent(processCpuPercentSample());
+        mc.setProcessCpuPercent(process_cpu);
         mc.setMemoryMb(processRssMb());
+        const int cores = static_cast<int>(std::thread::hardware_concurrency());
+        InferenceScheduler::instance().tick(
+            static_cast<int64_t>(utils::TimeUtil::currentTimeMs()),
+            gpu_memory_mb_.load(), gpu_total_mb, gpu_util, process_cpu,
+            cores > 0 ? cores : 1);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             int active = 0;

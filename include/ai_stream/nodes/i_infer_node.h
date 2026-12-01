@@ -122,6 +122,9 @@ public:
         if (detector_config.contains("input_nv12")) {
             setExtraParam("input_nv12", detector_config["input_nv12"]);
         }
+        if (detector_config.contains("share_model")) {
+            setExtraParam("share_model", detector_config["share_model"]);
+        }
         if (detector_config.contains("model_path")) {
             std::string model_path = detector_config["model_path"].get<std::string>();
             if (!loadModel(model_path)) {
@@ -132,8 +135,24 @@ public:
         if (detector_config.contains("model_class_names")) {
             setClassNames(detector_config["model_class_names"].get<std::vector<std::string>>());
         }
+        // 推理预算：max_fps=0 表示单路低负载时不限制，多路/高负载时自动降频。
+        const nlohmann::json* sched = nullptr;
+        if (detector_config.contains("inference") && detector_config["inference"].is_object()) {
+            sched = &detector_config["inference"];
+        }
+        if (sched) {
+            const bool enabled = sched->value("enabled", true);
+            const int min_fps = sched->value("min_fps", 2);
+            const int max_fps = sched->value("max_fps", 0);
+            const int priority = sched->value("priority", 1);
+            setInferenceBudget(enabled, min_fps, max_fps, priority);
+        }
         return true;
     }
+
+    // 可选：参与全局推理预算调度。默认不影响未接入调度的推理节点。
+    virtual void setInferenceBudget(bool /*enabled*/, int /*min_fps*/,
+                                    int /*max_fps*/, int /*priority*/) {}
 
     // 子类可覆盖以处理额外参数（如 cuda_graph）
     virtual void setExtraParam(const std::string& key, const nlohmann::json& value) {

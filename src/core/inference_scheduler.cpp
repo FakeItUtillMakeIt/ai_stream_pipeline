@@ -1,0 +1,264 @@
+// src/core/inference_scheduler.cpp
+#include "ai_stream/core/inference_scheduler.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <unordered_map>
+
+namespace ai_stream {
+namespace core {
+
+namespace {
+
+int envInt(const char* name, int fallback) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) return fallback;
+    try {
+        return std::stoi(raw);
+    } catch (...) {
+        return fallback;
+    }
+}
+
+double clampFps(double value, int min_fps, int max_fps) {
+    if (value < min_fps) value = min_fps;
+    if (max_fps > 0 && value > max_fps) value = max_fps;
+    return value;
+}
+
+} // namespace
+
+InferenceScheduler& InferenceScheduler::instance() {
+    static InferenceScheduler scheduler;
+    return scheduler;
+}
+
+void InferenceScheduler::registerNode(const std::string& pipeline_id,
+                                      const std::string& node_id,
+                                      int min_fps, int max_fps, int priority) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    NodeKey key{pipeline_id, node_id};
+    auto& st = nodes_[key];
+    st.min_fps = std::max(1, min_fps);
+    st.max_fps = std::max(0, max_fps);
+    st.priority = std::clamp(priority, 0, 2);
+    if (st.target_fps > 0.0) {
+        st.target_fps = clampFps(st.target_fps, st.min_fps, st.max_fps);
+    }
+}
+
+void InferenceScheduler::unregisterNode(const std::string& pipeline_id,
+                                        const std::string& node_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    nodes_.erase(NodeKey{pipeline_id, node_id});
+}
+
+bool InferenceScheduler::shouldRun(const std::string& pipeline_id,
+                                   const std::string& node_id, int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = nodes_.find(NodeKey{pipeline_id, node_id});
+    if (it == nodes_.end()) return true;
+
+    auto& st = it->second;
+    if (st.target_fps <= 0.0) {
+        st.last_run_ms = now_ms;
+        st.infer_count++;
+        return true;
+    }
+
+    const double interval_ms = 1000.0 / st.target_fps;
+    const bool first = st.last_run_ms <= 0;
+    const bool backward = !first && now_ms < st.last_run_ms;
+    const bool jumped = !first && !backward && (now_ms - st.last_run_ms) > 5000;
+    const bool stale = first || backward || jumped;
+    if (stale || static_cast<double>(now_ms - st.last_run_ms) >= interval_ms) {
+        if (stale) {
+            st.stale_count++;
+            if (backward) st.backward_count++;
+            if (jumped) st.jump_count++;
+        }
+        st.last_run_ms = now_ms;
+        st.infer_count++;
+        return true;
+    }
+
+    st.skip_count++;
+    return false;
+}
+
+void InferenceScheduler::reportInference(const std::string& pipeline_id,
+                                         const std::string& node_id,
+                                         double latency_ms) {
+    if (latency_ms < 0.0) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = nodes_.find(NodeKey{pipeline_id, node_id});
+    if (it == nodes_.end()) return;
+
+    auto& st = it->second;
+    if (!st.has_reported_latency) {
+        st.ewma_latency_ms = latency_ms;
+        st.has_reported_latency = true;
+    } else {
+        st.ewma_latency_ms = st.ewma_latency_ms * 0.8 + latency_ms * 0.2;
+    }
+}
+
+void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
+                              int gpu_util_percent, int process_cpu_percent,
+                              int cpu_cores) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    gpu_used_mb_ = std::max(0, gpu_used_mb);
+    gpu_total_mb_ = std::max(0, gpu_total_mb);
+    gpu_util_percent_ = gpu_util_percent;
+    process_cpu_percent_ = std::max(0, process_cpu_percent);
+    cpu_cores_ = std::max(0, cpu_cores);
+
+    const double gpu_util = gpu_util_percent_ >= 0
+        ? std::clamp(gpu_util_percent_ / 100.0, 0.0, 1.0) : 0.0;
+    const double cpu_ratio = cpu_cores_ > 0
+        ? std::clamp(static_cast<double>(process_cpu_percent_) / (cpu_cores_ * 100.0), 0.0, 1.0) : 0.0;
+    // 显存占用是准入/告警指标，不是计算负载：降低推理 FPS 不会释放模型权重。
+    load_ = std::max(gpu_util, cpu_ratio);
+
+    if (load_ >= 0.70) constrained_ = true;
+    else if (load_ < 0.55) constrained_ = false;
+
+    std::unordered_map<std::string, int> nodes_per_pipeline;
+    for (const auto& [key, _] : nodes_) nodes_per_pipeline[key.pipeline]++;
+    const int pipeline_count = static_cast<int>(nodes_per_pipeline.size());
+    // 同一 pipeline 的多个检测模型不算“多路”，否则单路双模型会被默认降频。
+    const bool constrained = pipeline_count > 1 || constrained_;
+    const double load_factor = load_ >= 0.85 ? 0.50 : (load_ >= 0.70 ? 0.75 : 1.0);
+
+    for (auto& [key, st] : nodes_) {
+
+        if (st.last_tick_ms > 0 && now_ms > st.last_tick_ms) {
+            const double seconds = (now_ms - st.last_tick_ms) / 1000.0;
+            st.measured_fps = (st.infer_count - st.tick_infer_count) / seconds;
+            st.measured_skip_fps = (st.skip_count - st.tick_skip_count) / seconds;
+        }
+        st.tick_infer_count = st.infer_count;
+        st.tick_skip_count = st.skip_count;
+        st.last_tick_ms = now_ms;
+
+        double desired = 0.0;
+        if (constrained) {
+            // 未显式配置上限时，多路/高负载场景按 15 FPS 作为自动上限。
+            // 同一 pipeline 内多个检测模型再按模型数平方根分摊，避免总预算超发。
+            const double cap = st.max_fps > 0 ? static_cast<double>(st.max_fps) : 15.0;
+            const int siblings = std::max(1, nodes_per_pipeline[key.pipeline]);
+            const double fair = cap / std::sqrt(
+                static_cast<double>(std::max(1, pipeline_count) * siblings));
+            const double priority_weight = 1.0 + (st.priority - 1) * 0.2;
+            desired = fair * priority_weight * load_factor;
+            desired = clampFps(desired, st.min_fps,
+                               st.max_fps > 0 ? st.max_fps : static_cast<int>(cap));
+        } else if (st.max_fps > 0) {
+            desired = st.max_fps;
+        }
+
+        // 延迟反馈：共享引擎串行或前处理变慢时，单次推理耗时已经超过
+        // 目标间隔，继续按 target 发帧只会积压队列；按 EWMA 上限收敛。
+        if (desired > 0.0 && st.ewma_latency_ms > 1.0) {
+            const double latency_cap = std::max(
+                static_cast<double>(st.min_fps), 1000.0 / st.ewma_latency_ms);
+            desired = std::min(desired, latency_cap);
+            if (st.max_fps > 0) {
+                desired = std::min(desired, static_cast<double>(st.max_fps));
+            }
+        }
+
+        if (st.target_fps <= 0.0) {
+            st.target_fps = desired;
+        } else if (desired <= 0.0) {
+            st.target_fps = 0.0;
+        } else if (desired < st.target_fps) {
+            // 压力上升立即降频，避免队列积压和延迟继续恶化。
+            st.target_fps = desired;
+        } else if (desired > st.target_fps && load_ < 0.65) {
+            // 压力下降时缓慢升频，避免在阈值附近来回振荡。
+            const double step = std::max(1.0, st.target_fps * 0.15);
+            st.target_fps = std::min(desired, st.target_fps + step);
+        }
+    }
+
+    last_tick_ms_ = now_ms;
+}
+
+InferenceScheduler::Admission InferenceScheduler::canAdmit(int running_pipelines,
+                                                           int gpu_free_mb) const {
+    Admission result;
+    const int max_pipelines = envInt("AI_STREAM_MAX_PIPELINES", 16);
+    // 默认关闭显存阈值，避免 CPU/OpenVINO/共享引擎管道被 GPU 占用误伤；
+    // GPU 部署建议显式设置 AI_STREAM_MIN_FREE_GPU_MB=512。
+    const int min_free_mb = envInt("AI_STREAM_MIN_FREE_GPU_MB", 0);
+
+    if (max_pipelines > 0 && running_pipelines >= max_pipelines) {
+        result.ok = false;
+        result.reason = "已达到最大并行路数 " + std::to_string(max_pipelines) +
+                        "，请先停止其他管道或调大 AI_STREAM_MAX_PIPELINES";
+        return result;
+    }
+    if (min_free_mb > 0 && gpu_free_mb >= 0 && gpu_free_mb < min_free_mb) {
+        result.ok = false;
+        result.reason = "GPU 空闲显存不足（剩余 " + std::to_string(gpu_free_mb) +
+                        " MB，要求至少 " + std::to_string(min_free_mb) +
+                        " MB，可用 AI_STREAM_MIN_FREE_GPU_MB 调整）";
+        return result;
+    }
+    return result;
+}
+
+nlohmann::json InferenceScheduler::snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    nlohmann::json out;
+    out["active_nodes"] = nodes_.size();
+    out["gpu_used_mb"] = gpu_used_mb_;
+    out["gpu_total_mb"] = gpu_total_mb_;
+    out["gpu_util_percent"] = gpu_util_percent_;
+    out["process_cpu_percent"] = process_cpu_percent_;
+    out["cpu_cores"] = cpu_cores_;
+    out["load"] = load_;
+    out["constrained"] = constrained_;
+    out["last_tick_ms"] = last_tick_ms_;
+
+    nlohmann::json nodes = nlohmann::json::array();
+    for (const auto& [key, st] : nodes_) {
+        nodes.push_back({
+            {"pipeline", key.pipeline},
+            {"node", key.node},
+            {"min_fps", st.min_fps},
+            {"max_fps", st.max_fps},
+            {"priority", st.priority},
+            {"target_fps", st.target_fps},
+            {"actual_fps", st.measured_fps},
+            {"skip_fps", st.measured_skip_fps},
+            {"latency_ms", st.ewma_latency_ms},
+            {"last_run_ms", st.last_run_ms},
+            {"infer_count", st.infer_count},
+            {"skip_count", st.skip_count},
+            {"stale_count", st.stale_count},
+            {"backward_count", st.backward_count},
+            {"jump_count", st.jump_count}
+        });
+    }
+    out["nodes"] = std::move(nodes);
+    return out;
+}
+
+void InferenceScheduler::reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    nodes_.clear();
+    gpu_used_mb_ = 0;
+    gpu_total_mb_ = 0;
+    gpu_util_percent_ = -1;
+    process_cpu_percent_ = 0;
+    cpu_cores_ = 0;
+    load_ = 0.0;
+    constrained_ = false;
+    last_tick_ms_ = 0;
+}
+
+} // namespace core
+} // namespace ai_stream

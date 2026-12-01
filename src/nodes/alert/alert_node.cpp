@@ -56,6 +56,7 @@ void AlertNode::onShutdown() {
     stopPool();
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& r : rules_) r->reset();
+    last_alert_results_.clear();
     LOG_INFO("[AlertNode] Stopped");
 }
 
@@ -127,16 +128,44 @@ void AlertNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         broadcast(packet);
         return;
     }
+
+    // 本帧没有真实推理：告警规则不推进，但把上一帧结果挂回去供绘制。
+    if (infer_packet->inference_skipped) {
+        infer_packet->alert_result = last_alert_results_;
+        broadcast(infer_packet);
+        return;
+    }
+
+    // 融合包可能混合新鲜框与缓存框；规则只消费新鲜观测。
+    std::shared_ptr<core::InferenceResultPacket> rule_packet = infer_packet;
+    const bool has_stale = std::any_of(
+        infer_packet->detections.begin(), infer_packet->detections.end(),
+        [](const core::InferenceResultPacket::BBox& det) { return det.stale; });
+    if (has_stale) {
+        auto filtered = std::make_shared<core::InferenceResultPacket>(*infer_packet);
+        filtered->detections.erase(
+            std::remove_if(filtered->detections.begin(), filtered->detections.end(),
+                           [](const core::InferenceResultPacket::BBox& det) { return det.stale; }),
+            filtered->detections.end());
+        if (filtered->detections.empty()) {
+            infer_packet->alert_result = last_alert_results_;
+            broadcast(infer_packet);
+            return;
+        }
+        rule_packet = std::move(filtered);
+    }
+
     auto all_alert_results = enable_parallel_.load()
-        ? process_all_alerts_parallel(infer_packet)
-        : process_all_alerts_sequence(infer_packet);
+        ? process_all_alerts_parallel(rule_packet)
+        : process_all_alerts_sequence(rule_packet);
     for (auto& r : all_alert_results) {
         if (r.alert_events.empty()) continue;
         for (auto& e : r.alert_events) {
             LOG_INFO_FMT("[AlertNode] Alert: {}-{}-status({}-{})", e.alert_name, rules::alertTypeMap[e.alert_type],static_cast<int>(e.status),e.description);
         }
     }
-    infer_packet->alert_result = std::move(all_alert_results);
+    infer_packet->alert_result = all_alert_results;
+    last_alert_results_ = std::move(all_alert_results);
     broadcast(infer_packet);
 }
 

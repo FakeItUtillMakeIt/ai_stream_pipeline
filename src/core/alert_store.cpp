@@ -155,7 +155,13 @@ void AlertStore::loadLocked() {
 
 void AlertStore::append(json record) {
     std::lock_guard<std::mutex> lk(m_);
-    if (!record.contains("ts") || !record["ts"].is_number()) record["ts"] = (int64_t)0;
+    // 部分调用方（如 VLM 闸门审计）只写 post_gate，不带 ts；
+    // 这里统一补当前墙钟时间，避免告警记录时间显示为 "-"。
+    if (!record.contains("ts") || !record["ts"].is_number() ||
+        record["ts"].get<int64_t>() <= 0) {
+        record["ts"] = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
     std::string uid = uidOf(record);
     record["uid"] = uid;
     json persisted;

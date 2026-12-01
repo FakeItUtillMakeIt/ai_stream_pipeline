@@ -120,6 +120,35 @@ TEST_F(FusionFixture, MergeTwoSourcesNoOffset) {
     EXPECT_NE(std::find(names.begin(), names.end(), "fire"), names.end());
 }
 
+// 融合必须保留每个框的 stale 标记，否则 Tracker 会把缓存框当新观测。
+TEST_F(FusionFixture, PreservesPerDetectionStaleFlag) {
+    setup({
+        {"mode", "detection_merge"},
+        {"detection_sources", {"infer1", "infer2"}},
+        {"wait_timeout_ms", 500}
+    });
+
+    auto stale = makeDetResult("infer1", 1, 9, {{0, "person"}});
+    stale->detections[0].stale = true;
+    stale->inference_skipped = true;
+    auto fresh = makeDetResult("infer2", 1, 9, {{1, "helmet"}});
+
+    fusion->pushData(stale);
+    fusion->pushData(fresh);
+
+    ASSERT_TRUE(waitUntil([&] { return sink->count() >= 1; }));
+    auto merged = std::dynamic_pointer_cast<InferenceResultPacket>(sink->received()[0]);
+    ASSERT_NE(merged, nullptr);
+    ASSERT_EQ(merged->detections.size(), 2u);
+    EXPECT_FALSE(merged->inference_skipped);
+
+    int stale_count = 0;
+    for (const auto& det : merged->detections) {
+        if (det.stale) stale_count++;
+    }
+    EXPECT_EQ(stale_count, 1);
+}
+
 // 配置 class_offsets：对应来源 class_id 加偏移，class_name 不变
 TEST_F(FusionFixture, MergeWithClassOffset) {
     setup({
