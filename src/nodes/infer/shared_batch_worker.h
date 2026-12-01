@@ -1,0 +1,82 @@
+// src/nodes/infer/shared_batch_worker.h
+// 跨流水线共享批量推理内核：多个客户端把帧请求投递到同一条队列，
+// 由单线程合批后调用一次 process，再按请求把结果拆回去。
+#pragma once
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "ai_stream/core/packet.h"
+
+namespace ai_stream {
+namespace nodes {
+
+using BatchProcessFn = std::function<
+    std::vector<std::shared_ptr<core::InferenceResultPacket>>(
+        const std::vector<std::shared_ptr<core::VideoFramePacket>>&)>;
+
+class SharedBatchWorker {
+public:
+    // label 用于日志与 Prometheus 的 model 标签；max_batch 为单次推理帧数上限，
+    // wait_ms 为拿到首个请求后继续凑批的最长等待时间。
+    SharedBatchWorker(std::string label, int max_batch, int wait_ms,
+                      BatchProcessFn process);
+    ~SharedBatchWorker();
+
+    SharedBatchWorker(const SharedBatchWorker&) = delete;
+    SharedBatchWorker& operator=(const SharedBatchWorker&) = delete;
+
+    // 同步提交 1..max_batch 帧，等待本请求所属 batch 完成。
+    // 超过 max_batch 或空请求抛 std::invalid_argument；
+    // 等待超过 5 秒、worker 已停止或 process 抛异常时抛 std::runtime_error。
+    std::vector<std::shared_ptr<core::InferenceResultPacket>> submit(
+        std::vector<std::shared_ptr<core::VideoFramePacket>> frames);
+
+    nlohmann::json snapshot() const;
+    std::string formatPrometheus() const;
+
+private:
+    struct Request {
+        std::vector<std::shared_ptr<core::VideoFramePacket>> frames;
+        std::promise<std::vector<std::shared_ptr<core::InferenceResultPacket>>> promise;
+        std::chrono::steady_clock::time_point enqueued_at;
+    };
+
+    void run();
+    void dispatchBatch(const std::vector<std::shared_ptr<Request>>& batch);
+    void failBatch(const std::vector<std::shared_ptr<Request>>& batch,
+                   const std::string& reason);
+
+    std::string label_;
+    int max_batch_;
+    int wait_ms_;
+    BatchProcessFn process_;
+
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::shared_ptr<Request>> queue_;
+    bool running_ = true;
+    std::thread thread_;
+
+    // 统计使用独立 mutex，避免合批线程与 snapshot 相互阻塞请求队列。
+    mutable std::mutex stats_mutex_;
+    uint64_t batches_ = 0;
+    uint64_t frames_ = 0;
+    uint64_t requests_ = 0;
+    double total_wait_ms_ = 0.0;
+    double total_infer_ms_ = 0.0;
+};
+
+} // namespace nodes
+} // namespace ai_stream

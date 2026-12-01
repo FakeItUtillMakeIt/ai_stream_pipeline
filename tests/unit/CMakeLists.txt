@@ -33,6 +33,7 @@ add_executable(test_nodes
     nodes/test_source_lifecycle.cpp
     nodes/test_detection_scheduler.cpp
     nodes/test_engine_pool.cpp
+    nodes/test_shared_batch_worker.cpp
 )
 
 target_compile_definitions(test_nodes PRIVATE

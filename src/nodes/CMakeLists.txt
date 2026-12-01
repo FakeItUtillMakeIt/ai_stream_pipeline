@@ -28,6 +28,7 @@ endif()
 # 所有平台都编译：无 CUDA/RKNN/Ascend 后端时节点以 mock 模式运行
 # （生成假检测框），保证流水线可在无推理硬件的环境构建与验证。
 list(APPEND NODES_SOURCES infer/detection_infer.cpp)
+list(APPEND NODES_SOURCES infer/shared_batch_worker.cpp)
 
 # 无 CUDA 平台：detection_infer 中的 CUDA Runtime 调用由链接桩满足
 if(NOT WITH_CUDA)
