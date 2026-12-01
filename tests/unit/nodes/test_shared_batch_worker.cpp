@@ -545,3 +545,18 @@ TEST(SharedBatchWorkerPoolTest, EnvOverridesWaitAndClampsMaxBatch) {
         EXPECT_EQ(resolveSharedBatchMax(8), 1);
     }
 }
+
+TEST(SharedBatchWorkerPoolTest, WorkerLabelDisambiguatesSameModelConfig) {
+    SharedBatchWorkerSpec a;
+    a.model_path = "/models/a.engine";
+    a.precision = "fp16";
+    a.class_names = {"person", "helmet"};
+
+    SharedBatchWorkerSpec b = a;
+    b.confidence = 0.4f;
+
+    EXPECT_EQ(detail::workerLabel(a), detail::workerLabel(a));
+    EXPECT_NE(detail::workerLabel(a), detail::workerLabel(b));
+    EXPECT_EQ(detail::workerLabel(a).rfind(a.model_path + "#", 0), 0u);
+    EXPECT_EQ(detail::workerLabel(b).rfind(b.model_path + "#", 0), 0u);
+}

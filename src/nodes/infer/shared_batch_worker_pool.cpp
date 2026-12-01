@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <iomanip>
@@ -93,6 +94,20 @@ std::string SharedBatchWorkerSpec::key() const {
     return oss.str();
 }
 
+std::string detail::workerLabel(const SharedBatchWorkerSpec& spec) {
+    // FNV-1a 64：稳定、无外部依赖，足以区分同一模型路径下的配置组合。
+    uint64_t hash = 14695981039346656037ULL;
+    for (const unsigned char ch : spec.key()) {
+        hash ^= ch;
+        hash *= 1099511628211ULL;
+    }
+
+    std::ostringstream oss;
+    oss << spec.model_path << '#' << std::hex << std::setfill('0')
+        << std::setw(16) << hash;
+    return oss.str();
+}
+
 SharedBatchWorkerPool& SharedBatchWorkerPool::instance() {
     static SharedBatchWorkerPool pool;
     return pool;
@@ -146,7 +161,7 @@ std::shared_ptr<SharedBatchWorker> SharedBatchWorkerPool::acquire(
     std::shared_ptr<SharedBatchWorker> worker;
     try {
         worker = std::make_shared<SharedBatchWorker>(
-            spec.model_path, actual_batch, wait_ms,
+            detail::workerLabel(spec), actual_batch, wait_ms,
             [executor](const std::vector<std::shared_ptr<core::VideoFramePacket>>&
                            frames) {
                 return executor->processBatchForShared(frames);

@@ -39,6 +39,14 @@ int sharedBatchWaitMsFromEnv();
 // 读取 AI_STREAM_BATCH_MAX（存在时覆盖 spec 值），并限制在 1..32。
 int resolveSharedBatchMax(int spec_max_batch);
 
+namespace detail {
+
+// Prometheus/worker label：<model_path>#<spec.key() 的 FNV-1a 短哈希>。
+// 同一模型路径的不同配置必须产生不同 series。
+std::string workerLabel(const SharedBatchWorkerSpec& spec);
+
+} // namespace detail
+
 class SharedBatchWorkerPool {
 public:
     static SharedBatchWorkerPool& instance();
