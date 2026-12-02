@@ -238,7 +238,46 @@
 - `capacity_fps` 是 worker 最近活跃期的实际吞吐，`max_throughput_fps` 是不含
   合批等待的推理上限；
 - 跳过的帧仍会输出当前视频帧并复用上一轮检测/跟踪结果，因此降的是推理 FPS，
-  不是 sink 视频 FPS。relation/action 等非 detection 节点仍按各自配置运行。
+  不是 sink 视频 FPS。
+
+非 detection 重模型（relation/action/pose）也会按活跃路数动态隔帧：
+
+| 活跃路数 | 动态 stride |
+|---|---|
+| `1~4` | `1`（按配置原速率） |
+| `5~8` | `2` |
+| `9~16` | `4` |
+| `>16` | `6` |
+
+relation 节点额外做了两项保护：
+- **共享模型实例**：同模型路径/精度/阈值配置的多路复用同一个关系引擎，避免每路
+  加载一份大模型把显存打满；推理在共享锁内串行执行。
+- **异步推理**：packet 路径只提交最新一帧任务（旧任务被替换），并复用最近
+  1.5s 内的关系结果；关系推理在独立线程执行，sink 不再等待关系模型。
+  因此关系 FPS 降低不会再拖慢视频输出。
+
+### 16 路容量实测（RTX 5060 8GB + i5-14400）
+
+仅保留 YOLO 检测、关闭 relation/action/pose、关闭 evidence 视频录制、所有节点
+`queue.capacity=8` 时，16 路 1280x720 可稳定在约 **22~28 FPS**：
+
+- 进程 RSS 约 `4.0GB`，GPU 显存约 `6.1~6.4GB`，进程 CPU 约 `260~470%`；
+- YOLO 每路 `detector_config.inference.min_fps=6` 时，实测每路约
+  `4.2~5.3 FPS`（合计 `68~86 FPS`），视频 sink 仍保持约 `24 FPS`；
+  `min_fps=7` 可到每路约 `4.5~6.0 FPS`，但 sink 偶发掉到 `20 FPS`；
+  `min_fps=8` 开始出现队列积压，sink 会掉到 `16~20 FPS`，不建议；
+- 关键限制不是显存，而是 **GeForce NVENC 并发会话数**：本机最多 12 路
+  `h264_nvenc`，第 13 路开始出现 `OpenEncodeSessionEx failed: incompatible
+  client key (21)`，自动回退 `libx264`；
+- 软编回退必须使用 `preset=ultrafast`、`tune=zerolatency`、`threads=2`
+  （`encoder_base.cpp` 已内置）；默认 `medium` 会吃满 CPU，把全部通道拖到
+  `1~4 FPS`；
+- evidence 视频录制会为每路再开一个编码器，等于翻倍消耗 NVENC 会话；16 路
+  部署建议关闭 evidence 视频或只在事件触发时启动；
+- 若要 16 路全部硬编，需要 Quadro/数据中心卡或解除 NVENC 会话限制的驱动。
+
+部署 16 路时还应结合 `AI_STREAM_MAX_PIPELINES`、`AI_STREAM_MIN_FREE_GPU_MB`
+做准入。
 
 `gpu_util_percent=-1` 表示当前平台不可读。Jetson 走 sysfs，x86 优先动态加载 NVML，不依赖硬链接。
 
@@ -248,10 +287,11 @@
 |---|---|---|
 | `AI_STREAM_MAX_PIPELINES` | `16` | 容量准入的最大并行路数；`<=0` 关闭路数限制 |
 | `AI_STREAM_MIN_FREE_GPU_MB` | `0` | 启动新管道要求的最小 GPU 空闲显存；`0` 默认关闭，GPU 部署建议设为 `512` |
-| `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，目前覆盖 detection_infer）；会串行推理并关闭 CUDA Graph |
+| `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，覆盖 detection_infer）；会串行推理并关闭 CUDA Graph。relation 模型不依赖该开关，始终按模型配置进程内共享 |
 | `AI_STREAM_BATCH_INFERENCE` | `0` | 设为 `1` 时所有检测节点默认开启跨路合批推理；节点 `detector_config.batch_inference` 配置优先 |
 | `AI_STREAM_BATCH_MAX` | `8` | 合批最大帧数，限制在 `1..32`；节点默认 `max_batch=8` |
 | `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批等待的上限；实际值按活跃路数动态收敛（≤2 路 5ms、3~4 路 20ms、5~8 路 25ms），限制在 `0..200` |
+| `AI_STREAM_BATCH_WARMUP_MS` | `10000` | 合批节点冷启动窗口；>4 路时窗口内先按 2 FPS 推理，等解码/编码器初始化完成后再升到 `min_fps`，避免瞬时打满显存 |
 | `AI_STREAM_GPU_LOAD_PATH` | 空 | 覆盖 Jetson GPU 负载 sysfs 路径 |
 
 单节点也可在 `detector_config.inference` 中配置：

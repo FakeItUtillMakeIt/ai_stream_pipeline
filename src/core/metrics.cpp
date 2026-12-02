@@ -275,6 +275,13 @@ int processCpuPercentSample() {
 #endif
 }
 
+int inferenceStrideForActivePipelines(int active_pipelines) {
+    if (active_pipelines <= 4) return 1;
+    if (active_pipelines <= 8) return 2;
+    if (active_pipelines <= 16) return 4;
+    return 6;
+}
+
 int gpuUtilizationPercent() {
 #if defined(__linux__)
     const int sysfs = readSysfsGpuUtilPercent();

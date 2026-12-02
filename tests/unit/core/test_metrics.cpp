@@ -52,6 +52,16 @@ TEST(MetricsTest, PrometheusLabelEscaping) {
     mc.resetAll();
 }
 
+TEST(MetricsTest, InferenceStrideScalesWithActivePipelines) {
+    EXPECT_EQ(inferenceStrideForActivePipelines(1), 1);
+    EXPECT_EQ(inferenceStrideForActivePipelines(4), 1);
+    EXPECT_EQ(inferenceStrideForActivePipelines(5), 2);
+    EXPECT_EQ(inferenceStrideForActivePipelines(8), 2);
+    EXPECT_EQ(inferenceStrideForActivePipelines(9), 4);
+    EXPECT_EQ(inferenceStrideForActivePipelines(16), 4);
+    EXPECT_EQ(inferenceStrideForActivePipelines(17), 6);
+}
+
 TEST(MetricsTest, DroppedCounter) {
     auto& mc = MetricsCollector::instance();
     mc.resetAll();

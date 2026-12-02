@@ -168,6 +168,30 @@ TEST_F(InferenceSchedulerTest, SlowInferenceCapsTargetByLatency) {
     EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 2.0);
 }
 
+TEST_F(InferenceSchedulerTest, BatchedManyClientsStartAtMinFpsBeforeCapacityKnown) {
+    // 容量未上报前，>4 路不能按 target=0 满速提交，否则会瞬间打满 worker。
+    for (int i = 0; i < 5; ++i) {
+        scheduler().registerNode("boot" + std::to_string(i), "infer", 4, 0, 1,
+                                 true, "workerBoot");
+    }
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    for (int i = 0; i < 5; ++i) {
+        auto node = findNode(scheduler().snapshot(), "boot" + std::to_string(i), "infer");
+        EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 4.0);
+    }
+
+    // 1~4 路仍保持不限制（target=0），首个 tick 后自动满帧。
+    for (int i = 0; i < 4; ++i) {
+        scheduler().registerNode("smallBoot" + std::to_string(i), "infer", 4, 0, 1,
+                                 true, "workerSmallBoot");
+    }
+    scheduler().tick(2000, 100, 8000, 10, 100, 16);
+    for (int i = 0; i < 4; ++i) {
+        auto node = findNode(scheduler().snapshot(), "smallBoot" + std::to_string(i), "infer");
+        EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 0.0);
+    }
+}
+
 TEST_F(InferenceSchedulerTest, BatchedCapacityKeepsSmallDeploymentsFullAndSharesLargeOnes) {
     // 1~4 路：不因容量估算降采样，少路优先画质/召回。
     for (int i = 0; i < 4; ++i) {

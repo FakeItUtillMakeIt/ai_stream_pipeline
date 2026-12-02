@@ -12,6 +12,7 @@
 #include <string>
 #include <memory>
 #include <deque>
+#include <unordered_map>
 
 namespace ai_stream {
 namespace nodes {
@@ -45,6 +46,9 @@ public:
 private:
     // 处理单帧 InferenceResultPacket
     void processFrame(std::shared_ptr<core::InferenceResultPacket> packet);
+
+    // 按活跃路数动态隔帧：高路数时降低姿态推理频率，跳过帧复用上一轮结果。
+    int effectiveStride();
 
     // GPU 路径：设备端 BGR 原图 + 检测框（boxes_7），后端内部完成
     // GPU crop/letterbox/normalize 与推理，随后解码关键点。
@@ -84,6 +88,13 @@ private:
     std::vector<std::string> class_names_ = {
         "person"
     };
+
+    // 动态隔帧状态
+    int64_t pose_frame_counter_ = 0;
+    int dynamic_stride_ = 1;
+    int64_t stride_checked_ms_ = 0;
+    std::unordered_map<uint32_t, std::vector<core::InferenceResultPacket::PoseResult>>
+        last_pose_results_;
 };
 
 } // namespace nodes

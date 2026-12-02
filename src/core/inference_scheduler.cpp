@@ -47,6 +47,28 @@ void InferenceScheduler::registerNode(const std::string& pipeline_id,
     st.priority = std::clamp(priority, 0, 2);
     st.batched = batched;
     st.worker_key = worker_key;
+    st.registered_ms = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+    // batched 节点在首个 tick 之前没有 worker 容量数据。若此时 target=0，
+    // 多路会同时按源帧率满速提交，瞬间把共享 worker 队列和显存打满，
+    // 之后再也降不下来。超过 4 路时先按 min_fps 保守启动，tick 后再按
+    // 容量调整；1~4 路仍保持满帧。
+    if (st.batched) {
+        int clients = 0;
+        for (const auto& [k, other] : nodes_) {
+            if (other.batched && other.worker_key == worker_key) clients++;
+        }
+        if (clients > 4) {
+            // 冷启动先按 2 FPS 跑，避免编码器/解码器初始化期间把 worker
+            // 队列和显存瞬时打满；tick 完成 warmup 后再升到 min_fps。
+            const double boot_fps = std::min(2, std::max(1, st.min_fps));
+            for (auto& [k, other] : nodes_) {
+                if (other.batched && other.worker_key == worker_key &&
+                    other.target_fps <= 0.0) {
+                    other.target_fps = boot_fps;
+                }
+            }
+        }
+    }
     if (st.target_fps > 0.0) {
         st.target_fps = clampFps(st.target_fps, st.min_fps, st.max_fps);
     }
@@ -140,15 +162,22 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
     else if (load_ < 0.55) constrained_ = false;
 
     std::unordered_map<std::string, int> nodes_per_pipeline;
+    std::unordered_map<std::string, int> batched_clients;
     for (const auto& [key, st] : nodes_) {
         // batched 节点由共享 worker 限流，不参与非 batched 的公平分配；
         // 统计时排除它们，避免抬高 pipeline/sibling 分母拉低其他节点。
-        if (!st.batched) nodes_per_pipeline[key.pipeline]++;
+        if (!st.batched) {
+            nodes_per_pipeline[key.pipeline]++;
+        } else {
+            batched_clients[st.worker_key]++;
+        }
     }
     const int pipeline_count = static_cast<int>(nodes_per_pipeline.size());
     // 同一 pipeline 的多个检测模型不算“多路”，否则单路双模型会被默认降频。
     const bool constrained = pipeline_count > 1 || constrained_;
     const double load_factor = load_ >= 0.85 ? 0.50 : (load_ >= 0.70 ? 0.75 : 1.0);
+    // 冷启动窗口内先压到 2 FPS，等解码/编码器初始化完成后再升到 min_fps。
+    const int warmup_ms = std::max(0, envInt("AI_STREAM_BATCH_WARMUP_MS", 10000));
 
     for (auto& [key, st] : nodes_) {
 
@@ -167,10 +196,15 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
         if (st.batched) {
             double desired = static_cast<double>(st.max_fps);
             auto capacity_it = batch_capacity_.find(st.worker_key);
-            if (capacity_it != batch_capacity_.end() &&
+            const bool has_capacity =
+                capacity_it != batch_capacity_.end() &&
                 capacity_it->second.active_clients > 0 &&
-                capacity_it->second.capacity_fps > 0.0) {
-                const int clients = capacity_it->second.active_clients;
+                capacity_it->second.capacity_fps > 0.0;
+            // worker 尚未上报容量时用注册节点数兜底，避免 16 路首帧全速提交。
+            const int clients = has_capacity
+                ? capacity_it->second.active_clients
+                : std::max(1, batched_clients[st.worker_key]);
+            if (has_capacity) {
                 if (st.max_fps > 0) {
                     const double fair_share =
                         capacity_it->second.capacity_fps / clients * 0.9;
@@ -181,9 +215,22 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
                 } else {
                     desired = 0.0;
                 }
-                if (desired > 0.0) {
-                    desired = clampFps(desired, st.min_fps, st.max_fps);
-                }
+            } else if (st.max_fps > 0) {
+                desired = st.max_fps;
+            } else if (clients > 4) {
+                desired = st.min_fps;
+            } else {
+                desired = 0.0;
+            }
+
+            const bool warming = warmup_ms > 0 && st.registered_ms > 0 &&
+                now_ms >= st.registered_ms &&
+                now_ms - st.registered_ms < warmup_ms;
+            const int effective_min = warming
+                ? std::min(2, std::max(1, st.min_fps))
+                : std::max(1, st.min_fps);
+            if (desired > 0.0) {
+                desired = clampFps(desired, effective_min, st.max_fps);
             }
             st.target_fps = desired;
             continue;

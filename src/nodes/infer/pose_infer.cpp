@@ -1,11 +1,13 @@
 // src/nodes/infer/pose_infer.cpp
 #include "pose_infer.h"
 #include "pose_postprocess.h"
+#include "ai_stream/core/metrics.h"
 #include "ai_stream/core/packet.h"
 #include "registry/node_factory.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 
 #include <opencv2/opencv.hpp>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -117,6 +119,16 @@ void PoseInferNode::onShutdown() {
     LOG_INFO_FMT("[PoseInfer] Stopped");
 }
 
+int PoseInferNode::effectiveStride() {
+    const int64_t now = utils::TimeUtil::currentTimeMs();
+    if (stride_checked_ms_ == 0 || now - stride_checked_ms_ >= 1000) {
+        dynamic_stride_ = core::inferenceStrideForActivePipelines(
+            core::MetricsCollector::instance().activePipelineCount());
+        stride_checked_ms_ = now;
+    }
+    return std::max(1, dynamic_stride_);
+}
+
 void PoseInferNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
     if (!packet) return;
 
@@ -136,8 +148,22 @@ void PoseInferNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         return;
     }
 
+    // 高路数时按动态 stride 隔帧推理；跳过帧复用上一轮姿态结果，
+    // 保证下游拿到稳定关键点，同时不阻塞视频主链路。
+    const int stride = effectiveStride();
+    if (stride > 1 && (++pose_frame_counter_ % stride) != 0) {
+        auto it = last_pose_results_.find(packet_infer->stream_id);
+        if (it != last_pose_results_.end()) {
+            packet_infer->pose_results = it->second;
+        }
+        packet_infer->inference_skipped = true;
+        broadcast(packet_infer);
+        return;
+    }
+
     auto t0 = std::chrono::high_resolution_clock::now();
     processFrame(packet_infer);
+    last_pose_results_[packet_infer->stream_id] = packet_infer->pose_results;
     auto t1 = std::chrono::high_resolution_clock::now();
 
     float infer_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();

@@ -56,6 +56,8 @@ public:
     void setActivePipelines(int count);
     void setTotalPipelines(int count);
 
+    int activePipelineCount() const { return active_pipelines_.load(); }
+
     NodeMetrics getNodeMetrics(const std::string& pipeline_id, const std::string& node_name) const;
     std::vector<NodeMetrics> getPipelineMetrics(const std::string& pipeline_id) const;
     std::unordered_map<std::string, std::vector<NodeMetrics>> getAllMetrics() const;
@@ -129,6 +131,9 @@ int processGpuMemoryMb();
 
 /** 当前进程 CPU 使用率（100 = 1 个核心），需周期性调用（约 1s 一次） */
 int processCpuPercentSample();
+
+/** 非检测类重模型（relation/action/pose）按运行路数降采样的隔帧步长。 */
+int inferenceStrideForActivePipelines(int active_pipelines);
 
 /** 当前 GPU 利用率（0~100）；不可读返回 -1。
  *  Jetson 走 sysfs，x86 优先动态加载 NVML，不引入硬链接依赖。 */

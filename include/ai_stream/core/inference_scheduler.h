@@ -75,6 +75,7 @@ private:
         int priority = 1;
         bool batched = false;
         std::string worker_key;
+        int64_t registered_ms = 0;
         double target_fps = 0.0;      // 0 = 不限制（跟随输入帧率）
         double ewma_latency_ms = 0.0;
         double measured_fps = 0.0;    // 最近调度周期的真实推理 FPS

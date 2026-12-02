@@ -105,11 +105,11 @@ void DetectionInferNode::setBatchSize(int batch_size) {
     }
     batch_size_ = batch_size;
     max_batch_size_ = batch_size;
-    // batched 客户端每帧同步 submit，队列需要吸收 worker 的合批等待；
-    // 只按 batch_size*4 会在 30 FPS 源上瞬间填满并持续 drop，worker 也
-    // 拿不到后续帧来形成更大的 batch。
+    // batched 客户端每帧同步 submit，队列需要吸收 worker 的合批等待。
+    // 队列里的每个包都持有 GPU 预处理帧（约 5MB），16 路时 32 深队列
+    // 会额外占 2GB+ 显存并反过来拖慢推理；8 帧已足够覆盖 25ms 合批窗口。
     const size_t queue_capacity = batch_inference_enabled_.load()
-        ? 32
+        ? 8
         : static_cast<size_t>(batch_size > 0 ? batch_size * 4 : 64);
     setQueueCapacity(queue_capacity);
     LOG_INFO_FMT("[DetectionInfer] Set batch size: {} (queue={})", batch_size, queue_capacity);

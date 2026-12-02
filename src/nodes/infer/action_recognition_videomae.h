@@ -72,6 +72,7 @@ private:
                               std::shared_ptr<void> owner, int64_t frame_id);
     void updateFrameBuffer(uint32_t stream_id, const cv::Mat& frame, int64_t frame_id);
     bool shouldRunInference(uint32_t stream_id);
+    int effectiveStride();
     std::vector<void*> getGpuClipFromBuffer(uint32_t stream_id);
     std::vector<cv::Mat> getClipFromBuffer(uint32_t stream_id);
 
@@ -115,6 +116,8 @@ private:
     mutable std::mutex mutex_;
     bool is_initialized_ = false;
     int device_id_ = 0;
+    int dynamic_stride_ = 1;
+    int64_t stride_checked_ms_ = 0;
 };
 
 } // namespace nodes

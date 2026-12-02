@@ -2,6 +2,7 @@
 #include "relation_recognition.h"
 
 #include "3rd_party/log_mgr/log_mgr.h"
+#include "ai_stream/core/metrics.h"
 #include "ai_stream/core/packet.h"
 #include "registry/node_factory.h"
 #include "utils/time_util.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 #ifdef WITH_CUDA
 #include "ai_stream/hal/gpu_buffer_pool.h"
 #include "ai_stream/hal/image_accelerator_factory.h"
@@ -23,15 +25,50 @@ namespace {
 constexpr int kLetterboxPad = 114;   // 与检测侧/关系模型训练一致的灰底
 }
 
+namespace detail {
+
+// 进程内共享的关系模型实例。多个 pipeline 配置相同时复用同一个引擎，
+// 避免每路各加载一份大模型把显存打满；推理用 mutex 串行化。
+struct SharedRelationEngine {
+    std::mutex mutex;
+    hal::RelationEnginePtr engine;
+
+    ~SharedRelationEngine() {
+        if (engine) {
+            engine->unload();
+            engine.reset();
+        }
+    }
+};
+
+namespace {
+
+std::mutex g_relation_registry_mutex;
+std::unordered_map<std::string, std::weak_ptr<SharedRelationEngine>> g_relation_engines;
+
+std::string relationEngineKey(const hal::RelationConfig& c, hal::RelationBackend backend) {
+    std::string k = c.model_path + "|" + c.predicate_bank_path + "|" +
+                    std::to_string(static_cast<int>(backend)) + "|" + c.precision + "|" +
+                    std::to_string(c.device_id) + "|" + std::to_string(c.img_size) + "|" +
+                    std::to_string(c.max_boxes) + "|" + std::to_string(c.batch_size) + "|" +
+                    std::to_string(c.score_threshold) + "|" + std::to_string(c.max_relations);
+    for (const auto& p : c.predicates) k += "|p:" + p;
+    for (const auto& kv : c.per_predicate_threshold)
+        k += "|t:" + kv.first + "=" + std::to_string(kv.second);
+    return k;
+}
+
+} // namespace
+} // namespace detail
+
 RelationRecognitionNode::RelationRecognitionNode() = default;
 
 RelationRecognitionNode::~RelationRecognitionNode() {
-    // 先卸载引擎（释放它引用的设备缓冲），再销毁流，避免析构顺序导致的
-    // cudaFree/stream 使用竞态。
-    if (engine_) {
-        engine_->unload();
-        engine_.reset();
-    }
+    // 先停掉队列 worker（会触发 onShutdown 并 join 推理线程），再释放引擎，
+    // 避免与并发推理发生 use-after-free。
+    stop();
+    shared_engine_.reset();
+    engine_ = nullptr;
 #ifdef WITH_CUDA
     if (cuda_stream_) {
         cudaStreamSynchronize(cuda_stream_);
@@ -58,11 +95,8 @@ bool RelationRecognitionNode::ensureGpu() {
             return false;
         }
     }
-    // 让 TRT 也用这条流：否则 enqueueV3 跑在 legacy default stream 上，
-    // 会和检测/预处理的 blocking stream 互相隐式同步，抬高节点延迟。
-    if (engine_) {
-        engine_->setCudaStream(cuda_stream_);
-    }
+    // 注意：共享引擎的 CUDA stream 在真正推理时、持有共享锁的情况下设置，
+    // 避免多个 pipeline 并发改同一引擎的 stream。
     return true;
 }
 #endif
@@ -73,8 +107,11 @@ void RelationRecognitionNode::setImageSize(int size) { cfg_.image_size = size; }
 void RelationRecognitionNode::setPredicates(const std::vector<std::string>& p) { cfg_.predicates = p; }
 void RelationRecognitionNode::setScoreThreshold(float t) {
     cfg_.score_threshold = t;
-    if (engine_)
-        engine_->setScoreThreshold(t);
+    if (shared_engine_) {
+        std::lock_guard<std::mutex> lock(shared_engine_->mutex);
+        if (shared_engine_->engine)
+            shared_engine_->engine->setScoreThreshold(t);
+    }
 }
 void RelationRecognitionNode::setBoundaryClasses(const std::vector<std::string>& c) { cfg_.boundary_classes = c; }
 void RelationRecognitionNode::setBoxConfidence(float c) { cfg_.box_confidence = c; }
@@ -150,17 +187,6 @@ bool RelationRecognitionNode::loadEngine() {
         }
     }
 
-    engine_ = factory.create(selected);
-    if (!engine_) {
-        LOG_ERROR("[Relation] no relation backend available "
-                  "(check WITH_TENSORRT/WITH_ASCEND build options)");
-        if (selected == hal::RelationBackend::AUTO) {
-            LOG_WARN("[Relation] running without relation inference");
-            return true;
-        }
-        return false;
-    }
-
     hal::RelationConfig hc;
     hc.model_path = cfg_.model_path;
     hc.predicate_bank_path = cfg_.predicate_bank_path;
@@ -174,21 +200,47 @@ bool RelationRecognitionNode::loadEngine() {
     hc.max_relations = cfg_.max_relations;
     hc.device_id = cfg_.device_id;
 
-    if (!engine_->loadModel(hc)) {
-        LOG_ERROR_FMT("[Relation] failed to load model: {}", cfg_.model_path);
-        engine_.reset();
-        // AUTO（如旧配置仍指向 .engine，但本机只有 Ascend）降级为不做关系，不阻断管道
-        if (selected == hal::RelationBackend::AUTO) {
-            LOG_WARN("[Relation] running without relation inference");
-            return true;
+    const std::string key = detail::relationEngineKey(hc, selected);
+    std::shared_ptr<detail::SharedRelationEngine> holder;
+    {
+        std::lock_guard<std::mutex> reg_lock(detail::g_relation_registry_mutex);
+        auto it = detail::g_relation_engines.find(key);
+        if (it != detail::g_relation_engines.end())
+            holder = it->second.lock();
+        if (!holder) {
+            auto created = factory.create(selected);
+            if (!created) {
+                LOG_ERROR("[Relation] no relation backend available "
+                          "(check WITH_TENSORRT/WITH_ASCEND build options)");
+                if (selected == hal::RelationBackend::AUTO) {
+                    LOG_WARN("[Relation] running without relation inference");
+                    return true;
+                }
+                return false;
+            }
+            if (!created->loadModel(hc)) {
+                LOG_ERROR_FMT("[Relation] failed to load model: {}", cfg_.model_path);
+                // AUTO（如旧配置仍指向 .engine，但本机只有 Ascend）降级为不做关系，不阻断管道
+                if (selected == hal::RelationBackend::AUTO) {
+                    LOG_WARN("[Relation] running without relation inference");
+                    return true;
+                }
+                return false;
+            }
+            holder = std::make_shared<detail::SharedRelationEngine>();
+            holder->engine = std::move(created);
+            detail::g_relation_engines[key] = holder;
         }
-        return false;
     }
+
+    shared_engine_ = holder;
+    engine_ = holder->engine.get();
     image_size_ = cfg_.image_size > 0 ? cfg_.image_size : engine_->getInputSize().first;
-    LOG_INFO_FMT("[Relation] model loaded {} backend={} size={} predicates={} boundary={}",
+    LOG_INFO_FMT("[Relation] model ready {} backend={} size={} predicates={} boundary={} shared_refs={}",
                  cfg_.model_path, engine_->getBackendName(), image_size_,
                  cfg_.predicates.empty() ? "(engine default)" : std::to_string(cfg_.predicates.size()),
-                 std::to_string(cfg_.boundary_classes.size()));
+                 std::to_string(cfg_.boundary_classes.size()),
+                 static_cast<int>(holder.use_count()));
     return true;
 }
 
@@ -199,16 +251,18 @@ bool RelationRecognitionNode::onStartup() {
     }
     if (!loadEngine())
         return false;
+    if (engine_)
+        startInferenceWorker();
     is_initialized_ = true;
     return true;
 }
 
 void RelationRecognitionNode::onShutdown() {
-    std::lock_guard<std::mutex> lock(engine_mutex_);
-    if (engine_) {
-        engine_->unload();
-        engine_.reset();
-    }
+    stopInferenceWorker();
+    // 共享引擎不在这里 unload：可能还有其他 pipeline 在用。释放引用即可，
+    // 最后一个持有者析构时统一卸载。
+    shared_engine_.reset();
+    engine_ = nullptr;
     is_initialized_ = false;
 }
 
@@ -231,7 +285,7 @@ cv::Mat RelationRecognitionNode::letterbox(const cv::Mat& src, float& scale,
 }
 
 void RelationRecognitionNode::fillTriplets(
-        const core::InferenceResultPacket& in,
+        int64_t timestamp_ms,
         const std::vector<hal::RelationTriplet>& triplets,
         const std::vector<std::string>& all_classes,
         const std::vector<int>& box_track_ids,
@@ -248,7 +302,7 @@ void RelationRecognitionNode::fillTriplets(
         r.object_class = all_classes[static_cast<size_t>(t.object_index)];
         r.predicate = t.predicate;
         r.confidence = t.score;
-        r.timestamp_ms = in.timestamp_ms;
+        r.timestamp_ms = timestamp_ms;
         r.subject_track_id = static_cast<size_t>(t.subject_index) < box_track_ids.size()
                                  ? box_track_ids[static_cast<size_t>(t.subject_index)]
                                  : -1;
@@ -259,62 +313,107 @@ void RelationRecognitionNode::fillTriplets(
     }
 }
 
-void RelationRecognitionNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
-    if (!packet)
-        return;
-    if (packet->type == core::PacketType::STREAM_END) {
-        broadcast(packet);
-        return;
+int RelationRecognitionNode::effectiveStride() {
+    const int64_t now = utils::TimeUtil::currentTimeMs();
+    if (stride_checked_ms_ == 0 || now - stride_checked_ms_ >= 1000) {
+        dynamic_stride_ = core::inferenceStrideForActivePipelines(
+            core::MetricsCollector::instance().activePipelineCount());
+        stride_checked_ms_ = now;
     }
-    auto in = std::dynamic_pointer_cast<core::InferenceResultPacket>(packet);
-    if (!in) {
-        broadcast(packet);
-        return;
+    return std::max(1, std::max(cfg_.run_every_n_frames, dynamic_stride_));
+}
+
+void RelationRecognitionNode::submitJob(RelationJob job) {
+    {
+        std::lock_guard<std::mutex> lock(job_mutex_);
+        if (job_stop_) return;
+        // 只保留最新一帧，旧任务被直接替换，避免推理慢时无限积压。
+        pending_job_ = std::make_unique<RelationJob>(std::move(job));
     }
-    if (!is_initialized_ || !engine_) {
-        broadcast(packet);
-        return;
+    job_cv_.notify_one();
+}
+
+void RelationRecognitionNode::attachLatestRelations(core::InferenceResultPacket& packet) {
+    std::lock_guard<std::mutex> lock(result_mutex_);
+    const int64_t now = utils::TimeUtil::currentTimeMs();
+    // 推理结果最多复用 1.5s；超时后清空，避免模型停摆时旧关系一直触发规则。
+    if (latest_result_ms_ > 0 && now - latest_result_ms_ <= 1500)
+        packet.relations = latest_relations_;
+    else
+        packet.relations.clear();
+}
+
+void RelationRecognitionNode::startInferenceWorker() {
+    stopInferenceWorker();
+    {
+        std::lock_guard<std::mutex> lock(job_mutex_);
+        job_stop_ = false;
+        pending_job_.reset();
     }
-    in->relations.clear();
-    // 隔帧降负载：非推理帧直接透传（relations 留空）。下游 child 规则靠
-    // max_disappear_count 容忍这些空帧，不影响"持续贴墙"的判定。
-    if (cfg_.run_every_n_frames > 1) {
-        if ((++frame_counter_ % cfg_.run_every_n_frames) != 0) {
-            broadcast(packet);
-            return;
+    {
+        std::lock_guard<std::mutex> lock(result_mutex_);
+        latest_relations_.clear();
+        latest_result_ms_ = 0;
+    }
+    infer_thread_ = std::thread(&RelationRecognitionNode::inferenceLoop, this);
+}
+
+void RelationRecognitionNode::stopInferenceWorker() {
+    {
+        std::lock_guard<std::mutex> lock(job_mutex_);
+        job_stop_ = true;
+        pending_job_.reset();
+    }
+    job_cv_.notify_all();
+    if (infer_thread_.joinable())
+        infer_thread_.join();
+}
+
+void RelationRecognitionNode::inferenceLoop() {
+    while (true) {
+        std::unique_ptr<RelationJob> job;
+        {
+            std::unique_lock<std::mutex> lock(job_mutex_);
+            job_cv_.wait(lock, [this] { return job_stop_ || pending_job_ != nullptr; });
+            if (job_stop_)
+                break;
+            job = std::move(pending_job_);
+        }
+        if (!job)
+            continue;
+
+        std::vector<core::InferenceResultPacket::RelationResult> relations;
+        const int64_t t0 = utils::TimeUtil::currentTimeMs();
+        const bool ok = computeRelations(job->source_mat, job->detections,
+                                         job->timestamp_ms, relations);
+        const int64_t cost = utils::TimeUtil::currentTimeMs() - t0;
+        last_infer_ms_ = cost;
+        if (ok) {
+            std::lock_guard<std::mutex> lock(result_mutex_);
+            latest_relations_ = std::move(relations);
+            latest_result_ms_ = utils::TimeUtil::currentTimeMs();
         }
     }
-    // source_mat 必须有：detection_infer 已在原图坐标里给框，这里再把同一张
-    // 原图 letterbox 到 448 去配它们。误用 mat（预处理后的 640）会让框和图
-    // 不同尺寸，但不会报错，只表现为关系分莫名偏低。
-    if (in->detections.empty() || !in->source_frame) {
-        broadcast(packet);
-        return;
-    }
-    const bool has_cpu_bgr = in->source_frame->source_mat &&
-                             !in->source_frame->source_mat->empty() &&
-                             in->source_frame->source_mat->type() == CV_8UC3;
-    const bool has_gpu_bgr = in->source_frame->d_bgr_ptr != nullptr &&
-                             in->source_frame->d_bgr_width > 0 &&
-                             in->source_frame->d_bgr_height > 0;
-    if (!has_cpu_bgr && !has_gpu_bgr) {
-        LOG_WARN_FMT("[Relation] frame {} has neither source_mat nor d_bgr_ptr, skipping",
-                     in->timestamp_ms);
-        broadcast(packet);
-        return;
-    }
+}
 
-    // 1) 收候选框：过置信度门限，并把边界类别排在前面
+bool RelationRecognitionNode::computeRelations(
+        const cv::Mat& source_mat,
+        const std::vector<core::InferenceResultPacket::BBox>& detections,
+        int64_t timestamp_ms,
+        std::vector<core::InferenceResultPacket::RelationResult>& out) {
+    out.clear();
+    if (!engine_ || source_mat.empty() || source_mat.type() != CV_8UC3)
+        return false;
+
+    // 1) 收候选框：过置信度门限，并按置信度保留前 max_boxes 个
     std::vector<const core::InferenceResultPacket::BBox*> picked;
-    picked.reserve(in->detections.size());
-    for (const auto& d : in->detections) {
+    picked.reserve(detections.size());
+    for (const auto& d : detections) {
         if (d.confidence >= cfg_.box_confidence)
             picked.push_back(&d);
     }
-    if (picked.empty()) {
-        broadcast(packet);
-        return;
-    }
+    if (picked.empty())
+        return true;
     const size_t cap = cfg_.max_boxes > 0 ? static_cast<size_t>(cfg_.max_boxes)
                                           : picked.size();
     if (picked.size() > cap) {
@@ -331,62 +430,11 @@ void RelationRecognitionNode::processPacket(std::shared_ptr<core::BasePacket> pa
     meta.is_bgr = true;
     float scale = 1.0f;
     int pad_x = 0, pad_y = 0;
-    cv::Mat lb;                 // CPU 路径需要保持到推理结束
-    bool gpu_image = false;
-#ifdef WITH_CUDA
-    hal::GpuBufferPool::Buffer nchw_buf;
-    size_t nchw_bytes = 0;
-    if (has_gpu_bgr && ensureGpu()) {
-        const int s = image_size_;
-        nchw_bytes = static_cast<size_t>(s) * s * 3 * sizeof(float);
-        nchw_buf = hal::GpuBufferPool::instance().acquire(nchw_bytes);
-        if (nchw_buf) {
-            hal::ResizeNormalizeParams params;
-            params.src_width = in->source_frame->d_bgr_width;
-            params.src_height = in->source_frame->d_bgr_height;
-            params.src_pitch = in->source_frame->d_bgr_pitch > 0
-                                   ? static_cast<size_t>(in->source_frame->d_bgr_pitch)
-                                   : static_cast<size_t>(in->source_frame->d_bgr_width) * 3;
-            params.dst_width = s;
-            params.dst_height = s;
-            params.keep_aspect_ratio = true;
-            params.mean = {0.0f, 0.0f, 0.0f};   // 关系图内部自己做 ImageNet 归一化
-            params.std = {1.0f, 1.0f, 1.0f};    // 这里只做 /255
-            params.stream = cuda_stream_;
-            hal::LetterboxResult letter;
-            const bool ok = gpu_accel_->resizeNormalize(
-                static_cast<const uint8_t*>(in->source_frame->d_bgr_ptr),
-                params, static_cast<float*>(nchw_buf.get()), &letter);
-            if (ok) {
-                cudaStreamSynchronize(cuda_stream_);
-                scale = letter.scale;
-                pad_x = letter.pad_x;
-                pad_y = letter.pad_y;
-                gpu_image = true;
-                meta.image = nullptr;
-                meta.image_width = s;
-                meta.image_height = s;
-                meta.image_stride = s * 3;
-            }
-        }
-    }
-#endif
-    if (!gpu_image) {
-        // GPU 路径不可用且没有 CPU BGR（NV12-only 解码）：不能解引用空指针，
-        // 直接跳过本帧关系，保持管线继续运行。
-        if (!has_cpu_bgr) {
-            LOG_WARN_FMT("[Relation] frame {}: GPU letterbox unavailable and no CPU BGR, "
-                         "skipping frame", in->timestamp_ms);
-            broadcast(packet);
-            return;
-        }
-        const cv::Mat& src = *in->source_frame->source_mat;
-        lb = letterbox(src, scale, pad_x, pad_y);
-        meta.image = lb.data;
-        meta.image_width = lb.cols;
-        meta.image_height = lb.rows;
-        meta.image_stride = static_cast<int>(lb.step);
-    }
+    cv::Mat lb = letterbox(source_mat, scale, pad_x, pad_y);
+    meta.image = lb.data;
+    meta.image_width = lb.cols;
+    meta.image_height = lb.rows;
+    meta.image_stride = static_cast<int>(lb.step);
 
     // 3) 框映射到 letterbox 空间——关系图要求框与 image 同一坐标系
     std::vector<std::string> all_classes;
@@ -407,9 +455,7 @@ void RelationRecognitionNode::processPacket(std::shared_ptr<core::BasePacket> pa
     }
     meta.class_names = all_classes;
 
-    // 坐标系自检。框是原图坐标，映射后必须落在 448 画布内；若整体越界，
-    // 说明 detections 已经在别的空间（比如预处理后的 640），这时继续跑只会
-    // 得到一堆低分且无从察觉的假关系——直接停下来报错。
+    // 坐标系自检：整体越界说明 detections 不在原图坐标，继续跑只会得到假关系。
     if (!meta.boxes.empty()) {
         float max_x2 = 0.0f, max_y2 = 0.0f;
         for (const auto& b : meta.boxes) {
@@ -423,56 +469,76 @@ void RelationRecognitionNode::processPacket(std::shared_ptr<core::BasePacket> pa
             LOG_ERROR_FMT("[Relation] frame {} box coordinate space looks wrong "
                           "(max after remap = {:.1f},{:.1f}, canvas = {}); "
                           "detections are probably not in source-image coordinates",
-                          in->timestamp_ms, max_x2, max_y2, image_size_);
-            broadcast(packet);
-            return;
+                          timestamp_ms, max_x2, max_y2, image_size_);
+            return false;
         }
     }
 
     // 4) 推理
     std::vector<hal::RelationTriplet> triplets;
-    const int64_t t0 = utils::TimeUtil::currentTimeMs();
     bool ok = false;
     {
-        std::lock_guard<std::mutex> lock(engine_mutex_);
-        if (engine_) {
-#ifdef WITH_CUDA
-            if (gpu_image) {
-                ok = engine_->inferDeviceImage(nchw_buf.get(), nchw_bytes, meta, triplets);
-            } else
-#endif
-            {
-                ok = engine_->infer(meta, triplets);
-            }
+        // 持有共享引擎的锁：同一模型实例在多个 pipeline 之间串行推理。
+        std::shared_ptr<detail::SharedRelationEngine> holder = shared_engine_;
+        if (holder) {
+            std::lock_guard<std::mutex> lock(holder->mutex);
+            if (holder->engine)
+                ok = holder->engine->infer(meta, triplets);
         }
     }
-    last_infer_ms_ = utils::TimeUtil::currentTimeMs() - t0;
     if (!ok) {
-        LOG_WARN_FMT("[Relation] infer failed on frame {}", in->timestamp_ms);
+        LOG_WARN_FMT("[Relation] infer failed on frame {}", timestamp_ms);
+        return false;
+    }
+
+    fillTriplets(timestamp_ms, triplets, all_classes, track_ids, out);
+    LOG_DEBUG_FMT("[Relation] frame {} boxes={} relations={}",
+                  timestamp_ms, meta.boxes.size(), out.size());
+    return true;
+}
+
+void RelationRecognitionNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
+    if (!packet)
+        return;
+    if (packet->type == core::PacketType::STREAM_END) {
+        broadcast(packet);
+        return;
+    }
+    auto in = std::dynamic_pointer_cast<core::InferenceResultPacket>(packet);
+    if (!in) {
+        broadcast(packet);
+        return;
+    }
+    if (!is_initialized_ || !engine_) {
         broadcast(packet);
         return;
     }
 
-    std::vector<core::InferenceResultPacket::RelationResult> relations;
-    fillTriplets(*in, triplets, all_classes, track_ids, relations);
-    in->relations = std::move(relations);
-    // relation_infer 供排查/兼容；节点指标按配置 id（如 rel1）上报
-    in->cost_time_map["relation_infer"] = last_infer_ms_;
-    in->cost_time_map[name_] = last_infer_ms_;
-    LOG_DEBUG_FMT("[Relation] frame {} boxes={} relations={} cost={}ms",
-                  in->timestamp_ms, meta.boxes.size(), in->relations.size(), last_infer_ms_);
-    // 有关系时才打 INFO：每帧都打会刷屏，而"一直没关系"正是需要排查的情况。
-    if (!in->relations.empty()) {
-        std::string s;
-        for (const auto& r : in->relations) {
-            s += fmt::format("{}(t{})->{}(t{}) {}={:.3f}; ",
-                             r.subject_class.c_str(), r.subject_track_id,
-                             r.object_class.c_str(), r.object_track_id,
-                             r.predicate.c_str(), r.confidence);
-        }
-        LOG_DEBUG_FMT("[Relation] frame {} boxes={} -> {} relations: {}",
-                     in->timestamp_ms, meta.boxes.size(), in->relations.size(), s);
+    // 隔帧降负载：非推理帧复用最近一次结果，不阻塞视频主链路。
+    const int stride = effectiveStride();
+    if (stride > 1 && (++frame_counter_ % stride) != 0) {
+        attachLatestRelations(*in);
+        broadcast(packet);
+        return;
     }
+
+    if (in->detections.empty() || !in->source_frame ||
+        !in->source_frame->source_mat || in->source_frame->source_mat->empty() ||
+        in->source_frame->source_mat->type() != CV_8UC3) {
+        attachLatestRelations(*in);
+        broadcast(packet);
+        return;
+    }
+
+    // 只做一次原图深拷贝 + 框拷贝，真正的 letterbox/推理在独立线程完成。
+    // packet 立即广播，sink 不再等待关系模型。
+    RelationJob job;
+    in->source_frame->source_mat->copyTo(job.source_mat);
+    job.detections = in->detections;
+    job.timestamp_ms = in->timestamp_ms;
+    submitJob(std::move(job));
+
+    attachLatestRelations(*in);
     broadcast(packet);
 }
 

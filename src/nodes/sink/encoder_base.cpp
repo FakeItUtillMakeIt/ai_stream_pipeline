@@ -383,6 +383,17 @@ bool EncoderBase::openVideoCodec() {
         codec_ctx_->pix_fmt = AV_PIX_FMT_YUV420P;
         codec_ctx_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
+        // NVENC 会话耗尽时会回退到 libx264。多路同时软编时默认 preset
+        // （medium）会吃满 CPU，反过来拖垮其余硬编通道；直播兜底用
+        // ultrafast + zerolatency，并限制每路线程数。
+        if (strcmp(codec_name, "libx264") == 0) {
+            av_opt_set(codec_ctx_->priv_data, "preset", "ultrafast", 0);
+            av_opt_set(codec_ctx_->priv_data, "tune", "zerolatency", 0);
+            codec_ctx_->max_b_frames = 0;
+            codec_ctx_->gop_size = 25;
+            codec_ctx_->thread_count = 2;
+        }
+
         int ret = avcodec_open2(codec_ctx_, codec, nullptr);
         if (ret < 0) {
             char errbuf[256] = {0};
