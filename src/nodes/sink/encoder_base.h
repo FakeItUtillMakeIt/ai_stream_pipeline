@@ -7,8 +7,10 @@
 #include <memory>
 #include <vector>
 #include <atomic>
+#include <functional>
 
 #include "ai_stream/hal/i_video_encoder.h"
+#include "ai_stream/core/packet.h"
 
 struct AVFormatContext;
 struct AVCodecContext;
@@ -29,8 +31,16 @@ namespace nodes {
  */
 class EncoderBase {
 public:
+    using EncodedPacketCallback =
+        std::function<void(const core::EncodedFramePacket&)>;
+
     EncoderBase() = default;
     virtual ~EncoderBase();
+
+    // 编码包 tap：用于 evidence 复用同一份编码结果。未设置时零开销。
+    void setEncodedPacketCallback(EncodedPacketCallback cb) {
+        encoded_packet_callback_ = std::move(cb);
+    }
 
     // 释放编码与输出资源
     virtual void close();
@@ -52,8 +62,9 @@ public:
     bool isInitialized() const { return initialized_; }
 
     // 编码单帧（public：VideoRecorder 等外部组件直接调用）
+    // timestamp_ms 用于编码包 tap 的事件对齐；旧调用方保持默认 0。
     virtual bool encodeFrame(const uint8_t* data, int width, int height,
-                             int step, int64_t pts);
+                             int step, int64_t pts, int64_t timestamp_ms = 0);
     virtual void flush();
 
 protected:
@@ -68,6 +79,8 @@ protected:
     // 编码实现路径
     bool encodeViaHal(const uint8_t* data, int width, int height, int step, int64_t pts);
     bool encodeLegacy(const uint8_t* data, int width, int height, int step, int64_t pts);
+    void emitEncodedTap(const uint8_t* data, size_t size, int64_t pts, int64_t dts,
+                        bool keyframe, int tb_num, int tb_den);
     // 输入尺寸与编码尺寸不一致时按需创建 BGR→YUV 缩放上下文
     SwsContext* swsForInput(int width, int height);
     bool muxPackets(const std::vector<hal::EncodedPacket>& packets, int64_t pts);
@@ -96,6 +109,9 @@ protected:
     int64_t next_pts_ = 0;
     std::atomic<bool> closed_{false};
     std::atomic<bool> flushed_{false};
+
+    EncodedPacketCallback encoded_packet_callback_;
+    int64_t encode_timestamp_ms_ = 0;
 };
 
 /**

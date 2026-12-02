@@ -464,7 +464,8 @@ bool EncoderBase::writeHeader() {
 }
 
 bool EncoderBase::encodeFrame(const uint8_t* data, int width, int height,
-                              int step, int64_t pts) {
+                              int step, int64_t pts, int64_t timestamp_ms) {
+    encode_timestamp_ms_ = timestamp_ms;
     if (!data) {
         LOG_ERROR("[EncoderBase] Invalid input data");
         return false;
@@ -481,6 +482,35 @@ bool EncoderBase::encodeFrame(const uint8_t* data, int width, int height,
         return encodeViaHal(data, width, height, step, pts);
     }
     return encodeLegacy(data, width, height, step, pts);
+}
+
+void EncoderBase::emitEncodedTap(const uint8_t* data, size_t size,
+                                 int64_t pts, int64_t dts, bool keyframe,
+                                 int tb_num, int tb_den) {
+    if (!encoded_packet_callback_ || !data || size == 0) return;
+
+    core::EncodedFramePacket tapped;
+    tapped.data.assign(data, data + size);
+    tapped.pts = pts;
+    tapped.dts = dts;
+    tapped.keyframe = keyframe;
+    tapped.codec_id = codec_ctx_ ? static_cast<int>(codec_ctx_->codec_id) : 0;
+    tapped.width = width_;
+    tapped.height = height_;
+    tapped.time_base_num = tb_num > 0 ? tb_num : 1;
+    tapped.time_base_den = tb_den > 0 ? tb_den : 25;
+    tapped.timestamp_ms = encode_timestamp_ms_;
+
+    size_t ed_size = 0;
+    const uint8_t* ed = hal_encoder_ ? hal_encoder_->getExtradata(ed_size) : nullptr;
+    if (ed && ed_size > 0) {
+        tapped.extradata.assign(ed, ed + ed_size);
+    } else if (codec_ctx_ && codec_ctx_->extradata && codec_ctx_->extradata_size > 0) {
+        tapped.extradata.assign(codec_ctx_->extradata,
+                                codec_ctx_->extradata + codec_ctx_->extradata_size);
+    }
+
+    encoded_packet_callback_(tapped);
 }
 
 SwsContext* EncoderBase::swsForInput(int width, int height) {
@@ -598,6 +628,10 @@ bool EncoderBase::encodeLegacy(const uint8_t* data, int width, int height,
             av_packet_free(&pkt);
             return false;
         }
+        emitEncodedTap(pkt->data, static_cast<size_t>(pkt->size),
+                       pkt->pts, pkt->dts,
+                       (pkt->flags & AV_PKT_FLAG_KEY) != 0,
+                       codec_ctx_->time_base.num, codec_ctx_->time_base.den);
         // 复用编码器时输入 PTS 持续递增；封装层按文件归零，避免片段 start_time 很大
         if (file_pts_base_ < 0) {
             file_pts_base_ = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
@@ -633,6 +667,8 @@ bool EncoderBase::muxPackets(const std::vector<hal::EncodedPacket>& packets, int
         pkt->pts = p.pts;
         pkt->dts = p.dts;
         if (p.keyframe) pkt->flags |= AV_PKT_FLAG_KEY;
+        emitEncodedTap(p.data, p.size, p.pts, p.dts, p.keyframe,
+                       codec_ctx_->time_base.num, codec_ctx_->time_base.den);
         // 文件内时间戳归零（编码器本身仍使用全局递增 PTS）
         if (file_pts_base_ < 0) {
             file_pts_base_ = (p.dts != AV_NOPTS_VALUE) ? p.dts : p.pts;
@@ -670,6 +706,10 @@ void EncoderBase::flush() {
             while (true) {
                 ret = avcodec_receive_packet(codec_ctx_, pkt);
                 if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF || ret < 0) break;
+                emitEncodedTap(pkt->data, static_cast<size_t>(pkt->size),
+                               pkt->pts, pkt->dts,
+                               (pkt->flags & AV_PKT_FLAG_KEY) != 0,
+                               codec_ctx_->time_base.num, codec_ctx_->time_base.den);
                 if (file_pts_base_ < 0) {
                     file_pts_base_ = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
                 }

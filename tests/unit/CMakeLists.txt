@@ -34,6 +34,7 @@ add_executable(test_nodes
     nodes/test_detection_scheduler.cpp
     nodes/test_engine_pool.cpp
     nodes/test_shared_batch_worker.cpp
+    nodes/test_encoder_packet_tap.cpp
 )
 
 target_compile_definitions(test_nodes PRIVATE
@@ -56,6 +57,8 @@ target_include_directories(test_nodes PRIVATE
 target_link_libraries(test_nodes PRIVATE
     ai_stream_nodes
     ai_stream_core
+    opencv_core
+    opencv_imgproc
     GTest::gtest
     GTest::gtest_main
 )
