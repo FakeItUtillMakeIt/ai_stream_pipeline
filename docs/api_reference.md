@@ -65,6 +65,7 @@
 | `fusion` | FusionNodeImpl | 多推理源融合 |
 | `osd_draw` | OSD 绘制（CPU/GPU 自适应，框绘制走 HAL） | 中文绘制需 OpenCV freetype |
 | `evidence` | EvidenceNode | 证据链录制/上传；落告警快照后转发事件给下游（见下） |
+| `evidence_recorder` | EvidenceRecorderNode | 消费 `ENCODED_FRAME` + `META_DATA`，复用编码包写事件片段 MP4，不再二次编码 |
 | `relation_recognition` | RelationRecognitionNode | 视觉关系三元组检测（YOLOE+RelateAnything，见 `relation_chain.md`） |
 | `vlm_gate` | VlmGateNode | VLM 告警核验闸门：判真才放行（需 `WITH_VLM`，见 `vlm_alert_gate.md`） |
 | `report` | ReportSinkNode | 告警上报 webhook，附带 base64 报警图（需 `WITH_VLM`） |
@@ -72,6 +73,35 @@
 
 > 具体节点参数请参考各节点的 `configure()` 实现及
 > `config/pipelines/` 下的示例管道 JSON。
+
+### 编码包复用证据（`evidence_recorder`）
+
+`rtmp_sink` 在编码后会把 `EncodedFramePacket` 广播给下游。新增的
+`evidence_recorder` 直接消费这些编码包，按关键帧对齐保存事件片段，
+不再为证据单独打开第二个编码器/NVENC 会话。
+
+```json
+{
+  "id": "evid_rec",
+  "type": "evidence_recorder",
+  "params": {
+    "output_dir": "./evidence_event",
+    "ring_seconds": 8,
+    "pre_seconds": 1,
+    "post_seconds": 2,
+    "filename_prefix": "event",
+    "queue": {"capacity": 256}
+  }
+}
+```
+
+- 输入：`ENCODED_FRAME`（来自 `rtmp_sink` 的编码包 tap）和 `META_DATA`
+  （含 `alert_result` 的告警事件）。
+- `ring_seconds`：编码包 ring 长度，必须 ≥ `pre_seconds`。
+- 事件触发后从最近的 IDR 开始写 pre-roll + post-roll，输出 MP4。
+- 证据分辨率/码率/OSD 与推流完全一致，因为用的是同一份编码包。
+- 新图中旧 `evidence` 节点建议设置 `video.enabled=false`，只保留快照、
+  VLM 和上报；视频片段交给 `evidence_recorder`。
 
 `tracker` 可选配置（轨迹 ID 缝合，抑制跌倒等框形剧变导致的 ID 跳变）：
 
