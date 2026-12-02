@@ -1,0 +1,149 @@
+#include "encoded_packet_muxer.h"
+#include "3rd_party/log_mgr/log_mgr.h"
+
+#include <cstring>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/pixfmt.h>
+}
+
+namespace ai_stream {
+namespace nodes {
+
+EncodedPacketMuxer::~EncodedPacketMuxer() {
+    close();
+}
+
+bool EncodedPacketMuxer::open(const std::string& url, const std::string& format,
+                               const core::EncodedFramePacket& first) {
+    close();
+
+    if (first.extradata.empty()) {
+        LOG_ERROR("[EncodedPacketMuxer] Missing extradata (SPS/PPS)");
+        return false;
+    }
+    if (first.width <= 0 || first.height <= 0 || first.codec_id <= 0) {
+        LOG_ERROR("[EncodedPacketMuxer] Invalid stream parameters");
+        return false;
+    }
+
+    int ret = avformat_alloc_output_context2(&fmt_ctx_, nullptr, format.c_str(),
+                                             url.c_str());
+    if (ret < 0 || !fmt_ctx_) {
+        char errbuf[256] = {0};
+        av_strerror(ret, errbuf, sizeof(errbuf));
+        LOG_ERROR_FMT("[EncodedPacketMuxer] Failed to allocate output context: {}",
+                      errbuf);
+        close();
+        return false;
+    }
+
+    stream_ = avformat_new_stream(fmt_ctx_, nullptr);
+    if (!stream_) {
+        LOG_ERROR("[EncodedPacketMuxer] Failed to create stream");
+        close();
+        return false;
+    }
+
+    AVCodecParameters* par = stream_->codecpar;
+    par->codec_type = AVMEDIA_TYPE_VIDEO;
+    par->codec_id = static_cast<AVCodecID>(first.codec_id);
+    par->width = first.width;
+    par->height = first.height;
+    par->format = AV_PIX_FMT_YUV420P;
+    par->extradata = static_cast<uint8_t*>(
+        av_mallocz(first.extradata.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+    if (!par->extradata) {
+        LOG_ERROR("[EncodedPacketMuxer] Failed to allocate extradata");
+        close();
+        return false;
+    }
+    std::memcpy(par->extradata, first.extradata.data(), first.extradata.size());
+    par->extradata_size = static_cast<int>(first.extradata.size());
+
+    stream_->time_base = AVRational{
+        first.time_base_num > 0 ? first.time_base_num : 1,
+        first.time_base_den > 0 ? first.time_base_den : 25};
+
+    if (!(fmt_ctx_->oformat->flags & AVFMT_NOFILE)) {
+        ret = avio_open(&fmt_ctx_->pb, url.c_str(), AVIO_FLAG_WRITE);
+        if (ret < 0) {
+            char errbuf[256] = {0};
+            av_strerror(ret, errbuf, sizeof(errbuf));
+            LOG_ERROR_FMT("[EncodedPacketMuxer] Failed to open output: {}", errbuf);
+            close();
+            return false;
+        }
+    }
+
+    ret = avformat_write_header(fmt_ctx_, nullptr);
+    if (ret < 0) {
+        char errbuf[256] = {0};
+        av_strerror(ret, errbuf, sizeof(errbuf));
+        LOG_ERROR_FMT("[EncodedPacketMuxer] Failed to write header: {}", errbuf);
+        close();
+        return false;
+    }
+
+    header_written_ = true;
+    LOG_INFO_FMT("[EncodedPacketMuxer] Opened {} ({}x{}, {} packets base {}/{})",
+                 url, first.width, first.height,
+                 first.time_base_num, first.time_base_den);
+    return true;
+}
+
+bool EncodedPacketMuxer::write(const core::EncodedFramePacket& packet) {
+    if (!header_written_ || !fmt_ctx_ || !stream_) return false;
+
+    AVPacket* pkt = av_packet_alloc();
+    if (!pkt) return false;
+    if (av_new_packet(pkt, static_cast<int>(packet.data.size())) < 0) {
+        av_packet_free(&pkt);
+        return false;
+    }
+    if (!packet.data.empty()) {
+        std::memcpy(pkt->data, packet.data.data(), packet.data.size());
+    }
+    pkt->pts = packet.pts;
+    pkt->dts = packet.dts;
+    if (packet.keyframe) pkt->flags |= AV_PKT_FLAG_KEY;
+    pkt->stream_index = stream_->index;
+
+    AVRational src_tb{
+        packet.time_base_num > 0 ? packet.time_base_num : 1,
+        packet.time_base_den > 0 ? packet.time_base_den : 25};
+    av_packet_rescale_ts(pkt, src_tb, stream_->time_base);
+
+    int ret = av_interleaved_write_frame(fmt_ctx_, pkt);
+    av_packet_free(&pkt);
+    if (ret < 0) {
+        char errbuf[256] = {0};
+        av_strerror(ret, errbuf, sizeof(errbuf));
+        LOG_ERROR_FMT("[EncodedPacketMuxer] Failed to write packet: {}", errbuf);
+        return false;
+    }
+    return true;
+}
+
+void EncodedPacketMuxer::close() {
+    if (fmt_ctx_) {
+        if (header_written_) {
+            int ret = av_write_trailer(fmt_ctx_);
+            if (ret < 0) {
+                LOG_WARN_FMT("[EncodedPacketMuxer] Failed to write trailer: {}", ret);
+            }
+        }
+        if (fmt_ctx_->pb) {
+            avio_closep(&fmt_ctx_->pb);
+        }
+        avformat_free_context(fmt_ctx_);
+        fmt_ctx_ = nullptr;
+    }
+    stream_ = nullptr;
+    header_written_ = false;
+}
+
+} // namespace nodes
+} // namespace ai_stream

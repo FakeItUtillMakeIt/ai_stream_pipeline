@@ -35,6 +35,7 @@ add_executable(test_nodes
     nodes/test_engine_pool.cpp
     nodes/test_shared_batch_worker.cpp
     nodes/test_encoder_packet_tap.cpp
+    nodes/test_encoded_packet_muxer.cpp
 )
 
 target_compile_definitions(test_nodes PRIVATE
@@ -59,6 +60,7 @@ target_link_libraries(test_nodes PRIVATE
     ai_stream_core
     opencv_core
     opencv_imgproc
+    FFmpeg::FFmpeg
     GTest::gtest
     GTest::gtest_main
 )
