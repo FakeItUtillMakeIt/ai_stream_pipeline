@@ -4,6 +4,7 @@
 #include "ai_stream/core/packet.h"
 #include "sink/encoded_packet_muxer.h"
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <string>
@@ -31,9 +32,12 @@ public:
     bool configureImpl(const std::string& node_id,
                        const nlohmann::json& params) override;
 
+    bool isRecording() const { return recording_.load(); }
+
 protected:
     bool onStartup() override;
     void onShutdown() override;
+    void onIdle() override;
     void processPacket(std::shared_ptr<core::BasePacket> packet) override;
 
 private:
@@ -42,17 +46,28 @@ private:
     void trimRing(int64_t newest_ts_ms);
     bool startClip(int64_t event_ms);
     void finishClip();
+    void failAndDisable(const std::string& reason);
+    int64_t postRollMs() const;
 
     std::string output_dir_ = "./evidence_event";
+    std::string resolved_dir_;
     int ring_seconds_ = 8;
+    size_t max_ring_packets_ = 1024;
     double pre_seconds_ = 1.0;
     double post_seconds_ = 2.0;
     std::string filename_prefix_ = "event";
 
     std::deque<std::shared_ptr<core::EncodedFramePacket>> ring_;
     std::unique_ptr<EncodedPacketMuxer> muxer_;
-    bool recording_ = false;
+    std::atomic<bool> recording_{false};
+    bool disabled_ = false;
+    bool clip_failed_ = false;
     int64_t last_event_ms_ = 0;
+    int64_t last_event_wall_ms_ = 0;
+    int64_t last_packet_ts_ = 0;
+    int64_t last_packet_wall_ms_ = 0;
+    std::string last_alert_id_;
+    int64_t last_alert_detect_ms_ = 0;
     std::string current_path_;
 };
 

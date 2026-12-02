@@ -2,9 +2,11 @@
 
 #include "3rd_party/log_mgr/log_mgr.h"
 #include "registry/node_factory.h"
+#include "utils/evidence_path.h"
 #include "utils/time_util.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 
 namespace ai_stream {
@@ -23,9 +25,19 @@ bool EvidenceRecorderNode::configureImpl(const std::string& node_id,
     try {
         output_dir_ = params.value("output_dir", output_dir_);
         ring_seconds_ = std::max(1, params.value("ring_seconds", ring_seconds_));
+        max_ring_packets_ = static_cast<size_t>(
+            std::max(16, params.value("max_ring_packets", 1024)));
         pre_seconds_ = std::max(0.0, params.value("pre_seconds", pre_seconds_));
         post_seconds_ = std::max(0.0, params.value("post_seconds", post_seconds_));
         filename_prefix_ = params.value("filename_prefix", filename_prefix_);
+
+        // ring 必须覆盖 pre-roll，否则关键帧会在事件前被裁掉。
+        const int required_ring = static_cast<int>(std::ceil(pre_seconds_));
+        if (ring_seconds_ < required_ring) {
+            LOG_WARN_FMT("[EvidenceRecorder] ring_seconds {} < pre_seconds {}, clamping",
+                         ring_seconds_, pre_seconds_);
+            ring_seconds_ = required_ring;
+        }
     } catch (const std::exception& e) {
         LOG_ERROR_FMT("[EvidenceRecorder] bad params: {}", e.what());
         return false;
@@ -34,19 +46,30 @@ bool EvidenceRecorderNode::configureImpl(const std::string& node_id,
 }
 
 bool EvidenceRecorderNode::onStartup() {
+    resolved_dir_ = utils::evidenceSubdir(output_dir_, pipelineId());
     std::error_code ec;
-    std::filesystem::create_directories(output_dir_, ec);
+    std::filesystem::create_directories(resolved_dir_, ec);
     if (ec) {
         LOG_ERROR_FMT("[EvidenceRecorder] Failed to create {}: {}",
-                      output_dir_, ec.message());
+                      resolved_dir_, ec.message());
         return false;
     }
+
     recording_ = false;
+    disabled_ = false;
+    clip_failed_ = false;
     last_event_ms_ = 0;
+    last_event_wall_ms_ = 0;
+    last_packet_ts_ = 0;
+    last_packet_wall_ms_ = 0;
+    last_alert_id_.clear();
+    last_alert_detect_ms_ = 0;
     ring_.clear();
     muxer_.reset();
+    current_path_.clear();
+
     LOG_INFO_FMT("[EvidenceRecorder] Started: dir={}, ring={}s, pre={:.1f}s, post={:.1f}s",
-                 output_dir_, ring_seconds_, pre_seconds_, post_seconds_);
+                 resolved_dir_, ring_seconds_, pre_seconds_, post_seconds_);
     return true;
 }
 
@@ -54,6 +77,20 @@ void EvidenceRecorderNode::onShutdown() {
     finishClip();
     ring_.clear();
     LOG_INFO("[EvidenceRecorder] Stopped");
+}
+
+void EvidenceRecorderNode::onIdle() {
+    if (!recording_.load()) return;
+
+    const int64_t now = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+    // Media plane stalled: no encoded packet for a while, and post-roll has
+    // elapsed since the last alert. Close the file instead of leaving an
+    // unterminated MP4 open forever.
+    if (last_packet_wall_ms_ > 0 && now - last_packet_wall_ms_ > 500 &&
+        last_event_wall_ms_ > 0 && now - last_event_wall_ms_ > postRollMs() + 500) {
+        LOG_INFO("[EvidenceRecorder] Post-roll idle timeout, closing clip");
+        finishClip();
+    }
 }
 
 void EvidenceRecorderNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
@@ -76,7 +113,7 @@ void EvidenceRecorderNode::processPacket(std::shared_ptr<core::BasePacket> packe
 
     if (packet->type == core::PacketType::META_DATA) {
         auto alert = std::dynamic_pointer_cast<core::InferenceResultPacket>(packet);
-        if (alert && !alert->alert_result.empty()) {
+        if (alert) {
             onAlert(std::move(alert));
         }
         // 保持旧链路：告警包继续传给 vlm/report/其他消费者。
@@ -89,57 +126,104 @@ void EvidenceRecorderNode::processPacket(std::shared_ptr<core::BasePacket> packe
 
 void EvidenceRecorderNode::onEncoded(
         std::shared_ptr<core::EncodedFramePacket> packet) {
-    if (!packet) return;
+    if (!packet || disabled_) return;
 
-    const int64_t ts = packet->timestamp_ms;
-    ring_.push_back(packet);
+    const int64_t now = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+    int64_t ts = packet->timestamp_ms;
+    // 缺失/回退的时间戳不能破坏 ring 的单调性和 post-roll 判断。
+    if (ts <= 0 || ts <= last_packet_ts_) {
+        ts = last_packet_ts_ + 1;
+    }
+
+    std::shared_ptr<core::EncodedFramePacket> stored = packet;
+    if (ts != packet->timestamp_ms) {
+        stored = std::make_shared<core::EncodedFramePacket>(*packet);
+        stored->timestamp_ms = ts;
+    }
+
+    ring_.push_back(std::move(stored));
+    last_packet_ts_ = ts;
+    last_packet_wall_ms_ = now;
     trimRing(ts);
 
-    if (!recording_ || !muxer_) return;
+    if (!recording_.load() || !muxer_) return;
 
-    if (!muxer_->write(*packet)) {
-        LOG_ERROR_FMT("[EvidenceRecorder] Failed to write {}, closing clip",
-                      current_path_);
-        finishClip();
+    if (!muxer_->write(*ring_.back())) {
+        failAndDisable("write failed");
         return;
     }
 
-    const int64_t post_ms = static_cast<int64_t>(post_seconds_ * 1000.0);
-    if (ts - last_event_ms_ >= post_ms) {
+    if (ts - last_event_ms_ >= postRollMs()) {
         finishClip();
     }
 }
 
 void EvidenceRecorderNode::onAlert(
         std::shared_ptr<core::InferenceResultPacket> packet) {
-    if (!packet) return;
+    if (!packet || disabled_) return;
+    // AlertNode replays last_alert_results_ on skipped inference frames.
+    if (packet->inference_skipped) return;
 
-    const int64_t event_ms = packet->timestamp_ms > 0
+    const int64_t fallback_ts = packet->timestamp_ms > 0
         ? packet->timestamp_ms
-        : static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+        : last_packet_ts_;
 
-    if (recording_) {
-        last_event_ms_ = std::max(last_event_ms_, event_ms);
-        return;
+    bool triggered = false;
+    bool extended = false;
+    int64_t event_ts = fallback_ts;
+
+    for (const auto& result : packet->alert_result) {
+        if (result.rule_status == rules::RuleStatus::RULE_STATUS_FAIL) continue;
+        if (result.alert_events.empty()) continue;
+
+        for (const auto& event : result.alert_events) {
+            const int64_t ts = event.detect_ms > 0 ? event.detect_ms : fallback_ts;
+            if (ts <= 0) continue;
+
+            if (event.status == rules::AlertStatus::ALERT_STATUS_OCCUR) {
+                // Cached OCCUR results can be replayed; deduplicate by id+detect
+                // time. If the rule did not fill detect_ms, use the resolved ts.
+                const int64_t dedup_ms = event.detect_ms > 0 ? event.detect_ms : ts;
+                if (event.alert_id == last_alert_id_ &&
+                    dedup_ms == last_alert_detect_ms_) {
+                    continue;
+                }
+                last_alert_id_ = event.alert_id;
+                last_alert_detect_ms_ = dedup_ms;
+                triggered = true;
+                event_ts = ts;
+            } else if (event.status == rules::AlertStatus::ALERT_STATUS_LAST &&
+                       recording_.load()) {
+                extended = true;
+                event_ts = std::max(event_ts, ts);
+            }
+        }
     }
 
-    if (!startClip(event_ms)) {
-        LOG_WARN_FMT("[EvidenceRecorder] No keyframe available for event at {}ms",
-                     event_ms);
+    if (triggered) {
+        if (!recording_.load()) {
+            startClip(event_ts);
+        } else {
+            last_event_ms_ = std::max(last_event_ms_, event_ts);
+            last_event_wall_ms_ = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+        }
+    } else if (extended) {
+        last_event_ms_ = std::max(last_event_ms_, event_ts);
+        last_event_wall_ms_ = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
     }
 }
 
 void EvidenceRecorderNode::trimRing(int64_t newest_ts_ms) {
-    if (newest_ts_ms <= 0) return;
     const int64_t keep_ms = static_cast<int64_t>(ring_seconds_) * 1000;
     while (!ring_.empty() &&
-           ring_.front()->timestamp_ms < newest_ts_ms - keep_ms) {
+           (ring_.front()->timestamp_ms < newest_ts_ms - keep_ms ||
+            ring_.size() > max_ring_packets_)) {
         ring_.pop_front();
     }
 }
 
 bool EvidenceRecorderNode::startClip(int64_t event_ms) {
-    if (ring_.empty()) return false;
+    if (disabled_ || ring_.empty()) return false;
 
     const int64_t target = event_ms - static_cast<int64_t>(pre_seconds_ * 1000.0);
 
@@ -162,28 +246,37 @@ bool EvidenceRecorderNode::startClip(int64_t event_ms) {
     if (start < 0) return false;
 
     const auto& first = ring_[static_cast<size_t>(start)];
-    std::filesystem::path path = std::filesystem::path(output_dir_) /
-        (filename_prefix_ + "_" + std::to_string(first->stream_id) + "_" +
-         std::to_string(event_ms) + ".mp4");
+    const int64_t wall_ms = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+    std::string base = filename_prefix_ + "_" + std::to_string(first->stream_id) +
+                       "_" + std::to_string(event_ms) + "_" + std::to_string(wall_ms);
+    std::filesystem::path path = std::filesystem::path(resolved_dir_) / (base + ".mp4");
+    int suffix = 1;
+    while (std::filesystem::exists(path)) {
+        path = std::filesystem::path(resolved_dir_) /
+               (base + "_" + std::to_string(suffix++) + ".mp4");
+    }
 
+    current_path_ = path.string();
+    clip_failed_ = false;
     auto muxer = std::make_unique<EncodedPacketMuxer>();
-    if (!muxer->open(path.string(), "mp4", *first)) {
-        LOG_ERROR_FMT("[EvidenceRecorder] Failed to open clip {}", path.string());
+    if (!muxer->open(current_path_, "mp4", *first)) {
+        failAndDisable("open failed");
         return false;
     }
 
     for (size_t i = static_cast<size_t>(start); i < ring_.size(); ++i) {
         if (!muxer->write(*ring_[i])) {
-            LOG_ERROR_FMT("[EvidenceRecorder] Failed to write pre-roll {}", path.string());
             muxer->close();
+            failAndDisable("pre-roll write failed");
             return false;
         }
     }
 
     muxer_ = std::move(muxer);
-    current_path_ = path.string();
     recording_ = true;
     last_event_ms_ = event_ms;
+    last_event_wall_ms_ = wall_ms;
+    last_packet_wall_ms_ = wall_ms;
     LOG_INFO_FMT("[EvidenceRecorder] Started clip {} (pre-roll {} packets)",
                  current_path_, ring_.size() - static_cast<size_t>(start));
     return true;
@@ -194,8 +287,28 @@ void EvidenceRecorderNode::finishClip() {
         muxer_->close();
         muxer_.reset();
     }
+    if (clip_failed_ && !current_path_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(current_path_, ec);
+    }
     recording_ = false;
+    clip_failed_ = false;
     current_path_.clear();
+}
+
+void EvidenceRecorderNode::failAndDisable(const std::string& reason) {
+    if (!disabled_) {
+        LOG_ERROR_FMT("[EvidenceRecorder] Disabling evidence for this stream: {} ({})",
+                      reason, current_path_);
+    }
+    disabled_ = true;
+    clip_failed_ = true;
+    finishClip();
+    ring_.clear();
+}
+
+int64_t EvidenceRecorderNode::postRollMs() const {
+    return static_cast<int64_t>(std::max(0.0, post_seconds_) * 1000.0);
 }
 
 REGISTER_NODE("evidence_recorder", EvidenceRecorderNode)

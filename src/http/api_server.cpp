@@ -515,6 +515,14 @@ void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
                     }
                     m.retention_hours = std::max(m.retention_hours, retention);
                 }
+                // 编码包复用的新证据节点：目录同样按实例隔离并登记到 meta。
+                if (type == "evidence_recorder" &&
+                    params.contains("output_dir") && params["output_dir"].is_string()) {
+                    const std::string d = params["output_dir"].get<std::string>();
+                    if (!d.empty()) {
+                        m.evidence_dirs.push_back(utils::evidenceSubdir(d, pipeline_id));
+                    }
+                }
             }
         }
     } catch (const std::exception& e) {

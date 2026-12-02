@@ -70,6 +70,7 @@
 | `vlm_gate` | VlmGateNode | VLM 告警核验闸门：判真才放行（需 `WITH_VLM`，见 `vlm_alert_gate.md`） |
 | `report` | ReportSinkNode | 告警上报 webhook，附带 base64 报警图（需 `WITH_VLM`） |
 | `rtmp_sink` / `mp4_save` | 推流/存盘 | 编码输出 |
+| `video_encode` | 规划中（Phase 1b） | 只编码、输出 `ENCODED_FRAME`，与 `rtmp_publish` 拆分 |
 
 > 具体节点参数请参考各节点的 `configure()` 实现及
 > `config/pipelines/` 下的示例管道 JSON。
@@ -97,9 +98,18 @@
 
 - 输入：`ENCODED_FRAME`（来自 `rtmp_sink` 的编码包 tap）和 `META_DATA`
   （含 `alert_result` 的告警事件）。
-- `ring_seconds`：编码包 ring 长度，必须 ≥ `pre_seconds`。
-- 事件触发后从最近的 IDR 开始写 pre-roll + post-roll，输出 MP4。
+- **事件契约**：只有 `alert_events` 里出现 `ALERT_STATUS_OCCUR` 才开新片段；
+  录制中收到 `ALERT_STATUS_LAST` 会延长 post-roll。`alert_result` 非空但
+  `alert_events` 为空是每帧都有的规则容器，不能触发录制；`inference_skipped`
+  帧上的缓存告警也会被忽略。
+- `ring_seconds`：编码包 ring 长度，必须 ≥ `pre_seconds`；配置小于时会自动
+  抬到 `pre_seconds`。`max_ring_packets` 默认 1024，防止时间戳异常导致内存增长。
+- 事件触发后从最近的 IDR 开始写 pre-roll + post-roll，输出 MP4。文件名包含
+  wall-clock 和事件时间戳，避免跨进程/重连时覆盖历史证据。
+- 编码包时间戳会按片段首包归零，MP4 `start_time` 不会继承编码器运行时长。
 - 证据分辨率/码率/OSD 与推流完全一致，因为用的是同一份编码包。
+- 图连接：`alert → evidence_recorder`（`META_DATA`）和
+  `rtmp_sink → evidence_recorder`（`ENCODED_FRAME`）。
 - 新图中旧 `evidence` 节点建议设置 `video.enabled=false`，只保留快照、
   VLM 和上报；视频片段交给 `evidence_recorder`。
 

@@ -64,6 +64,9 @@ void RTMPSinkNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
     // STREAM_END：QueuedNode 已置 running_=false，此处只需广播给下游
     if (packet->type == core::PacketType::STREAM_END) {
         LOG_INFO("[RTMPSink] Stream end");
+        // Flush the encoder before broadcasting STREAM_END so downstream
+        // evidence gets the delayed tail packets before it closes the clip.
+        closeEncoder();
         broadcast(packet);
         return;
     }
@@ -102,11 +105,14 @@ bool RTMPSinkNode::initEncoder(int width, int height) {
     }
 
     encoder_ = std::make_unique<RTMPEncoder>();
-    encoder_->setEncodedPacketCallback([this](const core::EncodedFramePacket& pkt) {
-        auto out = std::make_shared<core::EncodedFramePacket>(pkt);
-        out->stream_id = current_stream_id_;
-        broadcast(out);
-    });
+    // Only pay the encoded-packet copy when an evidence consumer is attached.
+    if (!downstreams_.empty()) {
+        encoder_->setEncodedPacketCallback([this](const core::EncodedFramePacket& pkt) {
+            auto out = std::make_shared<core::EncodedFramePacket>(pkt);
+            out->stream_id = current_stream_id_;
+            broadcast(out);
+        });
+    }
     return encoder_->init(output_url_, "flv", w, h, bitrate_, encoder_name_);
 }
 

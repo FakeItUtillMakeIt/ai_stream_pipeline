@@ -198,7 +198,6 @@ TEST(EncoderPacketTap, EmitsCopiedPacketsWithExtradataAndTimestamp) {
                                     static_cast<int>(bgr.step), i,
                                     1000 + i * 40));
     }
-    enc.flush();
 
     ASSERT_FALSE(taps.empty());
     EXPECT_GT(taps.front().codec_id, 0);
@@ -217,6 +216,7 @@ TEST(EncoderPacketTap, EmitsCopiedPacketsWithExtradataAndTimestamp) {
                                     1000 + i * 40));
     }
     EXPECT_EQ(taps.front().data, first_payload);
+    enc.flush();
     enc.close();
 }
 
@@ -764,3 +764,34 @@ git commit -m "docs: document evidence packet reuse"
 3. 无关键帧：Task 4 `SkipsWhenNoKeyframeInRing`。
 4. 重叠告警：Task 4 `ExtendsOverlappingAlert`。
 5. STREAM_END：Task 4 `StreamEndClosesActiveRecording`。
+
+---
+
+## Post-review corrections (2026-12-02)
+
+Whole-branch review found the original Task 4 event contract and filename rules
+were unsafe. These corrections are now part of the implementation and tests:
+
+- **Event trigger:** inspect `alert_result[*].alert_events`, not the outer
+  vector. Start on `ALERT_STATUS_OCCUR`; extend on `ALERT_STATUS_LAST` while
+  recording; ignore empty `alert_events`, failed rules, and
+  `inference_skipped` cached results.
+- **Filename:** include wall-clock time in addition to event/source timestamp,
+  and add a numeric suffix if the path already exists. Source timestamps reset
+  across restarts and reconnects and must not overwrite evidence.
+- **MP4 timeline:** `EncodedPacketMuxer` subtracts the first packet's DTS/PTS
+  base so evidence clips start near zero instead of inheriting encoder uptime.
+- **Ring safety:** cap the ring by packet count (`max_ring_packets`, default
+  1024), normalize zero/non-monotonic timestamps, and close stale clips from
+  `onIdle` if the media plane stalls.
+- **Failure behavior:** a clip open/write failure disables the recorder for that
+  stream, removes the partial file, and leaves live streaming untouched.
+- **Evidence discovery:** `evidence_recorder.output_dir` is registered in
+  `extractMeta` and scoped with `evidenceSubdir`, so clips appear in the
+  evidence API alongside old evidence.
+- **Sink tap:** only install the encoded-packet callback when an evidence
+  downstream exists; flush the encoder before broadcasting `STREAM_END`.
+- **Muxer:** request `movflags=faststart` and remove the partial file if header
+  writing fails.
+
+The reviewer's remaining deferred items are recorded in the execution ledger.

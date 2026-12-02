@@ -20,6 +20,11 @@ TEST(EncodedPacketMuxer, WritesPlayableMp4) {
 
     auto packets = makeTestEncodedPackets(flv);
     ASSERT_FALSE(packets.empty());
+    // Simulate a running encoder whose timeline starts at 1000ms.
+    for (auto& p : packets) {
+        p.pts += 1000;
+        p.dts += 1000;
+    }
 
     EncodedPacketMuxer muxer;
     ASSERT_TRUE(muxer.open(mp4, "mp4", packets.front()));
@@ -33,6 +38,18 @@ TEST(EncodedPacketMuxer, WritesPlayableMp4) {
     EXPECT_EQ(in->streams[0]->codecpar->codec_id, AV_CODEC_ID_H264);
     EXPECT_EQ(in->streams[0]->codecpar->width, 64);
     EXPECT_EQ(in->streams[0]->codecpar->height, 64);
+    // Evidence clips must not inherit the encoder's uptime timeline.
+    EXPECT_NEAR(in->streams[0]->start_time, 0, 1);
+
+    AVPacket* pkt = av_packet_alloc();
+    ASSERT_NE(pkt, nullptr);
+    int frames = 0;
+    while (av_read_frame(in, pkt) >= 0) {
+        frames++;
+        av_packet_unref(pkt);
+    }
+    EXPECT_GT(frames, 0);
+    av_packet_free(&pkt);
     avformat_close_input(&in);
 }
 

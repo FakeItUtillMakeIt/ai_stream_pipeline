@@ -2,6 +2,7 @@
 #include "3rd_party/log_mgr/log_mgr.h"
 
 #include <cstring>
+#include <filesystem>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -78,12 +79,17 @@ bool EncodedPacketMuxer::open(const std::string& url, const std::string& format,
         }
     }
 
-    ret = avformat_write_header(fmt_ctx_, nullptr);
+    AVDictionary* opts = nullptr;
+    av_dict_set(&opts, "movflags", "faststart", 0);
+    ret = avformat_write_header(fmt_ctx_, &opts);
+    av_dict_free(&opts);
     if (ret < 0) {
         char errbuf[256] = {0};
         av_strerror(ret, errbuf, sizeof(errbuf));
         LOG_ERROR_FMT("[EncodedPacketMuxer] Failed to write header: {}", errbuf);
         close();
+        std::error_code ec;
+        std::filesystem::remove(url, ec);
         return false;
     }
 
@@ -106,8 +112,14 @@ bool EncodedPacketMuxer::write(const core::EncodedFramePacket& packet) {
     if (!packet.data.empty()) {
         std::memcpy(pkt->data, packet.data.data(), packet.data.size());
     }
-    pkt->pts = packet.pts;
-    pkt->dts = packet.dts;
+    if (!has_pts_base_) {
+        // Evidence clips must start near zero, not inherit encoder uptime.
+        pts_base_ = packet.dts != AV_NOPTS_VALUE ? packet.dts : packet.pts;
+        if (pts_base_ == AV_NOPTS_VALUE) pts_base_ = 0;
+        has_pts_base_ = true;
+    }
+    pkt->pts = packet.pts != AV_NOPTS_VALUE ? packet.pts - pts_base_ : AV_NOPTS_VALUE;
+    pkt->dts = packet.dts != AV_NOPTS_VALUE ? packet.dts - pts_base_ : AV_NOPTS_VALUE;
     if (packet.keyframe) pkt->flags |= AV_PKT_FLAG_KEY;
     pkt->stream_index = stream_->index;
 
@@ -143,6 +155,8 @@ void EncodedPacketMuxer::close() {
     }
     stream_ = nullptr;
     header_written_ = false;
+    pts_base_ = 0;
+    has_pts_base_ = false;
 }
 
 } // namespace nodes

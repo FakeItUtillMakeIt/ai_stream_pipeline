@@ -34,6 +34,8 @@ private:
     AVFormatContext* fmt_ctx_ = nullptr;
     AVStream* stream_ = nullptr;
     bool header_written_ = false;
+    int64_t pts_base_ = 0;
+    bool has_pts_base_ = false;
 };
 
 } // namespace nodes

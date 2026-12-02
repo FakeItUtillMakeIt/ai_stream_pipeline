@@ -8,6 +8,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <thread>
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -72,19 +73,47 @@ void pushStreamEnd(const std::shared_ptr<EvidenceRecorderNode>& rec) {
     rec->pushData(end);
 }
 
-void pushEncoded(const std::shared_ptr<EvidenceRecorderNode>& rec,
-                 const std::vector<core::EncodedFramePacket>& packets) {
-    for (const auto& p : packets) {
-        rec->pushData(std::make_shared<core::EncodedFramePacket>(p));
+void pushUntil(const std::shared_ptr<EvidenceRecorderNode>& rec,
+               const std::vector<core::EncodedFramePacket>& packets,
+               size_t& index, int64_t max_ts_ms) {
+    while (index < packets.size() && packets[index].timestamp_ms <= max_ts_ms) {
+        rec->pushData(std::make_shared<core::EncodedFramePacket>(packets[index]));
+        index++;
     }
 }
 
 bool probeMp4(const std::filesystem::path& path) {
+    if (path.empty()) return false;
     AVFormatContext* in = nullptr;
     if (avformat_open_input(&in, path.c_str(), nullptr, nullptr) != 0) return false;
     const bool ok = avformat_find_stream_info(in, nullptr) >= 0 && in->nb_streams > 0;
     avformat_close_input(&in);
     return ok;
+}
+
+bool waitUntil(const std::function<bool()>& pred, int timeout_ms = 3000) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return pred();
+}
+
+std::shared_ptr<EvidenceRecorderNode> makeRecorder(const std::filesystem::path& dir,
+                                                   double post_seconds = 0.5) {
+    auto rec = std::make_shared<EvidenceRecorderNode>();
+    nlohmann::json params = {
+        {"output_dir", dir.string()},
+        {"ring_seconds", 8},
+        {"pre_seconds", 1},
+        {"post_seconds", post_seconds},
+        {"filename_prefix", "clip"},
+        {"queue", {{"capacity", 256}}}
+    };
+    if (!rec->configure("rec", params)) return nullptr;
+    return rec;
 }
 
 } // namespace
@@ -95,23 +124,14 @@ TEST(EvidenceRecorder, StartsAtKeyframeAndWritesPreRoll) {
     auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 100);
     ASSERT_FALSE(packets.empty());
 
-    auto rec = std::make_shared<EvidenceRecorderNode>();
+    auto rec = makeRecorder(dir);
+    ASSERT_NE(rec, nullptr);
     auto collect = std::make_shared<CollectNode>();
     rec->addDownstream(collect);
     ASSERT_TRUE(collect->start());
-
-    nlohmann::json params = {
-        {"output_dir", dir.string()},
-        {"ring_seconds", 8},
-        {"pre_seconds", 1},
-        {"post_seconds", 0.5},
-        {"filename_prefix", "clip"},
-        {"queue", {{"capacity", 256}}}
-    };
-    ASSERT_TRUE(rec->configure("rec", params));
     ASSERT_TRUE(rec->start());
 
-    pushEncoded(rec, packets);
+    for (const auto& p : packets) rec->pushData(std::make_shared<core::EncodedFramePacket>(p));
     rec->pushData(makeTestAlert(3000));
     pushStreamEnd(rec);
     ASSERT_TRUE(collect->waitForEnd());
@@ -140,24 +160,19 @@ TEST(EvidenceRecorder, ExtendsOverlappingAlert) {
     auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 100);
     ASSERT_FALSE(packets.empty());
 
-    auto rec = std::make_shared<EvidenceRecorderNode>();
+    auto rec = makeRecorder(dir, 2.0);
+    ASSERT_NE(rec, nullptr);
     auto collect = std::make_shared<CollectNode>();
     rec->addDownstream(collect);
     ASSERT_TRUE(collect->start());
-
-    nlohmann::json params = {
-        {"output_dir", dir.string()},
-        {"ring_seconds", 8},
-        {"pre_seconds", 1},
-        {"post_seconds", 2.0},
-        {"queue", {{"capacity", 256}}}
-    };
-    ASSERT_TRUE(rec->configure("rec", params));
     ASSERT_TRUE(rec->start());
 
-    pushEncoded(rec, packets);
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
     rec->pushData(makeTestAlert(3000));
-    rec->pushData(makeTestAlert(3200));
+    pushUntil(rec, packets, i, 4000);
+    rec->pushData(makeTestAlert(4000));
+    pushUntil(rec, packets, i, 5000);
     pushStreamEnd(rec);
     ASSERT_TRUE(collect->waitForEnd());
 
@@ -170,26 +185,20 @@ TEST(EvidenceRecorder, ExtendsOverlappingAlert) {
 TEST(EvidenceRecorder, StreamEndClosesActiveRecording) {
     auto dir = std::filesystem::temp_directory_path() / "evid_rec_end";
     std::filesystem::remove_all(dir);
-    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 30);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 60);
     ASSERT_FALSE(packets.empty());
 
-    auto rec = std::make_shared<EvidenceRecorderNode>();
+    auto rec = makeRecorder(dir, 2.0);
+    ASSERT_NE(rec, nullptr);
     auto collect = std::make_shared<CollectNode>();
     rec->addDownstream(collect);
     ASSERT_TRUE(collect->start());
-
-    nlohmann::json params = {
-        {"output_dir", dir.string()},
-        {"ring_seconds", 8},
-        {"pre_seconds", 0.5},
-        {"post_seconds", 2.0},
-        {"queue", {{"capacity", 256}}}
-    };
-    ASSERT_TRUE(rec->configure("rec", params));
     ASSERT_TRUE(rec->start());
 
-    pushEncoded(rec, packets);
+    size_t i = 0;
+    pushUntil(rec, packets, i, 1500);
     rec->pushData(makeTestAlert(1500));
+    pushUntil(rec, packets, i, 3000);
     pushStreamEnd(rec);
     ASSERT_TRUE(collect->waitForEnd());
 
@@ -198,6 +207,141 @@ TEST(EvidenceRecorder, StreamEndClosesActiveRecording) {
 
     ASSERT_EQ(countMp4(dir), 1);
     EXPECT_TRUE(probeMp4(firstMp4(dir)));
+}
+
+TEST(EvidenceRecorder, SkipsWhenNoKeyframeInRing) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_nokey";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 20);
+    for (auto& p : packets) p.keyframe = false;
+
+    auto rec = makeRecorder(dir);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    for (const auto& p : packets) rec->pushData(std::make_shared<core::EncodedFramePacket>(p));
+    rec->pushData(makeTestAlert(2000));
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+
+    rec->stop();
+    collect->stop();
+
+    EXPECT_EQ(countMp4(dir), 0);
+}
+
+TEST(EvidenceRecorder, IgnoresRuleResultWithoutEvents) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_noevent";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 40);
+    ASSERT_FALSE(packets.empty());
+
+    auto rec = makeRecorder(dir);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    for (const auto& p : packets) rec->pushData(std::make_shared<core::EncodedFramePacket>(p));
+    // AlertNode emits one AlertResult per rule on every frame, even with no events.
+    rec->pushData(makeTestAlert(2000, rules::AlertStatus::ALERT_STATUS_DEFAULT));
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+
+    rec->stop();
+    collect->stop();
+
+    EXPECT_EQ(countMp4(dir), 0);
+}
+
+TEST(EvidenceRecorder, AutoClosesAfterPostRoll) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_idle";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 40);
+    ASSERT_FALSE(packets.empty());
+
+    auto rec = makeRecorder(dir, 0.3);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 2000);
+    rec->pushData(makeTestAlert(2000));
+    pushUntil(rec, packets, i, 2040);
+    // No more encoded frames: onIdle must close the clip after post-roll.
+    EXPECT_TRUE(waitUntil([&] { return !rec->isRecording(); }, 3000));
+
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop();
+    collect->stop();
+
+    ASSERT_EQ(countMp4(dir), 1);
+    EXPECT_TRUE(probeMp4(firstMp4(dir)));
+}
+
+TEST(EvidenceRecorder, SecondClipAfterPostRoll) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_second";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 100);
+    ASSERT_FALSE(packets.empty());
+
+    auto rec = makeRecorder(dir, 0.5);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 2000);
+    rec->pushData(makeTestAlert(2000));
+    pushUntil(rec, packets, i, 3000);  // first clip closes after 2500
+    pushUntil(rec, packets, i, 4000);
+    rec->pushData(makeTestAlert(4000));
+    pushUntil(rec, packets, i, 5000);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+
+    rec->stop();
+    collect->stop();
+
+    EXPECT_EQ(countMp4(dir), 2);
+}
+
+TEST(EvidenceRecorder, FilenameUniqueAcrossRuns) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_unique";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 40);
+    ASSERT_FALSE(packets.empty());
+
+    auto runOnce = [&] {
+        auto rec = makeRecorder(dir);
+        EXPECT_NE(rec, nullptr);
+        auto collect = std::make_shared<CollectNode>();
+        rec->addDownstream(collect);
+        EXPECT_TRUE(collect->start());
+        EXPECT_TRUE(rec->start());
+        for (const auto& p : packets) {
+            rec->pushData(std::make_shared<core::EncodedFramePacket>(p));
+        }
+        rec->pushData(makeTestAlert(3000));
+        pushStreamEnd(rec);
+        EXPECT_TRUE(collect->waitForEnd());
+        rec->stop();
+        collect->stop();
+    };
+
+    runOnce();
+    runOnce();
+    EXPECT_EQ(countMp4(dir), 2);
 }
 
 TEST(EvidenceRecorder, SinkAndRecorderShareOneEncode) {
@@ -259,36 +403,4 @@ TEST(EvidenceRecorder, SinkAndRecorderShareOneEncode) {
     EXPECT_TRUE(std::filesystem::exists(flv));
     EXPECT_EQ(countMp4(dir), 1);
     EXPECT_TRUE(probeMp4(firstMp4(dir)));
-}
-
-TEST(EvidenceRecorder, SkipsWhenNoKeyframeInRing) {
-    auto dir = std::filesystem::temp_directory_path() / "evid_rec_nokey";
-    std::filesystem::remove_all(dir);
-    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 20);
-    for (auto& p : packets) p.keyframe = false;
-
-    auto rec = std::make_shared<EvidenceRecorderNode>();
-    auto collect = std::make_shared<CollectNode>();
-    rec->addDownstream(collect);
-    ASSERT_TRUE(collect->start());
-
-    nlohmann::json params = {
-        {"output_dir", dir.string()},
-        {"ring_seconds", 8},
-        {"pre_seconds", 1},
-        {"post_seconds", 0.5},
-        {"queue", {{"capacity", 256}}}
-    };
-    ASSERT_TRUE(rec->configure("rec", params));
-    ASSERT_TRUE(rec->start());
-
-    pushEncoded(rec, packets);
-    rec->pushData(makeTestAlert(2000));
-    pushStreamEnd(rec);
-    ASSERT_TRUE(collect->waitForEnd());
-
-    rec->stop();
-    collect->stop();
-
-    EXPECT_EQ(countMp4(dir), 0);
 }

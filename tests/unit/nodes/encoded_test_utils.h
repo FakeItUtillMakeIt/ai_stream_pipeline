@@ -28,12 +28,25 @@ inline std::vector<ai_stream::core::EncodedFramePacket> makeTestEncodedPackets(
     return out;
 }
 
-inline std::shared_ptr<ai_stream::core::InferenceResultPacket> makeTestAlert(int64_t ts) {
+inline std::shared_ptr<ai_stream::core::InferenceResultPacket> makeTestAlert(
+        int64_t ts,
+        ai_stream::rules::AlertStatus status =
+            ai_stream::rules::AlertStatus::ALERT_STATUS_OCCUR) {
     using namespace ai_stream;
     auto p = std::make_shared<core::InferenceResultPacket>();
     p->timestamp_ms = ts;
     rules::AlertResult a;
     a.rule_name = "test";
+    a.rule_status = rules::RuleStatus::RULE_STATUS_OK;
+    a.alert_type = rules::AlertType::PERSON_INTRUSION;
+    if (status != rules::AlertStatus::ALERT_STATUS_DEFAULT) {
+        rules::AlertEvent e;
+        e.alert_id = "test-alert";
+        e.alert_name = "test";
+        e.detect_ms = ts;
+        e.status = status;
+        a.alert_events.push_back(e);
+    }
     p->alert_result.push_back(a);
     return p;
 }
