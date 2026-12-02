@@ -292,6 +292,7 @@ enum class PacketType : uint8_t {
     META_DATA,      // 推理结果等元数据
     TENSOR,          // 推理输入/输出 Tensor
     STREAM_END,
+    ENCODED_FRAME,   // 编码后的视频包（AnnexB payload + extradata）
 };
 
 /**
@@ -494,6 +495,31 @@ struct InferenceResultPacket : public BasePacket {
     // 深拷贝结果容器，source_frame 共享（不拷贝图像）
     std::shared_ptr<BasePacket> cloneForBranch() const override {
         return std::make_shared<InferenceResultPacket>(*this);
+    }
+};
+
+/**
+ * @brief 编码后的视频包（不经过 muxer）
+ *
+ * 用于把 encode 和 publish 拆开：encode 节点输出本包，RTMP/evidence
+ * 等下游只做封装，不再重复编码。
+ */
+struct EncodedFramePacket : public BasePacket {
+    EncodedFramePacket() { type = PacketType::ENCODED_FRAME; }
+
+    std::vector<uint8_t> data;        // AnnexB payload
+    std::vector<uint8_t> extradata;   // SPS/PPS/VPS
+    int codec_id = 0;                 // AV_CODEC_ID_H264
+    int width = 0;
+    int height = 0;
+    int time_base_num = 1;
+    int time_base_den = 25;
+    int64_t pts = 0;
+    int64_t dts = 0;
+    bool keyframe = false;
+
+    std::shared_ptr<BasePacket> cloneForBranch() const override {
+        return std::make_shared<EncodedFramePacket>(*this);
     }
 };
 

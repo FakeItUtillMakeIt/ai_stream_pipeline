@@ -195,3 +195,28 @@ TEST(BroadcastTest, CloneSharesSourceFrame) {
     EXPECT_NE(clone.get(), pkt.get());
     EXPECT_EQ(clone->source_frame.get(), pkt->source_frame.get());
 }
+
+TEST(PacketTest, EncodedFrameCloneKeepsPayloadAndKeyframe) {
+    core::EncodedFramePacket p;
+    p.data = {1, 2, 3, 4};
+    p.extradata = {0x67, 0x42};
+    p.codec_id = 27;  // AV_CODEC_ID_H264
+    p.width = 1280;
+    p.height = 720;
+    p.time_base_num = 1;
+    p.time_base_den = 25;
+    p.pts = 100;
+    p.dts = 90;
+    p.keyframe = true;
+    p.timestamp_ms = 1234;
+
+    auto clone = std::dynamic_pointer_cast<core::EncodedFramePacket>(p.cloneForBranch());
+    ASSERT_NE(clone, nullptr);
+    EXPECT_EQ(clone->type, core::PacketType::ENCODED_FRAME);
+    EXPECT_EQ(clone->data, p.data);
+    EXPECT_EQ(clone->extradata, p.extradata);
+    EXPECT_EQ(clone->pts, 100);
+    EXPECT_EQ(clone->dts, 90);
+    EXPECT_TRUE(clone->keyframe);
+    EXPECT_EQ(clone->timestamp_ms, 1234);
+}
