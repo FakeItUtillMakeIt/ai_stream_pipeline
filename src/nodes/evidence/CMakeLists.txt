@@ -7,6 +7,7 @@ set(EVIDENCE_SOURCES
     video_recorder.cpp
     video_rollover.cpp
     evidence_node.cpp
+    evidence_recorder_node.cpp
 )
 
 if(WITH_FTP)

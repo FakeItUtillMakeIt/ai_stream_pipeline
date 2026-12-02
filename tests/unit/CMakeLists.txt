@@ -36,6 +36,7 @@ add_executable(test_nodes
     nodes/test_shared_batch_worker.cpp
     nodes/test_encoder_packet_tap.cpp
     nodes/test_encoded_packet_muxer.cpp
+    nodes/test_evidence_recorder.cpp
 )
 
 target_compile_definitions(test_nodes PRIVATE
