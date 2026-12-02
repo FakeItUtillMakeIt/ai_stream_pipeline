@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 #include "evidence/evidence_recorder_node.h"
+#include "sink/rtmp_sink.h"
 #include "encoded_test_utils.h"
 #include <nlohmann/json.hpp>
+#include <opencv2/opencv.hpp>
 #include <filesystem>
 #include <mutex>
 #include <condition_variable>
@@ -23,6 +25,9 @@ public:
     void stop() override { running_ = false; }
     void pushData(std::shared_ptr<core::BasePacket> packet) override {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (packet && packet->type == core::PacketType::ENCODED_FRAME) {
+            encoded_count_++;
+        }
         if (packet && packet->type == core::PacketType::STREAM_END) {
             ended_ = true;
         }
@@ -33,10 +38,16 @@ public:
         return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
                             [this] { return ended_; });
     }
+    bool waitForEncoded(int count, int timeout_ms = 5000) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                            [this, count] { return encoded_count_ >= count; });
+    }
 private:
     std::mutex mutex_;
     std::condition_variable cv_;
     bool ended_ = false;
+    int encoded_count_ = 0;
 };
 
 int countMp4(const std::filesystem::path& dir) {
@@ -186,6 +197,67 @@ TEST(EvidenceRecorder, StreamEndClosesActiveRecording) {
     collect->stop();
 
     ASSERT_EQ(countMp4(dir), 1);
+    EXPECT_TRUE(probeMp4(firstMp4(dir)));
+}
+
+TEST(EvidenceRecorder, SinkAndRecorderShareOneEncode) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_sink";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto flv = (dir / "stream.flv").string();
+
+    auto sink = std::make_shared<RTMPSinkNode>();
+    auto rec = std::make_shared<EvidenceRecorderNode>();
+    auto collect = std::make_shared<CollectNode>();
+
+    nlohmann::json sink_params = {
+        {"output_url", flv},
+        {"output_width", 64},
+        {"output_height", 64},
+        {"bitrate", 500},
+        {"encoder", "libx264"},
+        {"queue", {{"capacity", 256}}}
+    };
+    ASSERT_TRUE(sink->configure("sink", sink_params));
+
+    nlohmann::json rec_params = {
+        {"output_dir", dir.string()},
+        {"ring_seconds", 8},
+        {"pre_seconds", 1},
+        {"post_seconds", 1},
+        {"queue", {{"capacity", 256}}}
+    };
+    ASSERT_TRUE(rec->configure("rec", rec_params));
+
+    sink->addDownstream(rec);
+    sink->addDownstream(collect);
+    ASSERT_TRUE(rec->start());
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(sink->start());
+
+    cv::Mat bgr(64, 64, CV_8UC3, cv::Scalar(0, 0, 255));
+    for (int i = 0; i < 50; ++i) {
+        auto frame = std::make_shared<core::VideoFramePacket>();
+        frame->stream_id = 7;
+        frame->timestamp_ms = 1000 + i * 40;
+        frame->mat = std::make_shared<cv::Mat>(bgr.clone());
+        frame->width = 64;
+        frame->height = 64;
+        sink->pushData(frame);
+    }
+    ASSERT_TRUE(collect->waitForEncoded(30));
+    rec->pushData(makeTestAlert(2000));
+    auto end = std::make_shared<core::BasePacket>();
+    end->type = core::PacketType::STREAM_END;
+    sink->pushData(end);
+    ASSERT_TRUE(collect->waitForEnd());
+
+    sink->stop();
+    rec->stop();
+    collect->stop();
+
+    EXPECT_TRUE(std::filesystem::exists(flv));
+    EXPECT_EQ(countMp4(dir), 1);
     EXPECT_TRUE(probeMp4(firstMp4(dir)));
 }
 

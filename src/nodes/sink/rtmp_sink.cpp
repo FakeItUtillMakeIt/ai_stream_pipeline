@@ -82,8 +82,9 @@ void RTMPSinkNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         }
     }
 
+    current_stream_id_ = frame->stream_id;
     if (!encoder_->encodeFrame(frame->mat->data, frame->mat->cols, frame->mat->rows,
-                               frame->mat->step, next_pts_++)) {
+                               frame->mat->step, next_pts_++, frame->timestamp_ms)) {
         LOG_ERROR("[RTMPSink] Failed to encode frame");
         connected_ = false;
         return;
@@ -101,6 +102,11 @@ bool RTMPSinkNode::initEncoder(int width, int height) {
     }
 
     encoder_ = std::make_unique<RTMPEncoder>();
+    encoder_->setEncodedPacketCallback([this](const core::EncodedFramePacket& pkt) {
+        auto out = std::make_shared<core::EncodedFramePacket>(pkt);
+        out->stream_id = current_stream_id_;
+        broadcast(out);
+    });
     return encoder_->init(output_url_, "flv", w, h, bitrate_, encoder_name_);
 }
 
