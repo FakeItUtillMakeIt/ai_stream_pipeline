@@ -48,6 +48,10 @@ interface BatchWorker {
   avg_batch?: number;
   avg_wait_ms?: number;
   avg_infer_ms?: number;
+  active_clients?: number;
+  effective_wait_ms?: number;
+  effective_max_batch?: number;
+  capacity_fps?: number;
 }
 
 interface InferenceState {
@@ -331,11 +335,13 @@ export default function WallView({ settings, onBack }: Props) {
                 const depth = Number(w.queue_depth || 0);
                 const maxBatch = Number(w.max_batch || 0);
                 const queueRatio = maxBatch > 0 ? Math.min(100, (depth / maxBatch) * 100) : 0;
+                const clients = Number(w.active_clients || 0);
+                const wait = Number(w.effective_wait_ms || 0);
                 return (
                   <div className="wall-batch-row" key={w.label || w.model_path || i} title={w.model_path || ''}>
                     <span>{modelBasename(w.model_path)}</span>
                     <b>batch {Number(w.avg_batch || 0).toFixed(2)}</b>
-                    <i>推理 {Number(w.avg_infer_ms || 0).toFixed(1)} ms · 队列 {depth}</i>
+                    <i>{clients} 路 · wait {wait}ms · 推理 {Number(w.avg_infer_ms || 0).toFixed(1)} ms · 队列 {depth}</i>
                     <div className="wall-progress"><i style={{ width: `${queueRatio}%` }} /></div>
                   </div>
                 );

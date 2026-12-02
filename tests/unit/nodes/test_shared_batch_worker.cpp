@@ -202,6 +202,8 @@ TEST(SharedBatchWorkerTest, RespectsMaxBatch) {
 
 TEST(SharedBatchWorkerTest, TimeoutReturnsSingle) {
     SharedBatchWorker worker("timeout", 4, 30, echoProcess);
+    // 4 个活跃客户端时动态等待窗口为 20ms。
+    for (int i = 0; i < 4; ++i) worker.addClient();
 
     const auto start = std::chrono::steady_clock::now();
     auto results = worker.submit({makeTestFrame(7)});
@@ -211,9 +213,10 @@ TEST(SharedBatchWorkerTest, TimeoutReturnsSingle) {
     ASSERT_EQ(results.size(), 1u);
     ASSERT_TRUE(results[0]);
     EXPECT_EQ(results[0]->frame_id, 7);
-    // 单个请求必须等到 wait_ms 窗口结束才被单独派发，但不能无限等待。
-    EXPECT_GE(elapsed_ms, 20);
+    // 单个请求必须等到动态 wait 窗口结束才被单独派发，但不能无限等待。
+    EXPECT_GE(elapsed_ms, 15);
     EXPECT_LT(elapsed_ms, 3000);
+    for (int i = 0; i < 4; ++i) worker.removeClient();
 }
 
 TEST(SharedBatchWorkerTest, ProcessExceptionFailsSubmit) {
@@ -357,6 +360,35 @@ TEST(SharedBatchWorkerTest, RejectsInvalidArguments) {
     EXPECT_THROW((SharedBatchWorker("bad", 0, 10, echoProcess)), std::invalid_argument);
     EXPECT_THROW((SharedBatchWorker("bad", 2, -1, echoProcess)), std::invalid_argument);
     EXPECT_THROW((SharedBatchWorker("bad", 2, 10, BatchProcessFn{})), std::invalid_argument);
+}
+
+TEST(SharedBatchWorkerTest, DynamicSettingsFollowActiveClients) {
+    SharedBatchWorker worker("dynamic", 8, 25, echoProcess);
+
+    EXPECT_EQ(worker.activeClients(), 0);
+    EXPECT_EQ(worker.effectiveWaitMs(), 5);
+    EXPECT_EQ(worker.effectiveMaxBatch(), 2);
+
+    worker.addClient();
+    worker.addClient();
+    EXPECT_EQ(worker.activeClients(), 2);
+    EXPECT_EQ(worker.effectiveWaitMs(), 5);
+    EXPECT_EQ(worker.effectiveMaxBatch(), 2);
+
+    worker.addClient();
+    worker.addClient();
+    EXPECT_EQ(worker.activeClients(), 4);
+    EXPECT_EQ(worker.effectiveWaitMs(), 20);
+    EXPECT_EQ(worker.effectiveMaxBatch(), 4);
+
+    for (int i = 0; i < 4; ++i) worker.addClient();
+    EXPECT_EQ(worker.activeClients(), 8);
+    EXPECT_EQ(worker.effectiveWaitMs(), 25);
+    EXPECT_EQ(worker.effectiveMaxBatch(), 8);
+
+    for (int i = 0; i < 8; ++i) worker.removeClient();
+    EXPECT_EQ(worker.activeClients(), 0);
+    EXPECT_EQ(worker.capacityFps(), 0.0);
 }
 
 TEST(SharedBatchWorkerTest, PrometheusUsesModelLabel) {

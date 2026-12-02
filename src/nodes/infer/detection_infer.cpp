@@ -11,6 +11,7 @@
 #include "utils/cuda_check.h"
 #endif
 #include <opencv2/opencv.hpp>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <chrono>
@@ -104,8 +105,14 @@ void DetectionInferNode::setBatchSize(int batch_size) {
     }
     batch_size_ = batch_size;
     max_batch_size_ = batch_size;
-    setQueueCapacity(static_cast<size_t>(batch_size > 0 ? batch_size * 4 : 64));
-    LOG_INFO_FMT("[DetectionInfer] Set batch size: {}", batch_size);
+    // batched 客户端每帧同步 submit，队列需要吸收 worker 的合批等待；
+    // 只按 batch_size*4 会在 30 FPS 源上瞬间填满并持续 drop，worker 也
+    // 拿不到后续帧来形成更大的 batch。
+    const size_t queue_capacity = batch_inference_enabled_.load()
+        ? 32
+        : static_cast<size_t>(batch_size > 0 ? batch_size * 4 : 64);
+    setQueueCapacity(queue_capacity);
+    LOG_INFO_FMT("[DetectionInfer] Set batch size: {} (queue={})", batch_size, queue_capacity);
 }
 
 std::pair<int, int> DetectionInferNode::getInputSize() const {
@@ -183,6 +190,19 @@ bool DetectionInferNode::onStartup() {
     if (!engine_ && !batch_worker_) {
         LOG_WARN_FMT("[DetectionInfer] No model loaded, will use mock inference");
     }
+    if (batch_worker_) {
+        // worker 用活跃客户端数动态选择 batch 上限和等待窗口。
+        // 队列随路数放大，避免 30 FPS 源在 worker 合批期间被 drop。
+        if (!worker_client_registered_) {
+            batch_worker_->addClient();
+            worker_client_registered_ = true;
+        }
+        const size_t queue_capacity = std::max<size_t>(
+            32, static_cast<size_t>(batch_worker_->activeClients()) * 8);
+        setQueueCapacity(queue_capacity);
+        LOG_INFO_FMT("[DetectionInfer] Shared batch clients={} queue={}",
+                     batch_worker_->activeClients(), queue_capacity);
+    }
     // 防御性清理：上一轮 stop 可能留下未满批次。
     batch_frames_.clear();
     batch_decision_ts_.clear();
@@ -196,7 +216,8 @@ bool DetectionInferNode::onStartup() {
         core::InferenceScheduler::instance().registerNode(
             scheduled_pipeline_id_, scheduled_node_id_,
             min_inference_fps_, max_inference_fps_, inference_priority_,
-            batch_worker_ != nullptr);
+            batch_worker_ != nullptr,
+            batch_worker_ ? batch_worker_->label() : std::string());
         scheduler_registered_ = true;
     }
     LOG_INFO_FMT("[DetectionInfer] Started with max_batch={}, backend={}, cuda_graph={}, pinned_memory={}, batch_inference={}, schedule={}",
@@ -210,6 +231,10 @@ bool DetectionInferNode::onStartup() {
 }
 
 void DetectionInferNode::onShutdown() {
+    if (worker_client_registered_ && batch_worker_) {
+        batch_worker_->removeClient();
+        worker_client_registered_ = false;
+    }
     if (scheduler_registered_) {
         core::InferenceScheduler::instance().unregisterNode(
             scheduled_pipeline_id_, scheduled_node_id_);
@@ -356,6 +381,14 @@ void DetectionInferNode::flushBatch() {
         core::InferenceScheduler::instance().reportInference(
             pid, name_,
             static_cast<double>(batch_infer_ms) / static_cast<double>(run_indices.size()));
+    }
+
+    if (batch_worker_ && scheduler_registered_) {
+        // 让 scheduler 用 worker 的实际推理上限和活跃路数，给每路分配
+        // target FPS；容量充足时 target 高于输入帧率，不会跳帧。
+        core::InferenceScheduler::instance().setBatchedCapacity(
+            batch_worker_->label(), batch_worker_->capacityFps(),
+            batch_worker_->activeClients());
     }
 
     // 跳过的帧（以及本轮推理失败的帧）复用对应流最近一次检测结果，

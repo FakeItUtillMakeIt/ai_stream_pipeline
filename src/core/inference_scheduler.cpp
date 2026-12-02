@@ -1,5 +1,6 @@
 // src/core/inference_scheduler.cpp
 #include "ai_stream/core/inference_scheduler.h"
+#include "utils/time_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,7 +38,7 @@ InferenceScheduler& InferenceScheduler::instance() {
 void InferenceScheduler::registerNode(const std::string& pipeline_id,
                                       const std::string& node_id,
                                       int min_fps, int max_fps, int priority,
-                                      bool batched) {
+                                      bool batched, const std::string& worker_key) {
     std::lock_guard<std::mutex> lock(mutex_);
     NodeKey key{pipeline_id, node_id};
     auto& st = nodes_[key];
@@ -45,9 +46,21 @@ void InferenceScheduler::registerNode(const std::string& pipeline_id,
     st.max_fps = std::max(0, max_fps);
     st.priority = std::clamp(priority, 0, 2);
     st.batched = batched;
+    st.worker_key = worker_key;
     if (st.target_fps > 0.0) {
         st.target_fps = clampFps(st.target_fps, st.min_fps, st.max_fps);
     }
+}
+
+void InferenceScheduler::setBatchedCapacity(const std::string& worker_key,
+                                            double capacity_fps,
+                                            int active_clients) {
+    if (worker_key.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& cap = batch_capacity_[worker_key];
+    cap.capacity_fps = std::max(0.0, capacity_fps);
+    cap.active_clients = std::max(0, active_clients);
+    cap.updated_ms = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
 }
 
 void InferenceScheduler::unregisterNode(const std::string& pipeline_id,
@@ -148,10 +161,31 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
         st.tick_skip_count = st.skip_count;
         st.last_tick_ms = now_ms;
 
-        // 共享合批节点由 worker 的 batch 队列限流，调度器只执行显式
-        // max_fps 门控；不参与 pipeline 公平分配、优先级权重或负载降频。
+        // 共享合批节点：显式 max_fps 优先；否则按 worker 上报的
+        // capacity / 活跃客户端数公平分配。容量足够时 target 会高于输入帧率，
+        // shouldRun 自然每帧放行，即自动满帧推理。
         if (st.batched) {
-            st.target_fps = static_cast<double>(st.max_fps);
+            double desired = static_cast<double>(st.max_fps);
+            auto capacity_it = batch_capacity_.find(st.worker_key);
+            if (capacity_it != batch_capacity_.end() &&
+                capacity_it->second.active_clients > 0 &&
+                capacity_it->second.capacity_fps > 0.0) {
+                const int clients = capacity_it->second.active_clients;
+                if (st.max_fps > 0) {
+                    const double fair_share =
+                        capacity_it->second.capacity_fps / clients * 0.9;
+                    desired = std::min(static_cast<double>(st.max_fps), fair_share);
+                } else if (clients > 4) {
+                    // 1~4 路保持满帧推理；5 路以上才按实际容量降采样。
+                    desired = capacity_it->second.capacity_fps / clients * 0.9;
+                } else {
+                    desired = 0.0;
+                }
+                if (desired > 0.0) {
+                    desired = clampFps(desired, st.min_fps, st.max_fps);
+                }
+            }
+            st.target_fps = desired;
             continue;
         }
 
@@ -264,6 +298,7 @@ nlohmann::json InferenceScheduler::snapshot() const {
 void InferenceScheduler::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
     nodes_.clear();
+    batch_capacity_.clear();
     gpu_used_mb_ = 0;
     gpu_total_mb_ = 0;
     gpu_util_percent_ = -1;

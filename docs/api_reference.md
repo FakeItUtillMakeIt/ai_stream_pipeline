@@ -212,6 +212,9 @@
         "label": "models/yolov8n/yolov8n.engine#1a2b3c4d5e6f7788",
         "model_path": "models/yolov8n/yolov8n.engine",
         "max_batch": 8, "wait_ms": 25, "queue_depth": 0,
+        "active_clients": 4, "effective_wait_ms": 20,
+        "effective_max_batch": 4, "capacity_fps": 83.7,
+        "max_throughput_fps": 181.8,
         "batches": 12, "frames": 34,
         "avg_batch": 2.83, "avg_wait_ms": 3.2, "avg_infer_ms": 11.7
       }
@@ -229,6 +232,14 @@
 为每批平均帧数，`avg_wait_ms` 为请求平均排队等待（按请求统计），`avg_infer_ms`
 为每批平均推理耗时，`queue_depth` 为当前排队请求数。
 
+合批节点的每路预算：
+- 活跃路数 `<= 4`：`target_fps=0`，不主动跳帧，少路优先满帧推理；
+- 活跃路数 `> 4`：`target_fps = min(显式 max_fps, capacity_fps / 活跃路数 * 0.9)`；
+- `capacity_fps` 是 worker 最近活跃期的实际吞吐，`max_throughput_fps` 是不含
+  合批等待的推理上限；
+- 跳过的帧仍会输出当前视频帧并复用上一轮检测/跟踪结果，因此降的是推理 FPS，
+  不是 sink 视频 FPS。relation/action 等非 detection 节点仍按各自配置运行。
+
 `gpu_util_percent=-1` 表示当前平台不可读。Jetson 走 sysfs，x86 优先动态加载 NVML，不依赖硬链接。
 
 ### 推理调度相关环境变量
@@ -240,7 +251,7 @@
 | `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，目前覆盖 detection_infer）；会串行推理并关闭 CUDA Graph |
 | `AI_STREAM_BATCH_INFERENCE` | `0` | 设为 `1` 时所有检测节点默认开启跨路合批推理；节点 `detector_config.batch_inference` 配置优先 |
 | `AI_STREAM_BATCH_MAX` | `8` | 合批最大帧数，限制在 `1..32`；节点默认 `max_batch=8` |
-| `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批最大等待毫秒数；缺失/非法回退 `25`，并限制在 `0..200`，必须明显小于 submit 超时 |
+| `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批等待的上限；实际值按活跃路数动态收敛（≤2 路 5ms、3~4 路 20ms、5~8 路 25ms），限制在 `0..200` |
 | `AI_STREAM_GPU_LOAD_PATH` | 空 | 覆盖 Jetson GPU 负载 sysfs 路径 |
 
 单节点也可在 `detector_config.inference` 中配置：

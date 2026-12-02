@@ -3,6 +3,7 @@
 // 由单线程合批后调用一次 process，再按请求把结果拆回去。
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -47,6 +48,18 @@ public:
     // 只返回样本行，不包含 # HELP/# TYPE；元数据由 SharedBatchWorkerPool 统一输出。
     std::string formatPrometheus() const;
 
+    // 节点 start/stop 时登记；worker 依据活跃客户端数动态调整等待和 batch 上限。
+    void addClient();
+    void removeClient();
+    const std::string& label() const { return label_; }
+    int activeClients() const { return active_clients_.load(); }
+    int effectiveWaitMs() const;
+    int effectiveMaxBatch() const;
+    // 最近活跃期内的实际吞吐（frames/s）；无活跃客户端返回 0。
+    double capacityFps() const;
+    // 不含 wait 的推理吞吐上限（frames/s），供 scheduler 做每路预算。
+    double maxThroughputFps() const;
+
 private:
     struct Request {
         std::vector<std::shared_ptr<core::VideoFramePacket>> frames;
@@ -77,6 +90,10 @@ private:
     uint64_t requests_ = 0;
     double total_wait_ms_ = 0.0;
     double total_infer_ms_ = 0.0;
+
+    std::atomic<int> active_clients_{0};
+    std::chrono::steady_clock::time_point active_since_{};
+    uint64_t active_start_frames_ = 0;
 };
 
 } // namespace nodes

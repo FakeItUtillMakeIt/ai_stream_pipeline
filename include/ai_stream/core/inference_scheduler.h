@@ -21,8 +21,14 @@ public:
     // batched: 节点走跨路共享合批，不参与公平分配与 GPU 压力降频；
     // 未配置 max_fps 时不限速，配置了则直接使用该显式上限。
     void registerNode(const std::string& pipeline_id, const std::string& node_id,
-                      int min_fps, int max_fps, int priority, bool batched = false);
+                      int min_fps, int max_fps, int priority, bool batched = false,
+                      const std::string& worker_key = {});
     void unregisterNode(const std::string& pipeline_id, const std::string& node_id);
+
+    // 共享批处理 worker 上报：可用推理吞吐和当前活跃客户端数。
+    // scheduler 按 capacity / clients 给 batched 节点分配 target FPS。
+    void setBatchedCapacity(const std::string& worker_key, double capacity_fps,
+                            int active_clients);
 
     // 高频调用：是否允许本帧推理；不允许时调用方应复用上次结果并继续向下游发帧。
     // now_ms 使用帧到达本节点的墙钟时间，保证目标 FPS 与 GPU 负载同一时间口径。
@@ -68,6 +74,7 @@ private:
         int max_fps = 0;              // 0 = 自动上限
         int priority = 1;
         bool batched = false;
+        std::string worker_key;
         double target_fps = 0.0;      // 0 = 不限制（跟随输入帧率）
         double ewma_latency_ms = 0.0;
         double measured_fps = 0.0;    // 最近调度周期的真实推理 FPS
@@ -84,8 +91,15 @@ private:
         bool has_reported_latency = false;
     };
 
+    struct BatchCapacity {
+        double capacity_fps = 0.0;
+        int active_clients = 0;
+        int64_t updated_ms = 0;
+    };
+
     mutable std::mutex mutex_;
     std::unordered_map<NodeKey, NodeState, NodeKeyHash> nodes_;
+    std::unordered_map<std::string, BatchCapacity> batch_capacity_;
     int gpu_used_mb_ = 0;
     int gpu_total_mb_ = 0;
     int gpu_util_percent_ = -1;

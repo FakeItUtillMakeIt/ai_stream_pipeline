@@ -264,6 +264,7 @@ private:
     // batched 模式：模型延迟到共享 worker 中加载，本节点只持有 worker lease。
     std::string model_path_;
     std::shared_ptr<SharedBatchWorker> batch_worker_;
+    bool worker_client_registered_ = false;
     std::atomic<bool> force_batch_process_failure_for_test_{false};
     // worker 的 batch 上限由 AI_STREAM_BATCH_MAX 覆盖；节点本地 batch 固定 1。
     static constexpr int kDefaultSharedBatchSize = 8;

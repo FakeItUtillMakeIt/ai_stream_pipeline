@@ -168,6 +168,38 @@ TEST_F(InferenceSchedulerTest, SlowInferenceCapsTargetByLatency) {
     EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 2.0);
 }
 
+TEST_F(InferenceSchedulerTest, BatchedCapacityKeepsSmallDeploymentsFullAndSharesLargeOnes) {
+    // 1~4 路：不因容量估算降采样，少路优先画质/召回。
+    for (int i = 0; i < 4; ++i) {
+        scheduler().registerNode("small" + std::to_string(i), "infer", 2, 0, 1,
+                                 true, "workerA");
+    }
+    scheduler().setBatchedCapacity("workerA", 120.0, 4);
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    for (int i = 0; i < 4; ++i) {
+        auto node = findNode(scheduler().snapshot(), "small" + std::to_string(i), "infer");
+        EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 0.0);
+    }
+
+    // 8 路：按 worker 实际容量 / 活跃客户端数分配。
+    for (int i = 0; i < 8; ++i) {
+        scheduler().registerNode("large" + std::to_string(i), "infer", 2, 0, 1,
+                                 true, "workerB");
+    }
+    scheduler().setBatchedCapacity("workerB", 120.0, 8);
+    scheduler().tick(2000, 100, 8000, 10, 100, 16);
+    for (int i = 0; i < 8; ++i) {
+        auto node = findNode(scheduler().snapshot(), "large" + std::to_string(i), "infer");
+        EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 13.5);
+    }
+
+    // 显式 max_fps 始终优先。
+    scheduler().registerNode("explicit", "infer", 2, 10, 1, true, "workerB");
+    scheduler().tick(3000, 100, 8000, 10, 100, 16);
+    auto explicit_node = findNode(scheduler().snapshot(), "explicit", "infer");
+    EXPECT_DOUBLE_EQ(explicit_node.value("target_fps", -1.0), 10.0);
+}
+
 TEST_F(InferenceSchedulerTest, GatingFollowsTargetFps) {
     scheduler().registerNode("p1", "infer", 2, 10, 1);
     scheduler().tick(1000, 100, 8000, 92, 100, 16);

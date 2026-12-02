@@ -60,6 +60,58 @@ SharedBatchWorker::SharedBatchWorker(std::string label, int max_batch,
     thread_ = std::thread(&SharedBatchWorker::run, this);
 }
 
+void SharedBatchWorker::addClient() {
+    const int previous = active_clients_.fetch_add(1);
+    if (previous == 0) {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        active_since_ = std::chrono::steady_clock::now();
+        active_start_frames_ = frames_;
+    }
+}
+
+void SharedBatchWorker::removeClient() {
+    const int previous = active_clients_.fetch_sub(1);
+    if (previous <= 1) {
+        if (previous < 1) active_clients_.store(0);
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        active_since_ = {};
+        active_start_frames_ = 0;
+    }
+}
+
+int SharedBatchWorker::effectiveWaitMs() const {
+    const int clients = active_clients_.load();
+    int dynamic_wait = 30;
+    if (clients <= 2) dynamic_wait = 5;
+    else if (clients <= 4) dynamic_wait = 20;
+    else if (clients <= 8) dynamic_wait = 25;
+    return std::min(wait_ms_, dynamic_wait);
+}
+
+int SharedBatchWorker::effectiveMaxBatch() const {
+    const int clients = active_clients_.load();
+    return std::max(1, std::min(max_batch_, std::max(2, clients)));
+}
+
+double SharedBatchWorker::capacityFps() const {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    if (active_since_.time_since_epoch().count() == 0) return 0.0;
+    const double seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - active_since_).count();
+    if (seconds < 0.2) return 0.0;
+    const uint64_t processed = frames_ >= active_start_frames_
+        ? frames_ - active_start_frames_ : 0;
+    return static_cast<double>(processed) / seconds;
+}
+
+double SharedBatchWorker::maxThroughputFps() const {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    if (batches_ == 0 || total_infer_ms_ <= 0.0) return 0.0;
+    const double avg_batch = static_cast<double>(frames_) / batches_;
+    const double avg_infer_ms = total_infer_ms_ / batches_;
+    return avg_infer_ms > 0.0 ? avg_batch * 1000.0 / avg_infer_ms : 0.0;
+}
+
 SharedBatchWorker::~SharedBatchWorker() {
     std::vector<std::shared_ptr<Request>> pending;
     {
@@ -113,6 +165,11 @@ SharedBatchWorker::submit(std::vector<std::shared_ptr<core::VideoFramePacket>> f
 }
 
 nlohmann::json SharedBatchWorker::snapshot() const {
+    const int active_clients = active_clients_.load();
+    const int effective_wait_ms = effectiveWaitMs();
+    const int effective_max_batch = effectiveMaxBatch();
+    const double capacity_fps = capacityFps();
+    const double max_throughput_fps = maxThroughputFps();
     uint64_t queue_depth = 0;
     uint64_t batches = 0;
     uint64_t frames = 0;
@@ -137,6 +194,11 @@ nlohmann::json SharedBatchWorker::snapshot() const {
     out["label"] = label_;
     out["max_batch"] = max_batch_;
     out["wait_ms"] = wait_ms_;
+    out["active_clients"] = active_clients;
+    out["effective_wait_ms"] = effective_wait_ms;
+    out["effective_max_batch"] = effective_max_batch;
+    out["capacity_fps"] = capacity_fps;
+    out["max_throughput_fps"] = max_throughput_fps;
     out["queue_depth"] = queue_depth;
     out["batches"] = batches;
     out["frames"] = frames;
@@ -187,6 +249,8 @@ void SharedBatchWorker::run() {
 
         std::vector<std::shared_ptr<Request>> batch;
         size_t batch_frames = 0;
+        const int wait_ms = effectiveWaitMs();
+        const size_t max_batch = static_cast<size_t>(effectiveMaxBatch());
 
         auto first = queue_.front();
         queue_.pop_front();
@@ -194,8 +258,8 @@ void SharedBatchWorker::run() {
         batch_frames += first->frames.size();
 
         const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms_);
-        while (batch_frames < static_cast<size_t>(max_batch_)) {
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        while (batch_frames < max_batch) {
             const bool ready = cv_.wait_until(lock, deadline, [this] {
                 return !running_ || !queue_.empty();
             });
@@ -209,7 +273,7 @@ void SharedBatchWorker::run() {
             auto next = queue_.front();
             // 请求按整包处理：放不进当前 batch 就留给下一批，
             // 不拆包，也不为等更小的请求而让队头饿死。
-            if (batch_frames + next->frames.size() > static_cast<size_t>(max_batch_)) {
+            if (batch_frames + next->frames.size() > max_batch) {
                 break;
             }
             queue_.pop_front();
