@@ -26,6 +26,19 @@ bool cudaDriverAvailable() {
     dlclose(handle);
     return true;
 }
+
+// auto 在 x86 + NVIDIA 上应优先 NVENC；Jetson 仍走 nvv4l2。
+// 找不到 nvenc 或打开失败时，调用方会继续回退 libx264。
+const AVCodec* defaultH264Encoder() {
+#if !defined(__aarch64__)
+    if (cudaDriverAvailable()) {
+        if (const AVCodec* nvenc = avcodec_find_encoder_by_name("h264_nvenc")) {
+            return nvenc;
+        }
+    }
+#endif
+    return avcodec_find_encoder(AV_CODEC_ID_H264);
+}
 } // namespace
 
 // ============================================================
@@ -215,7 +228,7 @@ bool EncoderBase::createCodecContext(int width, int height, int bitrate,
     } else {
         // HAL 后端（auto 或具体硬件名）：context 仅作封装载体，选默认 H264。
         // 同时记录 video_codec_，供 HAL 不可用时的 legacy 软编回退使用。
-        const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+        const AVCodec* codec = defaultH264Encoder();
         if (!codec) {
             LOG_ERROR("[EncoderBase] No default H264 encoder available for HAL fallback");
             return false;
@@ -223,7 +236,8 @@ bool EncoderBase::createCodecContext(int width, int height, int bitrate,
         video_codec_ = codec;
         codec_ctx_ = avcodec_alloc_context3(codec);
         codec_ctx_->codec_id = AV_CODEC_ID_H264;
-        LOG_INFO_FMT("[EncoderBase] HAL backend '{}' (muxer codec ctx = H264)", encoder_name);
+        LOG_INFO_FMT("[EncoderBase] HAL backend '{}' (muxer codec ctx = {})",
+                     encoder_name, codec->name);
     }
     if (!codec_ctx_) {
         LOG_ERROR("[EncoderBase] Failed to allocate codec context");
