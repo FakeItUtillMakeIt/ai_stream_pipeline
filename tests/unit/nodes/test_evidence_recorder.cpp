@@ -2,6 +2,7 @@
 #include "evidence/evidence_recorder_node.h"
 #include "sink/rtmp_sink.h"
 #include "encoded_test_utils.h"
+#include "ai_stream/core/alert_store.h"
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 #include <filesystem>
@@ -454,3 +455,137 @@ TEST(EvidenceRecorder, SinkAndRecorderShareOneEncode) {
     EXPECT_EQ(countMp4(dir), 1);
     EXPECT_TRUE(probeMp4(firstMp4(dir)));
 }
+
+TEST(EvidenceRecorder, ClipsLinkToAlertRecordByUid) {
+    auto dir = uniqueTestDir("evid_rec_alert");
+    auto state_dir = dir / "alert_state";
+    std::filesystem::create_directories(state_dir);
+    core::AlertStore::instance().init(state_dir.string());
+
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 60);
+    ASSERT_FALSE(packets.empty());
+
+    auto rec = makeRecorder(dir, 0.5);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    // Build an alert packet with a specific alert_id and detect_ms
+    auto alert_pkt = std::make_shared<core::InferenceResultPacket>();
+    alert_pkt->timestamp_ms = 3000;
+    rules::AlertResult ar;
+    ar.rule_name = "test_rule";
+    ar.rule_status = rules::RuleStatus::RULE_STATUS_OK;
+    ar.alert_type = rules::AlertType::PERSON_INTRUSION;
+    rules::AlertEvent ev;
+    ev.alert_id = "a7";
+    ev.alert_name = "person_intrusion";
+    ev.alert_type = rules::AlertType::PERSON_INTRUSION;
+    ev.detect_ms = 1000;
+    ev.status = rules::AlertStatus::ALERT_STATUS_OCCUR;
+    ev.description = "test alert";
+    ev.level = rules::AlertLevel::WARNING;
+    ar.alert_events.push_back(ev);
+    alert_pkt->alert_result.push_back(ar);
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(alert_pkt);
+    pushUntil(rec, packets, i, 4000);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+
+    rec->stop();
+    collect->stop();
+
+    // Query AlertStore for the record
+    int total = 0;
+    auto q = core::AlertStore::instance().query("", "", "", "", 0, 0, "", 10, 0, total);
+    ASSERT_GE(total, 1);
+    auto items = q["items"];
+    ASSERT_FALSE(items.empty());
+
+    // Find the record with uid matching our alert
+    const std::string expected_uid = core::AlertStore::makeUid("", "a7", static_cast<int>(rules::AlertType::PERSON_INTRUSION), 1000);
+    bool found = false;
+    for (const auto& item : items) {
+        if (item.value("uid", "") == expected_uid) {
+            found = true;
+            EXPECT_TRUE(item.contains("event_clip"));
+            EXPECT_TRUE(item["event_clip"].is_string());
+            std::string clip = item["event_clip"].get<std::string>();
+            EXPECT_TRUE(clip.size() >= 4 && clip.substr(clip.size() - 4) == ".mp4") << clip;
+            EXPECT_TRUE(item.contains("pre_gate"));
+            EXPECT_TRUE(item["pre_gate"].is_object());
+            EXPECT_EQ(item["pre_gate"].value("triggered", false), true);
+            EXPECT_EQ(item["pre_gate"].value("alert_name", ""), "person_intrusion");
+            break;
+        }
+    }
+    EXPECT_TRUE(found) << "Expected uid " << expected_uid << " not found";
+}
+
+TEST(EvidenceRecorder, DedupAlertReplaysNoDuplicateRecord) {
+    auto dir = uniqueTestDir("evid_rec_dedup");
+    auto state_dir = dir / "alert_state";
+    std::filesystem::create_directories(state_dir);
+    core::AlertStore::instance().init(state_dir.string());
+
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 80);
+    ASSERT_FALSE(packets.empty());
+
+    auto rec = makeRecorder(dir, 0.5);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    // Build an alert packet
+    auto make_alert = []() {
+        auto alert_pkt = std::make_shared<core::InferenceResultPacket>();
+        alert_pkt->timestamp_ms = 3000;
+        rules::AlertResult ar;
+        ar.rule_name = "test_rule";
+        ar.rule_status = rules::RuleStatus::RULE_STATUS_OK;
+        ar.alert_type = rules::AlertType::PERSON_INTRUSION;
+        rules::AlertEvent ev;
+        ev.alert_id = "dup_test";
+        ev.alert_name = "person_intrusion";
+        ev.alert_type = rules::AlertType::PERSON_INTRUSION;
+        ev.detect_ms = 2000;
+        ev.status = rules::AlertStatus::ALERT_STATUS_OCCUR;
+        ev.description = "dup test";
+        ev.level = rules::AlertLevel::INFO;
+        ar.alert_events.push_back(ev);
+        alert_pkt->alert_result.push_back(ar);
+        return alert_pkt;
+    };
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(make_alert());
+    // Replay same alert (same alert_id + detect_ms) - should be deduped
+    rec->pushData(make_alert());
+    pushUntil(rec, packets, i, 4000);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+
+    rec->stop();
+    collect->stop();
+
+    // Query AlertStore - should have exactly 1 record for this uid
+    int total = 0;
+    auto q = core::AlertStore::instance().query("", "", "", "", 0, 0, "", 100, 0, total);
+    const std::string expected_uid = core::AlertStore::makeUid("", "dup_test", static_cast<int>(rules::AlertType::PERSON_INTRUSION), 2000);
+    int count = 0;
+    for (const auto& item : q["items"]) {
+        if (item.value("uid", "") == expected_uid) {
+            count++;
+        }
+    }
+    EXPECT_EQ(count, 1) << "Expected exactly 1 record for uid " << expected_uid;
+}
+

@@ -2,6 +2,7 @@
 
 #include "ai_stream/core/queued_node.h"
 #include "ai_stream/core/packet.h"
+#include "ai_stream/core/alert_store.h"
 #include "sink/encoded_packet_muxer.h"
 #include "video_rollover.h"
 
@@ -73,6 +74,7 @@ private:
     std::string last_alert_id_;
     int64_t last_alert_detect_ms_ = 0;
     std::string current_path_;
+    std::vector<std::string> clip_uids_;
 };
 
 } // namespace nodes

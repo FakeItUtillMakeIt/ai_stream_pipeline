@@ -27,6 +27,26 @@ std::string formatEvidenceTimestamp(int64_t wall_ms) {
     return ss.str();
 }
 
+// Build alert record JSON matching evidence_node's format for uid dedup.
+nlohmann::json buildAlertRecord(const std::string& pipeline,
+                                 const rules::AlertEvent& event) {
+    nlohmann::json evj = event.toJson();
+    nlohmann::json rec;
+    rec["uid"] = core::AlertStore::makeUid(pipeline, event.alert_id,
+                                            static_cast<int>(event.alert_type),
+                                            event.detect_ms);
+    rec["pipeline"] = pipeline;
+    rec["ts"] = utils::TimeUtil::currentTimeMs();
+    rec["type"] = evj.value("alert_type_name", std::string());
+    rec["level"] = evj.value("level_name", std::string());
+    rec["description"] = event.description;
+    nlohmann::json pre = {{"triggered", true}, {"alert_name", event.alert_name}};
+    if (event.extra_data.is_object() && event.extra_data.contains("snapshot_path"))
+        pre["snapshot"] = event.extra_data["snapshot_path"];
+    rec["pre_gate"] = std::move(pre);
+    return rec;
+}
+
 } // namespace
 
 EvidenceRecorderNode::EvidenceRecorderNode()
@@ -204,6 +224,7 @@ void EvidenceRecorderNode::onAlert(
     bool extended = false;
     int64_t event_ts = fallback_ts;
     std::string trigger_name = filename_prefix_;
+    std::vector<const rules::AlertEvent*> triggered_events;
 
     for (const auto& result : packet->alert_result) {
         if (result.rule_status == rules::RuleStatus::RULE_STATUS_FAIL) continue;
@@ -228,6 +249,7 @@ void EvidenceRecorderNode::onAlert(
                 trigger_name = !event.alert_name.empty()
                     ? event.alert_name
                     : (!result.rule_name.empty() ? result.rule_name : filename_prefix_);
+                triggered_events.push_back(&event);
             } else if (event.status == rules::AlertStatus::ALERT_STATUS_LAST &&
                        recording_.load()) {
                 extended = true;
@@ -237,6 +259,20 @@ void EvidenceRecorderNode::onAlert(
     }
 
     if (triggered) {
+        // Clear clip_uids_ at the start of a new clip trigger
+        clip_uids_.clear();
+        
+        // Append alert records for each triggered event before starting/extending clip
+        const std::string pid = pipelineId();
+        for (const auto* ev : triggered_events) {
+            auto rec = buildAlertRecord(pid, *ev);
+            std::string uid = rec.value("uid", "");
+            core::AlertStore::instance().append(std::move(rec));
+            if (!uid.empty()) {
+                clip_uids_.push_back(std::move(uid));
+            }
+        }
+        
         if (!recording_.load()) {
             startClip(event_ts, trigger_name);
         } else {
@@ -332,10 +368,22 @@ void EvidenceRecorderNode::finishClip() {
     if (clip_failed_ && !current_path_.empty()) {
         std::error_code ec;
         std::filesystem::remove(current_path_, ec);
+    } else if (!clip_failed_ && !current_path_.empty() && !clip_uids_.empty()) {
+        // Success path: backfill event_clip for each uid
+        std::error_code ec;
+        std::string rel = std::filesystem::relative(current_path_,
+                              std::filesystem::current_path(), ec).generic_string();
+        if (!ec && !rel.empty()) {
+            for (const auto& uid : clip_uids_) {
+                nlohmann::json patch = {{"uid", uid}, {"event_clip", rel}};
+                core::AlertStore::instance().append(std::move(patch));
+            }
+        }
     }
     recording_ = false;
     clip_failed_ = false;
     current_path_.clear();
+    clip_uids_.clear();
 }
 
 void EvidenceRecorderNode::failAndDisable(const std::string& reason) {
