@@ -128,7 +128,9 @@ bool RTMPSinkNode::initEncoder(int width, int height) {
         encoder_->setEncodedPacketCallback([this](const core::EncodedFramePacket& pkt) {
             auto out = std::make_shared<core::EncodedFramePacket>(pkt);
             out->stream_id = current_stream_id_;
-            broadcast(out);
+            // 编码包 tap 是同一视频帧的辅助输出；sink FPS 已在 processPacket
+            // 中按输入帧统计，这里不能再记一次。
+            broadcastWithoutMetrics(out);
         });
     }
     const bool ok = encoder_->init(output_url_, "flv", w, h, bitrate_, encoder_name);

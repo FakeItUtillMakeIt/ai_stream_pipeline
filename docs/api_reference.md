@@ -280,6 +280,13 @@ decode → ai_sampler → resize_normalize → detection_infer
 
 ## GET /api/v1/metrics — 全量 JSON 指标
 
+节点 `total_packets` / `fps` 统计的是该节点的**主数据流**，不是所有输入旁路：
+
+- `latest_overlay_merge`：只统计输出的媒体帧，不重复统计 overlay 输入；
+- `rtmp_sink`：只统计输入视频帧，不把编码包 tap 再算一次；
+- `evidence_recorder`：只统计 `ENCODED_FRAME`，不把同一视频周期的告警事件再算一次；
+- 辅助事件仍可继续广播给下游，但使用不记 FPS 的广播接口。
+
 ```json
 {
   "pipelines": {

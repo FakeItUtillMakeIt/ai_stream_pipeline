@@ -51,7 +51,7 @@ void LatestOverlayMergeNode::processPacket(
     if (!packet) return;
 
     if (packet->type == core::PacketType::STREAM_END) {
-        broadcast(packet);
+        broadcastWithoutMetrics(packet);
         return;
     }
 
@@ -64,13 +64,13 @@ void LatestOverlayMergeNode::processPacket(
         int64_t ts = result->timestamp_ms > 0
             ? result->timestamp_ms
             : static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+        // overlay 只是为后续媒体帧提供最新值，不另算一帧节点 FPS。
         latest_[overlayKey(result->stream_id, branch)] = {result, ts};
-        recordProcessedLatency();
         return;
     }
 
     if (port != "frame") {
-        broadcast(packet);
+        broadcastWithoutMetrics(packet);
         return;
     }
 

@@ -97,6 +97,10 @@ protected:
     // 广播数据给所有下游节点，并自动记录当前节点的处理指标
     void broadcast(std::shared_ptr<BasePacket> packet);
 
+    // 只转发，不记入本节点 FPS。用于同一视频帧的辅助流（编码包 tap、
+    // 告警事件旁路等），避免节点指标把多种包重复计入。
+    void broadcastWithoutMetrics(std::shared_ptr<BasePacket> packet);
+
     // 按“入队 → 当前”耗时记录一次处理指标。
     // 适用于不向下游广播数据包（终端节点）或只偶尔广播的节点。
     void recordProcessedLatency() {
@@ -118,6 +122,7 @@ protected:
     uint64_t in_time_ms_ = 0;
 
 private:
+    void broadcastImpl(std::shared_ptr<BasePacket> packet, bool record_metrics);
     void recordMetricsImpl(uint64_t latency_ms, bool dropped);
 };
 

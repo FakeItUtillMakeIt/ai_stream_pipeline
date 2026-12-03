@@ -129,7 +129,7 @@ void EvidenceRecorderNode::processPacket(std::shared_ptr<core::BasePacket> packe
 
     if (packet->type == core::PacketType::STREAM_END) {
         finishClip();
-        broadcast(packet);
+        broadcastWithoutMetrics(packet);
         return;
     }
 
@@ -148,11 +148,12 @@ void EvidenceRecorderNode::processPacket(std::shared_ptr<core::BasePacket> packe
             onAlert(std::move(alert));
         }
         // 保持旧链路：告警包继续传给 vlm/report/其他消费者。
-        broadcast(packet);
+        // 节点 FPS 只统计 ENCODED_FRAME，不把同一视频周期内的告警事件二次计入。
+        broadcastWithoutMetrics(packet);
         return;
     }
 
-    broadcast(packet);
+    broadcastWithoutMetrics(packet);
 }
 
 void EvidenceRecorderNode::onEncoded(

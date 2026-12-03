@@ -40,6 +40,7 @@ add_executable(test_nodes
     nodes/test_evidence_recorder.cpp
     nodes/test_ai_sampler.cpp
     nodes/test_overlay_merge.cpp
+    nodes/test_node_metrics.cpp
 )
 
 target_compile_definitions(test_nodes PRIVATE

@@ -70,6 +70,14 @@ std::string Node::pipelineId() const {
 }
 
 void Node::broadcast(std::shared_ptr<BasePacket> packet) {
+    broadcastImpl(std::move(packet), true);
+}
+
+void Node::broadcastWithoutMetrics(std::shared_ptr<BasePacket> packet) {
+    broadcastImpl(std::move(packet), false);
+}
+
+void Node::broadcastImpl(std::shared_ptr<BasePacket> packet, bool record_metrics) {
     if (!packet) return;
     // 节点自己填了耗时就用精确值；没填则按入队到广播的耗时兜底，
     // 保证 src/fusion/alert/draw/gate 等未写 cost_time_map 的节点也有指标。
@@ -81,7 +89,9 @@ void Node::broadcast(std::shared_ptr<BasePacket> packet) {
         const uint64_t now = utils::TimeUtil::currentTimeMs();
         if (now >= in_time_ms_) latency_ms = now - in_time_ms_;
     }
-    recordMetricsImpl(latency_ms, false);
+    if (record_metrics) {
+        recordMetricsImpl(latency_ms, false);
+    }
     // 打戳生产者：下游可据此区分数据来源（如 fusion 区分多路推理结果）
     packet->producer_id = name_;
 
