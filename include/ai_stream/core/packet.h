@@ -393,6 +393,11 @@ struct VideoFramePacket : public BasePacket {
     int letter_pad_x = 0;         // 水平 padding
     int letter_pad_y = 0;          // 垂直 padding
 
+    // AI 采样决策：由 ai_sampler 在 preprocess 之前写入。decided=false 时
+    // detection 继续使用原有 scheduler 门控，保证旧图行为不变。
+    bool ai_sample_decided = false;
+    bool ai_sample = true;
+
     // 共享 mat/nv12/GPU owner（不拷贝图像），仅复制元数据与标量
     std::shared_ptr<BasePacket> cloneForBranch() const override {
         return std::make_shared<VideoFramePacket>(*this);

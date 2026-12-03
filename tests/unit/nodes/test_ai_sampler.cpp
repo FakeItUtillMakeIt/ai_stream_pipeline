@@ -1,0 +1,157 @@
+#include <gtest/gtest.h>
+#include "preprocess/ai_sampler.h"
+#include "preprocess/resize_normalize.h"
+#include "ai_stream/core/inference_scheduler.h"
+#include <nlohmann/json.hpp>
+#include <condition_variable>
+#include <mutex>
+#include <vector>
+
+using namespace ai_stream;
+using namespace ai_stream::nodes;
+
+namespace {
+
+class CollectNode : public core::Node {
+public:
+    CollectNode() : core::Node("collect") {}
+    bool start() override { running_ = true; return true; }
+    void stop() override { running_ = false; }
+    void pushData(std::shared_ptr<core::BasePacket> packet) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        packets_.push_back(std::move(packet));
+        cv_.notify_all();
+    }
+    bool waitFor(size_t n, int timeout_ms = 2000) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                            [this, n] { return packets_.size() >= n; });
+    }
+    std::vector<std::shared_ptr<core::BasePacket>> packets() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return packets_;
+    }
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<std::shared_ptr<core::BasePacket>> packets_;
+};
+
+std::shared_ptr<core::VideoFramePacket> makeFrame(int i) {
+    auto frame = std::make_shared<core::VideoFramePacket>();
+    frame->stream_id = 1;
+    frame->timestamp_ms = 1000 + i * 40;
+    frame->width = 64;
+    frame->height = 64;
+    frame->mat = std::make_shared<cv::Mat>(64, 64, CV_8UC3, cv::Scalar(0, 0, 0));
+    return frame;
+}
+
+} // namespace
+
+TEST(AiSamplerTest, MarksFramesAndForwardsAll) {
+    core::InferenceScheduler::instance().reset();
+    core::InferenceScheduler::instance().registerNode("", "det", 2, 5, 1);
+    core::InferenceScheduler::instance().tick(1000, 100, 8000, 10, 100, 16);
+
+    auto sampler = std::make_shared<AiSamplerNode>();
+    auto collect = std::make_shared<CollectNode>();
+    nlohmann::json params = {
+        {"detector_node", "det"},
+        {"enabled", true},
+        {"queue", {{"capacity", 64}}}
+    };
+    ASSERT_TRUE(sampler->configure("sampler", params));
+    sampler->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(sampler->start());
+
+    for (int i = 0; i < 10; ++i) sampler->pushData(makeFrame(i));
+    ASSERT_TRUE(collect->waitFor(10));
+    sampler->stop();
+    collect->stop();
+
+    auto packets = collect->packets();
+    ASSERT_EQ(packets.size(), 10u);
+    int sampled = 0;
+    for (const auto& p : packets) {
+        auto frame = std::dynamic_pointer_cast<core::VideoFramePacket>(p);
+        ASSERT_NE(frame, nullptr);
+        EXPECT_TRUE(frame->ai_sample_decided);
+        if (frame->ai_sample) sampled++;
+    }
+    EXPECT_EQ(sampled, 2);
+
+    core::InferenceScheduler::instance().reset();
+}
+
+TEST(AiSamplerTest, PreprocessBypassesDecidedSkipForCpuBgr) {
+    auto pre = std::make_shared<ResizeNormalizeNode>();
+    auto collect = std::make_shared<CollectNode>();
+    nlohmann::json params = {
+        {"output_width", 640},
+        {"output_height", 640},
+        {"keep_aspect_ratio", true},
+        {"queue", {{"capacity", 64}}}
+    };
+    ASSERT_TRUE(pre->configure("pre", params));
+    pre->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(pre->start());
+
+    auto skipped = makeFrame(0);
+    skipped->ai_sample_decided = true;
+    skipped->ai_sample = false;
+    skipped->mat = std::make_shared<cv::Mat>(128, 128, CV_8UC3, cv::Scalar(0, 0, 0));
+    skipped->width = 128;
+    skipped->height = 128;
+    pre->pushData(skipped);
+    ASSERT_TRUE(collect->waitFor(1));
+
+    auto out = std::dynamic_pointer_cast<core::VideoFramePacket>(collect->packets().back());
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(out->mat->cols, 128);
+    EXPECT_EQ(out->mat->rows, 128);
+
+    auto sampled = makeFrame(1);
+    sampled->ai_sample_decided = true;
+    sampled->ai_sample = true;
+    sampled->mat = std::make_shared<cv::Mat>(128, 128, CV_8UC3, cv::Scalar(0, 0, 0));
+    sampled->width = 128;
+    sampled->height = 128;
+    pre->pushData(sampled);
+    ASSERT_TRUE(collect->waitFor(2));
+    out = std::dynamic_pointer_cast<core::VideoFramePacket>(collect->packets().back());
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(out->mat->cols, 640);
+    EXPECT_EQ(out->mat->rows, 640);
+
+    pre->stop();
+    collect->stop();
+}
+
+TEST(AiSamplerTest, DisabledLeavesLegacyDecisionUnset) {
+    auto sampler = std::make_shared<AiSamplerNode>();
+    auto collect = std::make_shared<CollectNode>();
+    nlohmann::json params = {
+        {"detector_node", "det"},
+        {"enabled", false},
+        {"queue", {{"capacity", 64}}}
+    };
+    ASSERT_TRUE(sampler->configure("sampler", params));
+    sampler->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(sampler->start());
+
+    sampler->pushData(makeFrame(0));
+    ASSERT_TRUE(collect->waitFor(1));
+    sampler->stop();
+    collect->stop();
+
+    auto packets = collect->packets();
+    ASSERT_EQ(packets.size(), 1u);
+    auto frame = std::dynamic_pointer_cast<core::VideoFramePacket>(packets[0]);
+    ASSERT_NE(frame, nullptr);
+    EXPECT_FALSE(frame->ai_sample_decided);
+    EXPECT_TRUE(frame->ai_sample);
+}

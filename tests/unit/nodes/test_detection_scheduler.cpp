@@ -424,6 +424,61 @@ TEST_F(DetectionSchedulerTest, BatchedClientSubmitsSingleFramePerRequest) {
     collect->stop();
 }
 
+TEST_F(DetectionSchedulerTest, SamplerDecisionOverridesSchedulerPerFrame) {
+    std::mutex mu;
+    std::vector<int64_t> submitted;
+    auto fake = std::make_shared<SharedBatchWorker>("fake_sampler", 8, 1,
+        [&](const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+            std::lock_guard<std::mutex> lock(mu);
+            for (const auto& f : frames) submitted.push_back(f->frame_id);
+            return echoInference(frames);
+        });
+
+    auto infer = std::make_shared<DetectionInferNode>();
+    auto collect = std::make_shared<CollectNode>();
+    nlohmann::json params = {
+        {"queue", {{"capacity", 64}}},
+        {"detector_config", {
+            {"batch_size", 1},
+            {"batch_inference", true},
+            {"inference", {{"enabled", false}}}
+        }}
+    };
+    infer->setName("infer_sampler");
+    ASSERT_TRUE(infer->configure("infer_sampler", params));
+    infer->setBatchWorkerForTest(fake);
+    infer->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(infer->start());
+
+    for (int i = 0; i < 4; ++i) {
+        auto frame = makeFrame(i, 1000 + i * 40);
+        frame->ai_sample_decided = true;
+        frame->ai_sample = (i >= 2);
+        infer->pushData(frame);
+    }
+    ASSERT_TRUE(waitUntil([&] { return collect->size() >= 4; }));
+    infer->stop();
+    collect->stop();
+
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        ASSERT_EQ(submitted.size(), 2u);
+        EXPECT_EQ(submitted[0], 2);
+        EXPECT_EQ(submitted[1], 3);
+    }
+    for (int i = 0; i < 2; ++i) {
+        auto result = std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->at(i));
+        ASSERT_TRUE(result);
+        EXPECT_TRUE(result->inference_skipped);
+    }
+    for (int i = 2; i < 4; ++i) {
+        auto result = std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->at(i));
+        ASSERT_TRUE(result);
+        EXPECT_FALSE(result->inference_skipped);
+    }
+}
+
 TEST_F(DetectionSchedulerTest, BatchedWorkerLeaseSurvivesPipelineRestart) {
     int calls = 0;
     auto fake = std::make_shared<SharedBatchWorker>("fake_restart", 8, 1,

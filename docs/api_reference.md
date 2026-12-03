@@ -56,6 +56,7 @@
 | `file_source` | FileSourceNode | 文件源（loop/realtime 可选） |
 | `ffmpeg_decode` | FFmpegDecodeNode | FFmpeg 解码 |
 | `resize_normalize` | 预处理 | 通过 HAL 图像加速器选择 CPU/RGA/DVPP/NPP 路径 |
+| `ai_sampler` | AI 采样器 | 在 preprocess 之前标记本帧是否推理；不丢视频帧 |
 | `detection_infer` | DetectionInferNode | 目标检测（HAL：TensorRT/RKNN/BPU；动态 batch） |
 | `pose_infer` | 姿态估计 | 推理走 HAL `IPoseEstimationEngine`（CPU/CUDA/RKNN） |
 | `action_recognition_videomae` | ActionRecognitionVideoMAENode | VideoMAE 动作识别 |
@@ -74,6 +75,35 @@
 
 > 具体节点参数请参考各节点的 `configure()` 实现及
 > `config/pipelines/` 下的示例管道 JSON。
+
+### AI 采样前移（`ai_sampler`）
+
+新图可以把采样决策放在预处理之前：
+
+```text
+decode → ai_sampler → resize_normalize → detection_infer
+```
+
+```json
+{
+  "id": "ai_sample",
+  "type": "ai_sampler",
+  "params": {
+    "detector_node": "infer_yolov8",
+    "enabled": true,
+    "queue": {"capacity": 64, "drop_policy": "drop_oldest"}
+  }
+}
+```
+
+- `ai_sampler` 调用 detection 节点的 scheduler 目标，写入
+  `VideoFramePacket.ai_sample_decided/ai_sample`；
+- **不丢帧**：每个视频帧仍会继续传给 draw/sink，只把“是否推理”前移；
+- detection 对已决策帧直接使用标志，不再重复调用 scheduler；旧图没有
+  sampler 时仍走原有门控；
+- CPU BGR 帧在 `ai_sample=false` 时直接跳过 resize/normalize；
+- GPU NV12-only 帧仍需要 preprocess 生成媒体 BGR，供 draw/sink 使用；
+  真正的 preprocess 旁路要等 Phase 3 双平面/overlay 接入后再做。
 
 ### 编码包复用证据（`evidence_recorder`）
 

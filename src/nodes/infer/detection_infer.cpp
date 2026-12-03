@@ -323,23 +323,25 @@ void DetectionInferNode::flushBatch() {
     };
 
     // 先按帧到达时间决定哪些帧真正推理；跳过的帧仍保留在输出序列中。
+    // ai_sampler 已决策的帧直接使用标志；未决策的帧保留旧 scheduler 门控。
     std::vector<size_t> run_indices;
     std::vector<bool> should_infer(actual_batch, true);
     const std::string pid = pipelineId();
-    if (scheduler_registered_ && inference_scheduling_enabled_) {
-        run_indices.reserve(actual_batch);
-        for (int b = 0; b < actual_batch; ++b) {
+    const bool scheduler_gate = scheduler_registered_ && inference_scheduling_enabled_;
+    run_indices.reserve(actual_batch);
+    for (int b = 0; b < actual_batch; ++b) {
+        bool infer = true;
+        if (batch_frames[b]->ai_sample_decided) {
+            infer = batch_frames[b]->ai_sample;
+        } else if (scheduler_gate) {
             // 使用帧到达时间而不是媒体 PTS：目标 FPS 是墙钟口径的 GPU 预算。
             const int64_t ts_ms = b < static_cast<int>(batch_ts.size())
                 ? batch_ts[b]
                 : static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
-            should_infer[b] = core::InferenceScheduler::instance().shouldRun(
-                pid, name_, ts_ms);
-            if (should_infer[b]) run_indices.push_back(static_cast<size_t>(b));
+            infer = core::InferenceScheduler::instance().shouldRun(pid, name_, ts_ms);
         }
-    } else {
-        run_indices.reserve(actual_batch);
-        for (int b = 0; b < actual_batch; ++b) run_indices.push_back(static_cast<size_t>(b));
+        should_infer[b] = infer;
+        if (infer) run_indices.push_back(static_cast<size_t>(b));
     }
 
     std::vector<std::shared_ptr<core::InferenceResultPacket>> ordered(

@@ -196,6 +196,16 @@ TEST(BroadcastTest, CloneSharesSourceFrame) {
     EXPECT_EQ(clone->source_frame.get(), pkt->source_frame.get());
 }
 
+TEST(PacketTest, VideoFrameCloneKeepsAiSampleDecision) {
+    VideoFramePacket p;
+    p.ai_sample_decided = true;
+    p.ai_sample = false;
+    auto clone = std::dynamic_pointer_cast<VideoFramePacket>(p.cloneForBranch());
+    ASSERT_NE(clone, nullptr);
+    EXPECT_TRUE(clone->ai_sample_decided);
+    EXPECT_FALSE(clone->ai_sample);
+}
+
 TEST(PacketTest, EncodedFrameCloneKeepsPayloadAndKeyframe) {
     core::EncodedFramePacket p;
     p.data = {1, 2, 3, 4};

@@ -216,6 +216,20 @@ void ResizeNormalizeNode::processPacket(std::shared_ptr<core::BasePacket> packet
     }
 
     auto frame = std::static_pointer_cast<core::VideoFramePacket>(packet);
+
+    // AI 采样器已决定本帧不推理：只要帧本身已有媒体可用的 BGR/NV12，
+    // 就跳过 resize/normalize，直接把原帧交给 detection（detection 会复用
+    // 上一轮检测结果）。GPU NV12-only 帧仍需走下面的转换，供 draw/sink 使用。
+    if (frame->ai_sample_decided && !frame->ai_sample) {
+        const bool media_usable =
+            (frame->mat && !frame->mat->empty()) ||
+            (frame->source_mat && !frame->source_mat->empty()) ||
+            frame->d_bgr_ptr != nullptr;
+        if (media_usable) {
+            broadcast(packet);
+            return;
+        }
+    }
 #ifdef WITH_CUDA
     // NPP accepts device buffers only. CPU-decoded frames are copied to the
     // node-owned GPU input buffer so AUTO preserves the accelerated CUDA path.

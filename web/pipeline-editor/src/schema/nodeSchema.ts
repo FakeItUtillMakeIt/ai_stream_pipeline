@@ -79,6 +79,14 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       std: { type: 'json', label: '方差[3]', hint: '如 [0.229,0.224,0.225]' },
     },
   },
+  ai_sampler: {
+    label: 'AI采样器', category: 'preprocess', color: '#7a6',
+    fields: {
+      detector_node: { type: 'string', label: '检测节点 id', required: true, default: 'infer_yolov8', hint: '读取该 detection 节点的 scheduler 目标' },
+      enabled: { type: 'bool', label: '启用', default: true, hint: '关闭时保留 detection 原有门控' },
+      queue: { type: 'json', label: 'queue', default: { capacity: 64, drop_policy: 'drop_oldest' } },
+    },
+  },
 
   // ===== infer =====
   detection_infer: {
