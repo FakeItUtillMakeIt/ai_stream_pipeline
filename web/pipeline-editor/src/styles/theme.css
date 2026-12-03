@@ -126,6 +126,7 @@ body {
 .bar > i.ok { background: linear-gradient(90deg, #149a56, var(--ok)); }
 .bar > i.warn { background: linear-gradient(90deg, #a97b1c, var(--warn)); }
 .bar > i.err { background: linear-gradient(90deg, #a92d3a, var(--danger)); }
+.bar > i.blue { background: linear-gradient(90deg, rgba(31, 96, 199, .8), var(--blue)); }
 
 .chip {
   font-size: 11px;

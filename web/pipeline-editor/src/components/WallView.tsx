@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
+import { useRuntimeStats, InferNodeStat } from '../hooks/useRuntimeStats';
 import { LivePlayer, MediaImg } from './Media';
 import './wall.css';
 
@@ -27,16 +28,6 @@ interface AlertItem {
 
 interface DayCount { date: string; count: number }
 
-interface InferNode {
-  pipeline?: string;
-  node?: string;
-  target_fps?: number;
-  actual_fps?: number;
-  skip_fps?: number;
-  latency_ms?: number;
-  priority?: number;
-}
-
 interface BatchWorker {
   label?: string;
   model_path?: string;
@@ -52,14 +43,6 @@ interface BatchWorker {
   effective_wait_ms?: number;
   effective_max_batch?: number;
   capacity_fps?: number;
-}
-
-interface InferenceState {
-  nodes?: InferNode[];
-  batch_workers?: BatchWorker[];
-  active_nodes?: number;
-  load?: number;
-  gpu_util_percent?: number;
 }
 
 const GRID_OPTIONS = [1, 4, 9, 16] as const;
@@ -114,13 +97,14 @@ export default function WallView({ settings, onBack }: Props) {
   const [stats, setStats] = useState<any>({});
   const [recent, setRecent] = useState<Record<string, any>>({});
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [system, setSystem] = useState<any>({});
-  const [inference, setInference] = useState<InferenceState>({});
   const [health, setHealth] = useState<any>({});
   const [grid, setGrid] = useState<GridSize>(loadGrid);
   const [clock, setClock] = useState(new Date());
   const [updated, setUpdated] = useState<number | null>(null);
   const [err, setErr] = useState('');
+
+  // 运行态（system/pipelines/inference/encoder）来自共享轮询，2s 一帧
+  const runtime = useRuntimeStats(settings);
 
   useEffect(() => {
     localStorage.setItem('wallGrid', String(grid));
@@ -135,12 +119,11 @@ export default function WallView({ settings, onBack }: Props) {
     let alive = true;
     const load = async () => {
       try {
-        const [pl, st, re, al, mt, hh] = await Promise.all([
+        const [pl, st, re, al, hh] = await Promise.all([
           listPipelines(settings),
           api.alertsStats(settings),
           api.alertsRecent(settings),
           api.alerts(settings, { limit: 10 }),
-          api.metrics(settings),
           api.health(settings),
         ]);
         if (!alive) return;
@@ -148,8 +131,6 @@ export default function WallView({ settings, onBack }: Props) {
         setStats(st.ok ? st.json || {} : {});
         setRecent(re.ok ? re.json || {} : {});
         setAlerts(Array.isArray(al.json?.items) ? al.json.items : []);
-        setSystem(mt.ok ? mt.json?.system || {} : {});
-        setInference(mt.ok ? mt.json?.inference || {} : {});
         setHealth(hh.ok ? hh.json || {} : {});
         setUpdated(Date.now());
         setErr('');
@@ -179,6 +160,7 @@ export default function WallView({ settings, onBack }: Props) {
     .slice(0, 3), [recent]);
   const maxDay = Math.max(1, ...daily.map((d) => d.count));
 
+  const system = runtime.system || {};
   const cpu = Number(system.cpu_percent || 0);
   const memUsed = Number(system.memory_used_mb || 0);
   const memTotal = Number(system.memory_total_mb || 0);
@@ -188,19 +170,14 @@ export default function WallView({ settings, onBack }: Props) {
   const gpuTotal = Number(system.gpu_memory_total_mb || 0);
   const gpuUtil = Number(system.gpu_util_percent ?? -1);
   const deviceModel = system.device_model || '—';
-  const inferNodes = useMemo(
-    () => (Array.isArray(inference.nodes) ? inference.nodes : []),
-    [inference],
-  );
-  const batchWorkers = useMemo(
-    () => (Array.isArray(inference.batch_workers) ? inference.batch_workers : []),
-    [inference],
-  );
+  const inferNodes = runtime.inferNodes;
+  const batchWorkers = runtime.batchWorkers;
+  const encoder = runtime.encoder;
   const inferByPipeline = useMemo(() => {
-    const map: Record<string, InferNode> = {};
+    const map: Record<string, InferNodeStat> = {};
     for (const n of inferNodes) {
       if (!n.pipeline) continue;
-      if (!map[n.pipeline] || Number(n.target_fps || 0) > Number(map[n.pipeline].target_fps || 0)) {
+      if (!map[n.pipeline] || n.targetFps > map[n.pipeline].targetFps) {
         map[n.pipeline] = n;
       }
     }
@@ -264,7 +241,7 @@ export default function WallView({ settings, onBack }: Props) {
           <section className="wall-panel">
             <div className="wall-panel-head"><span>设备状态</span><em>STATUS</em></div>
             <div className="wall-device">
-              <div className="wall-ring" style={{ background: `conic-gradient(var(--wall-cyan) ${onlineRate}%, rgba(255,255,255,.08) 0)` }}>
+              <div className="wall-ring" style={{ background: `conic-gradient(var(--cyan) ${onlineRate}%, rgba(255,255,255,.08) 0)` }}>
                 <div><b>{onlineRate.toFixed(0)}%</b><span>在线率</span></div>
               </div>
               <div className="wall-device-list">
@@ -304,6 +281,34 @@ export default function WallView({ settings, onBack }: Props) {
             </div>
           </section>
 
+          <section className="wall-panel">
+            <div className="wall-panel-head">
+              <span>硬件编码会话</span>
+              <em>{encoder ? (encoder.unlimited ? 'UNLIMITED' : `${encoder.hw_used}/${encoder.hw_limit}`) : 'N/A'}</em>
+            </div>
+            {encoder && !encoder.unlimited && (
+              <div className="wall-enc-grid">
+                {Array.from({ length: Math.max(0, Math.min(32, encoder.hw_limit)) }, (_, i) => (
+                  <i key={i} className={'wall-enc-cell' + (i < encoder.hw_used ? ' on' : '')}
+                     title={i < encoder.hw_used ? `已占用 ${i + 1}/${encoder.hw_limit}` : `空闲 ${i + 1}/${encoder.hw_limit}`} />
+                ))}
+              </div>
+            )}
+            <div className="wall-enc-foot">
+              {encoder ? (
+                encoder.unlimited ? (
+                  <span className="wall-enc-note">不限模式（硬件编码会话未设上限）</span>
+                ) : encoder.fallback_pipelines.length ? (
+                  encoder.fallback_pipelines.map((id) => (
+                    <span className="wall-enc-chip" key={id} title="NVENC 预算已满，降级软件编码">⬇ {id} · 软编降级</span>
+                  ))
+                ) : (
+                  <span className="wall-enc-note">无降级管线</span>
+                )
+              ) : <span className="wall-enc-note">后端未上报编码预算（旧版本）</span>}
+            </div>
+          </section>
+
           <section className="wall-panel wall-infer">
             <div className="wall-panel-head">
               <span>推理调度</span>
@@ -315,16 +320,16 @@ export default function WallView({ settings, onBack }: Props) {
             </div>
             <div className="wall-infer-list">
               {inferNodes.map((n) => {
-                const target = Number(n.target_fps || 0);
-                const actual = Number(n.actual_fps || 0);
+                const target = n.targetFps;
+                const actual = n.actualFps;
                 const ratio = target > 0 ? Math.min(100, (actual / target) * 100) : 0;
                 return (
-                  <div className="wall-infer-row" key={`${n.pipeline || ''}:${n.node || ''}`}>
+                  <div className="wall-infer-row" key={`${n.pipeline}:${n.node}`}>
                     <span title={`${n.pipeline || 'default'} / ${n.node || ''}`}>
                       {n.pipeline || 'default'} · {n.node || 'infer'}
                     </span>
                     <b>{target > 0 ? `${target.toFixed(1)} 目标` : '不限速'}</b>
-                    <i>{actual.toFixed(1)} fps · 跳过 {Number(n.skip_fps || 0).toFixed(1)}/s</i>
+                    <i>{n.role || 'stream'} · {actual.toFixed(1)} fps · 跳过 {n.skipFps.toFixed(1)}/s</i>
                     <div className="wall-progress"><i style={{ width: `${ratio}%` }} /></div>
                   </div>
                 );
@@ -384,17 +389,39 @@ export default function WallView({ settings, onBack }: Props) {
                   <b>{p?.id || `通道 ${i + 1}`}</b>
                   <em>{p?.running ? 'LIVE' : 'OFF'}</em>
                 </div>
-                {p && (
-                  <div className="wall-cell-bottom">
-                    {p.state || (p.running ? 'running' : 'stopped')}
-                    {inferByPipeline[p.id] && (() => {
-                      const n = inferByPipeline[p.id];
-                      const target = Number(n.target_fps || 0);
-                      const actual = Number(n.actual_fps || 0);
-                      return ` · 推理 ${target > 0 ? target.toFixed(1) : '∞'}/${actual.toFixed(1)} FPS`;
-                    })()}
-                  </div>
-                )}
+                {p && (() => {
+                  const rt = runtime.pipelines[p.id];
+                  const media = rt?.mediaFps;
+                  const n = inferByPipeline[p.id];
+                  const aiTarget = n ? n.targetFps : 0;
+                  const aiActual = n ? n.actualFps : 0;
+                  const encBadge = rt?.encoder;
+                  return (
+                    <div className="wall-cell-bottom">
+                      <div className="wall-cell-enc">
+                        <span>{p.state || (p.running ? 'running' : 'stopped')}</span>
+                        {encBadge === 'hw' && <em className="ok">硬编</em>}
+                        {encBadge === 'soft-fallback' && <em className="warn">软编·降级</em>}
+                        {encBadge === 'soft' && <em>软编</em>}
+                        {n && <span className="dim"> · 推理 {aiTarget > 0 ? aiTarget.toFixed(1) : '∞'}/{aiActual.toFixed(1)}</span>}
+                      </div>
+                      {p.running && (
+                        <div className="wall-cell-fps">
+                          <div className="wall-fps-row" title="媒体面：sink 输出 FPS（不受 AI 降频影响）">
+                            <b>媒体</b>
+                            <div className="bar thin"><i className="blue" style={{ width: `${Math.min(100, (media ?? 0) / 30 * 100)}%` }} /></div>
+                            <span>{media !== undefined ? media.toFixed(1) : '—'}</span>
+                          </div>
+                          <div className="wall-fps-row" title="AI 面：调度目标/实际推理 FPS">
+                            <b>AI</b>
+                            <div className="bar thin"><i style={{ width: `${aiTarget > 0 ? Math.min(100, aiActual / aiTarget * 100) : (aiActual > 0 ? 100 : 0)}%` }} /></div>
+                            <span>{n ? `${aiActual.toFixed(1)}/${aiTarget > 0 ? aiTarget.toFixed(1) : '∞'}` : '—'}</span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             ))}
           </div>

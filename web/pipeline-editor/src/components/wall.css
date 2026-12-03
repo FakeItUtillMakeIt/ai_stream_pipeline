@@ -118,6 +118,15 @@
 .wall-progress i { display: block; height: 100%; border-radius: 4px; background: linear-gradient(90deg, var(--blue), var(--cyan)); }
 
 .wall-infer-list { padding: 6px 10px 8px; display: flex; flex-direction: column; gap: 6px; }
+
+/* 硬件编码会话面板 */
+.wall-enc-grid { display: flex; flex-wrap: wrap; gap: 4px; padding: 10px 10px 4px; }
+.wall-enc-cell { width: 15px; height: 15px; border-radius: 2px; border: 1px solid rgba(42, 154, 255, .3); background: rgba(255, 255, 255, .04); }
+.wall-enc-cell.on { background: linear-gradient(180deg, var(--cyan), var(--blue)); border-color: var(--cyan); box-shadow: 0 0 6px rgba(39, 214, 255, .4); }
+.wall-enc-foot { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 10px 10px; }
+.wall-enc-chip { font-size: 10px; padding: 2px 8px; border-radius: 20px; border: 1px solid rgba(255, 200, 87, .4); background: rgba(255, 200, 87, .1); color: var(--warn); }
+.wall-enc-note { font-size: 10px; color: var(--muted); }
+
 .wall-infer-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; font-size: 10px; color: var(--muted); }
 .wall-infer-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wall-infer-row > b { color: #cfeaff; font-weight: 400; white-space: nowrap; }
@@ -167,7 +176,16 @@
 .wall-cell-top em { margin-left: auto; font-style: normal; color: var(--ok); font-size: 9px; letter-spacing: 1px; }
 .wall-dot { width: 5px; height: 5px; border-radius: 50%; background: #526477; flex: none; }
 .wall-dot.ok { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
-.wall-cell-bottom { position: absolute; left: 5px; bottom: 4px; z-index: 4; font-size: 9px; color: rgba(220, 238, 255, .65); background: rgba(0, 0, 0, .35); padding: 1px 4px; border-radius: 2px; }
+.wall-cell-bottom { position: absolute; left: 5px; right: 5px; bottom: 4px; z-index: 4; font-size: 9px; color: rgba(220, 238, 255, .65); display: flex; flex-direction: column; gap: 3px; }
+.wall-cell-enc { display: flex; align-items: center; gap: 6px; background: rgba(0, 0, 0, .45); padding: 2px 6px; border-radius: 2px; width: max-content; max-width: 100%; flex-wrap: wrap; }
+.wall-cell-enc em { font-style: normal; }
+.wall-cell-enc em.ok { color: var(--ok); }
+.wall-cell-enc em.warn { color: var(--warn); }
+.wall-cell-enc .dim { color: var(--muted); }
+.wall-cell-fps { background: rgba(0, 8, 16, .55); border: 1px solid rgba(42, 154, 255, .18); border-radius: 3px; padding: 3px 6px; display: flex; flex-direction: column; gap: 2px; }
+.wall-fps-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) 66px; align-items: center; gap: 6px; }
+.wall-fps-row b { font-weight: 400; color: #9bcdf0; }
+.wall-fps-row span { color: #cfeaff; text-align: right; font-variant-numeric: tabular-nums; }
 
 .wall-alarms { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .wall-alarm-list { flex: 1; min-height: 0; overflow: auto; padding: 6px; }
