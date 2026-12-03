@@ -496,14 +496,17 @@ void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
                     m.play_url = params["play_url"].get<std::string>();
                 // 证据目录：evidence 节点 video/snapshot 的 output_dir
                 if (type == "evidence") {
-                    auto addDir = [&](const json& sub) {
+                    auto addDir = [&](const json& sub, const char* kind) {
                         if (sub.is_object() && sub.contains("output_dir") && sub["output_dir"].is_string()) {
                             std::string d = sub["output_dir"].get<std::string>();
-                            if (!d.empty()) m.evidence_dirs.push_back(utils::evidenceSubdir(d, pipeline_id));
+                            if (!d.empty()) {
+                                m.evidence_dirs.push_back(utils::evidenceSubdir(d, pipeline_id));
+                                m.evidence_dir_kinds.push_back(kind);
+                            }
                         }
                     };
-                    if (params.contains("video")) addDir(params["video"]);
-                    if (params.contains("snapshot")) addDir(params["snapshot"]);
+                    if (params.contains("video")) addDir(params["video"], "video");
+                    if (params.contains("snapshot")) addDir(params["snapshot"], "snapshot");
                     // rollover 未配置时 evidence 节点默认 24h；显式 enabled=false 表示不清理
                     int retention = 24;
                     if (params.contains("rollover") && params["rollover"].is_object()) {
@@ -522,6 +525,7 @@ void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
                     const std::string d = params["output_dir"].get<std::string>();
                     if (!d.empty()) {
                         m.evidence_dirs.push_back(utils::evidenceSubdir(d, pipeline_id));
+                        m.evidence_dir_kinds.push_back("event");
                     }
                     int retention = 24;
                     if (params.contains("retention_hours") &&
@@ -578,6 +582,9 @@ void ApiServer::handleEvidenceList(const httplib::Request& req, httplib::Respons
             f["dir_index"] = static_cast<int>(i);
             f["name"] = name;
             f["kind"] = evidenceKind(name);
+            // 目录用途分类（服务端登记，前端分组不依赖目录名）；缺登记时为空串。
+            f["category"] = i < m.evidence_dir_kinds.size()
+                ? m.evidence_dir_kinds[i] : std::string();
             f["size"] = static_cast<long long>(entry.file_size(ec));
             const auto ft = entry.last_write_time(ec);
             if (!ec) {
@@ -634,6 +641,8 @@ void ApiServer::handleEvidenceList(const httplib::Request& req, httplib::Respons
         {"total", total},
         {"has_more", has_more},
         {"retention_hours", m.retention_hours},
+        // 与 evidence/list 文件 dir_index 对齐的目录用途（前端分组标签用）。
+        {"evidence_dir_kinds", m.evidence_dir_kinds},
     };
     res.set_content(resp.dump(), "application/json");
 }
@@ -1381,6 +1390,7 @@ void ApiServer::handlePipelineListSync(const httplib::Request& /*req*/, httplib:
                 if (mit != meta_.end()) {
                     item["play_url"] = mit->second.play_url;
                     item["evidence_dirs"] = mit->second.evidence_dirs;
+                    item["evidence_dir_kinds"] = mit->second.evidence_dir_kinds;
                 }
             }
             list.push_back(item);
@@ -1557,6 +1567,7 @@ void ApiServer::handlePipelineListAsync(const httplib::Request& /*req*/, httplib
                 if (mit != meta_.end()) {
                     item["play_url"] = mit->second.play_url;
                     item["evidence_dirs"] = mit->second.evidence_dirs;
+                    item["evidence_dir_kinds"] = mit->second.evidence_dir_kinds;
                 }
             }
             list.push_back(item);

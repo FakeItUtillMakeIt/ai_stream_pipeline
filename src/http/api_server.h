@@ -25,6 +25,9 @@ namespace http {
 struct PipelineMeta {
     std::string play_url;
     std::vector<std::string> evidence_dirs;
+    // 与 evidence_dirs 下标对齐的目录用途分类：snapshot / video / event。
+    // 前端据此分组展示证据，不再按目录名启发式猜测（自定义目录名不失效）。
+    std::vector<std::string> evidence_dir_kinds;
     int retention_hours = 0;   // 0=未配置/不清理
 };
 
