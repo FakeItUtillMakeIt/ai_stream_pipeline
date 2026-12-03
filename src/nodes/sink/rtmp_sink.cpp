@@ -1,5 +1,6 @@
 // src/nodes/sink/rtmp_sink.cpp
 #include "rtmp_sink.h"
+#include "ai_stream/core/encoder_budget.h"
 #include "ai_stream/core/packet.h"
 #include "registry/node_factory.h"
 #include "3rd_party/log_mgr/log_mgr.h"
@@ -104,6 +105,23 @@ bool RTMPSinkNode::initEncoder(int width, int height) {
         return false;
     }
 
+    std::string encoder_name = encoder_name_;
+    const bool wants_hardware = encoder_name.empty() ||
+        encoder_name == "auto" ||
+        encoder_name.find("nvenc") != std::string::npos;
+    if (wants_hardware) {
+        if (core::EncoderBudget::instance().acquire(pipelineId())) {
+            hardware_lease_ = true;
+            if (encoder_name.empty()) encoder_name = "auto";
+        } else {
+            LOG_WARN_FMT("[RTMPSink] NVENC session budget exhausted, falling back to libx264 "
+                         "(in_use={}, limit={})",
+                         core::EncoderBudget::instance().hardwareInUse(),
+                         core::EncoderBudget::instance().hardwareLimit());
+            encoder_name = "libx264";
+        }
+    }
+
     encoder_ = std::make_unique<RTMPEncoder>();
     // Only pay the encoded-packet copy when an evidence consumer is attached.
     if (!downstreams_.empty()) {
@@ -113,7 +131,12 @@ bool RTMPSinkNode::initEncoder(int width, int height) {
             broadcast(out);
         });
     }
-    return encoder_->init(output_url_, "flv", w, h, bitrate_, encoder_name_);
+    const bool ok = encoder_->init(output_url_, "flv", w, h, bitrate_, encoder_name);
+    if (!ok && hardware_lease_) {
+        core::EncoderBudget::instance().release(pipelineId());
+        hardware_lease_ = false;
+    }
+    return ok;
 }
 
 void RTMPSinkNode::closeEncoder() {
@@ -121,6 +144,10 @@ void RTMPSinkNode::closeEncoder() {
     if (encoder_) {
         encoder_->close();
         encoder_.reset();
+    }
+    if (hardware_lease_) {
+        core::EncoderBudget::instance().release(pipelineId());
+        hardware_lease_ = false;
     }
 }
 

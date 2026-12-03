@@ -38,6 +38,7 @@ private:
     std::unique_ptr<EncoderBase> encoder_;
     int64_t next_pts_ = 0;
     uint32_t current_stream_id_ = 0;
+    bool hardware_lease_ = false;
     std::atomic<bool> connected_{false};
 };
 

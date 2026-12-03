@@ -159,6 +159,12 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   },
 
   // ===== fusion =====
+  frame_tee: {
+    label: '媒体/AI分叉', category: 'fusion', color: '#c90',
+    fields: {
+      queue: { type: 'json', label: 'queue', default: { capacity: 8, drop_policy: 'drop_oldest' } },
+    },
+  },
   overlay_publish: {
     label: 'Overlay发布', category: 'fusion', color: '#c90',
     fields: {

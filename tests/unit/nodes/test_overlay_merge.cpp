@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "fusion/overlay_publish.h"
 #include "fusion/latest_overlay_merge.h"
+#include "fusion/frame_tee.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <chrono>
@@ -75,6 +76,31 @@ std::shared_ptr<core::VideoFramePacket> makeFrame(uint32_t stream_id, int64_t ts
 }
 
 } // namespace
+
+TEST(FrameTeeTest, ForwardsEveryFrameToBothBranches) {
+    auto tee = std::make_shared<FrameTeeNode>();
+    auto left = std::make_shared<CollectNode>();
+    auto right = std::make_shared<CollectNode>();
+    tee->addDownstream(left);
+    tee->addDownstream(right);
+    ASSERT_TRUE(left->start());
+    ASSERT_TRUE(right->start());
+    ASSERT_TRUE(tee->start());
+
+    tee->pushData(makeFrame(1, 1000));
+    tee->pushData(makeFrame(1, 1040));
+    ASSERT_TRUE(left->waitFor(2));
+    ASSERT_TRUE(right->waitFor(2));
+    EXPECT_EQ(left->size(), 2u);
+    EXPECT_EQ(right->size(), 2u);
+
+    auto end = std::make_shared<core::BasePacket>();
+    end->type = core::PacketType::STREAM_END;
+    tee->pushData(end);
+    tee->stop();
+    left->stop();
+    right->stop();
+}
 
 TEST(OverlayPublishTest, SetsBranchId) {
     auto pub = std::make_shared<OverlayPublishNode>();

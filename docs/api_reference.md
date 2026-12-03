@@ -64,6 +64,7 @@
 | `tracker` | TrackerNode | OCSort/ByteTrack 跟踪（类别跃迁 + ID 缝合） |
 | `alert` | AlertNode | 告警规则容器 |
 | `fusion` | FusionNodeImpl | 多推理源融合 |
+| `frame_tee` | FrameTeeNode | 媒体/AI 显式分叉，所有帧原样广播 |
 | `overlay_publish` | OverlayPublishNode | 给 AI 结果打 branch_id，发布到 overlay 端口 |
 | `latest_overlay_merge` | LatestOverlayMergeNode | 双输入：媒体帧 + 最新 overlay；按 (stream, branch) 合并后给 draw |
 | `osd_draw` | OSD 绘制（CPU/GPU 自适应，框绘制走 HAL） | 中文绘制需 OpenCV freetype |
@@ -123,6 +124,9 @@ decode → ai_sampler → resize_normalize → detection_infer
   relations/alert_result 合并成一个结果，供 draw 使用；
 - overlay 端口容量足够吸收多模型分支的同一轮结果；frame 端口保持低延迟；
 - 所有端口都收到 `STREAM_END` 后节点才停止。
+- 完整双平面示例见 `config/pipelines/media_ai_plane_demo.json`：
+  `decode → frame_tee` 分媒体/分析两路，分析路经 `ai_sampler` 后推理，
+  媒体路经 `latest_overlay_merge → draw → sink`，证据由 sink 编码包复用。
 
 ### 编码包复用证据（`evidence_recorder`）
 
@@ -381,6 +385,7 @@ relation 节点额外做了两项保护：
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `AI_STREAM_MAX_PIPELINES` | `16` | 容量准入的最大并行路数；`<=0` 关闭路数限制 |
+| `AI_STREAM_MAX_NVENC_SESSIONS` | `12` | sink 硬件编码会话预算；`<=0` 不限制。超出后 sink 自动降级 libx264，不抢占已启动路 |
 | `AI_STREAM_MIN_FREE_GPU_MB` | `0` | 启动新管道要求的最小 GPU 空闲显存；`0` 默认关闭，GPU 部署建议设为 `512` |
 | `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，覆盖 detection_infer）；会串行推理并关闭 CUDA Graph。relation 模型不依赖该开关，始终按模型配置进程内共享 |
 | `AI_STREAM_BATCH_INFERENCE` | `0` | 设为 `1` 时所有检测节点默认开启跨路合批推理；节点 `detector_config.batch_inference` 配置优先 |
