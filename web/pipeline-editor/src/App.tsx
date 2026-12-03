@@ -71,6 +71,7 @@ function Editor() {
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [paramsById, setParamsById] = useState<Record<string, NodeDef['params']>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [issues, setIssues] = useState<Issue[]>([]);
 
   // 多管道 store（持久化到 localStorage）
@@ -234,7 +235,11 @@ function Editor() {
     setEdges((es) => es.map((e) => {
       const source = e.source === oldId ? newId : e.source;
       const target = e.target === oldId ? newId : e.target;
-      return { ...e, source, target, id: `${source}->${target}` };
+      const port = String((e.data as any)?.to_port || 'in');
+      return {
+        ...e, source, target,
+        id: `${source}->${target}` + (port !== 'in' ? `:${port}` : ''),
+      };
     }));
     setParamsById((p) => {
       const next: Record<string, NodeDef['params']> = {};
@@ -268,14 +273,50 @@ function Editor() {
   const onDragOver = useCallback((e: React.DragEvent) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }, []);
   const onConnect = useCallback((c: Connection) => {
     if (!c.source || !c.target || c.source === c.target) return;
-    setEdges((es) => addEdge({ ...c, id: `${c.source}->${c.target}`, markerEnd: { type: MarkerType.ArrowClosed }, style: { strokeWidth: 2 } }, es));
-  }, [setEdges]);
+    const targetType = String((nodes.find((n) => n.id === c.target)?.data as any)?.nodeType || '');
+    const toPort = targetType === 'latest_overlay_merge' ? 'frame' : 'in';
+    setEdges((es) => addEdge({
+      ...c,
+      id: `${c.source}->${c.target}` + (toPort !== 'in' ? `:${toPort}` : ''),
+      data: { to_port: toPort },
+      label: toPort !== 'in' ? toPort : undefined,
+      markerEnd: { type: MarkerType.ArrowClosed },
+      style: { strokeWidth: 2 },
+    }, es));
+  }, [nodes, setEdges]);
   const onNodesDelete = useCallback((del: Node[]) => {
     const ids = new Set(del.map((d) => d.id));
     setParamsById((p) => { const n = { ...p }; ids.forEach((i) => delete n[i]); return n; });
     setEdges((es) => es.filter((e) => !ids.has(e.source) && !ids.has(e.target)));
     setSelectedId((s) => (s && ids.has(s) ? null : s));
+    setSelectedEdgeId(null);
   }, [setEdges]);
+
+  const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
+  const selectedEdgeTargetType = selectedEdge
+    ? String((nodes.find((n) => n.id === selectedEdge.target)?.data as any)?.nodeType || '')
+    : '';
+  const selectedEdgePorts = selectedEdgeTargetType === 'latest_overlay_merge'
+    ? ['frame', 'overlay']
+    : ['in'];
+  const selectedEdgePort = String((selectedEdge?.data as any)?.to_port || 'in');
+  const setSelectedEdgePort = (port: string) => {
+    if (!selectedEdgeId) return;
+    setEdges((es) => es.map((e) => {
+      if (e.id !== selectedEdgeId) return e;
+      return {
+        ...e,
+        data: { ...(e.data || {}), to_port: port },
+        label: port === 'in' ? undefined : port,
+        id: `${e.source}->${e.target}` + (port !== 'in' ? `:${port}` : ''),
+      };
+    }));
+    setSelectedEdgeId((id) => {
+      if (!id) return id;
+      const e = edges.find((x) => x.id === id);
+      return e ? `${e.source}->${e.target}` + (port !== 'in' ? `:${port}` : '') : id;
+    });
+  };
 
   const doValidate = () => {
     const iss = validate(currentDoc()); setIssues(iss);
@@ -566,7 +607,9 @@ function Editor() {
             nodes={nodes} edges={edges}
             onNodesChange={onNodesChange} onEdgesChange={onEdgesChange}
             onConnect={onConnect} onNodesDelete={onNodesDelete}
-            onNodeClick={(_, n) => setSelectedId(n.id)}
+            onNodeClick={(_, n) => { setSelectedId(n.id); setSelectedEdgeId(null); }}
+            onEdgeClick={(_, e) => { setSelectedEdgeId(e.id); setSelectedId(null); }}
+            onPaneClick={() => { setSelectedEdgeId(null); setSelectedId(null); }}
             nodeTypes={nodeTypes} colorMode={theme}
             proOptions={{ hideAttribution: true }}
             deleteKeyCode={['Delete', 'Backspace']} fitView
@@ -584,6 +627,20 @@ function Editor() {
         </div>
 
         <div className="right">
+          {selectedEdge && (
+            <div className="edge-port-panel" style={{ padding: 10, borderBottom: '1px solid var(--line)' }}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>连线端口</div>
+              <div style={{ fontSize: 12, opacity: 0.75, marginBottom: 6 }}>
+                {selectedEdge.source} → {selectedEdge.target}
+              </div>
+              <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12 }}>
+                目标端口
+                <select value={selectedEdgePort} onChange={(e) => setSelectedEdgePort(e.target.value)}>
+                  {selectedEdgePorts.map((p) => <option key={p} value={p}>{p}</option>)}
+                </select>
+              </label>
+            </div>
+          )}
           <PropertyPanel node={selectedNode} allNodeIds={nodes.map((n) => n.id)} graphNodes={graphNodes} onChange={onParamChange} onDelete={onDeleteNode} onRename={renameNode} />
           <div className="logdrawer">
             <div className="log-head">

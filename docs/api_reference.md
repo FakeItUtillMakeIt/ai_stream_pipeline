@@ -116,6 +116,7 @@ decode → ai_sampler → resize_normalize → detection_infer
 {"from": "overlay_publish", "to": "latest_overlay_merge", "to_port": "overlay"}
 ```
 
+- 编辑器选中连线后可在右侧“目标端口”选择 `in` / `frame` / `overlay`；
 - `overlay_publish`：把 `InferenceResultPacket` 打上 `branch_id` 后发布；
 - `latest_overlay_merge`：按 `(stream_id, branch_id)` 保存最新 AI 结果；
   媒体帧到达时，把未超过 `overlay_ttl_ms` 的各分支 detections/pose/action/
