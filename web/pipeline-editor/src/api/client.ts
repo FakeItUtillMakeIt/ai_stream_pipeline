@@ -24,7 +24,7 @@ async function req(s: ApiSettings, method: string, path: string, body?: unknown)
   return { ok: res.ok, status: res.status, json, text };
 }
 
-export interface PipelineInfo { id: string; running: boolean; state: string; play_url: string; evidence_dirs: string[]; last_error?: string; }
+export interface PipelineInfo { id: string; running: boolean; state: string; play_url: string; evidence_dirs: string[]; evidence_dir_kinds: string[]; last_error?: string; }
 
 export const api = {
   build: (s: ApiSettings, doc: PipelineDoc, replace = false) => req(s, 'POST', '/api/v1/pipeline/build', { ...doc, replace }),
@@ -77,6 +77,7 @@ export async function listPipelines(s: ApiSettings): Promise<PipelineInfo[]> {
     state: deriveState(it) || (it.running ? 'running' : 'stopped'),
     play_url: it.play_url || '',
     evidence_dirs: Array.isArray(it.evidence_dirs) ? it.evidence_dirs : [],
+    evidence_dir_kinds: Array.isArray(it.evidence_dir_kinds) ? it.evidence_dir_kinds : [],
     last_error: typeof it.last_error === 'string' ? it.last_error : '',
   }));
 }

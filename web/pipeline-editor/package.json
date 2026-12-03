@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test:unit": "node tests/instanceUrls.test.mjs"
+    "test:unit": "node tests/instanceUrls.test.mjs && node tests/runtimeStats.test.mjs"
   },
   "dependencies": {
     "@xyflow/react": "^12.3.0",
