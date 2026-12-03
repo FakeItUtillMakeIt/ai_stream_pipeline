@@ -3,6 +3,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <set>
+#include <nlohmann/json.hpp>
 
 namespace ai_stream {
 namespace core {
@@ -28,12 +30,19 @@ public:
     // 测试/进程重启清理；limit <= 0 表示不限制。
     void resetForTest(int limit);
 
+    // 记录 pipeline 降级到软件编码（libx264）。
+    void recordFallback(const std::string& pipeline_id);
+
+    // 生成当前状态的 JSON 快照。
+    nlohmann::json snapshotJson() const;
+
 private:
     EncoderBudget();
 
     mutable std::mutex mutex_;
     int limit_ = 12;
     std::unordered_map<std::string, bool> leases_;
+    std::set<std::string> fallback_;
 };
 
 } // namespace core

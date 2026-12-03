@@ -118,6 +118,7 @@ bool RTMPSinkNode::initEncoder(int width, int height) {
                          "(in_use={}, limit={})",
                          core::EncoderBudget::instance().hardwareInUse(),
                          core::EncoderBudget::instance().hardwareLimit());
+            core::EncoderBudget::instance().recordFallback(pipelineId());
             encoder_name = "libx264";
         }
     }
