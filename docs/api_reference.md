@@ -91,6 +91,9 @@
     "pre_seconds": 1,
     "post_seconds": 2,
     "filename_prefix": "event",
+    "max_ring_packets": 1024,
+    "retention_hours": 24,
+    "check_interval_min": 10,
     "queue": {"capacity": 256}
   }
 }
@@ -104,8 +107,11 @@
   帧上的缓存告警也会被忽略。
 - `ring_seconds`：编码包 ring 长度，必须 ≥ `pre_seconds`；配置小于时会自动
   抬到 `pre_seconds`。`max_ring_packets` 默认 1024，防止时间戳异常导致内存增长。
-- 事件触发后从最近的 IDR 开始写 pre-roll + post-roll，输出 MP4。文件名包含
-  wall-clock 和事件时间戳，避免跨进程/重连时覆盖历史证据。
+- `retention_hours`：证据保留小时数，默认 24；`0` 表示不清理。
+  `check_interval_min` 控制清理周期，复用 `VideoRollover`。
+- 事件触发后从最近的 IDR 开始写 pre-roll + post-roll，输出 MP4。文件名使用
+  `<alert_name>_YYYYMMDD_HHMMSS_mmm.mp4`（无告警名时用 `filename_prefix`），
+  与既有证据 UI 解析一致；同毫秒冲突时时间戳递增 1ms，避免覆盖历史证据。
 - 编码包时间戳会按片段首包归零，MP4 `start_time` 不会继承编码器运行时长。
 - 证据分辨率/码率/OSD 与推流完全一致，因为用的是同一份编码包。
 - 图连接：`alert → evidence_recorder`（`META_DATA`）和

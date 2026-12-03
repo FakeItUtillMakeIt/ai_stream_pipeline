@@ -3,6 +3,7 @@
 #include "ai_stream/core/queued_node.h"
 #include "ai_stream/core/packet.h"
 #include "sink/encoded_packet_muxer.h"
+#include "video_rollover.h"
 
 #include <atomic>
 #include <deque>
@@ -44,7 +45,7 @@ private:
     void onEncoded(std::shared_ptr<core::EncodedFramePacket> packet);
     void onAlert(std::shared_ptr<core::InferenceResultPacket> packet);
     void trimRing(int64_t newest_ts_ms);
-    bool startClip(int64_t event_ms);
+    bool startClip(int64_t event_ms, const std::string& alert_name);
     void finishClip();
     void failAndDisable(const std::string& reason);
     int64_t postRollMs() const;
@@ -56,6 +57,9 @@ private:
     double pre_seconds_ = 1.0;
     double post_seconds_ = 2.0;
     std::string filename_prefix_ = "event";
+    int retention_hours_ = 24;
+    int check_interval_min_ = 10;
+    VideoRollover rollover_;
 
     std::deque<std::shared_ptr<core::EncodedFramePacket>> ring_;
     std::unique_ptr<EncodedPacketMuxer> muxer_;

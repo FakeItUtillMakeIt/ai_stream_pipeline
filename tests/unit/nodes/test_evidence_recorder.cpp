@@ -5,9 +5,11 @@
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <regex>
 #include <thread>
 
 extern "C" {
@@ -102,7 +104,9 @@ bool waitUntil(const std::function<bool()>& pred, int timeout_ms = 3000) {
 }
 
 std::shared_ptr<EvidenceRecorderNode> makeRecorder(const std::filesystem::path& dir,
-                                                   double post_seconds = 0.5) {
+                                                   double post_seconds = 0.5,
+                                                   int retention_hours = 0,
+                                                   int check_interval_min = 1) {
     auto rec = std::make_shared<EvidenceRecorderNode>();
     nlohmann::json params = {
         {"output_dir", dir.string()},
@@ -110,6 +114,8 @@ std::shared_ptr<EvidenceRecorderNode> makeRecorder(const std::filesystem::path& 
         {"pre_seconds", 1},
         {"post_seconds", post_seconds},
         {"filename_prefix", "clip"},
+        {"retention_hours", retention_hours},
+        {"check_interval_min", check_interval_min},
         {"queue", {{"capacity", 256}}}
     };
     if (!rec->configure("rec", params)) return nullptr;
@@ -342,6 +348,50 @@ TEST(EvidenceRecorder, FilenameUniqueAcrossRuns) {
     runOnce();
     runOnce();
     EXPECT_EQ(countMp4(dir), 2);
+}
+
+TEST(EvidenceRecorder, FilenameMatchesEvidenceUiPattern) {
+    auto dir = uniqueTestDir("evid_rec_name");
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 40);
+    ASSERT_FALSE(packets.empty());
+
+    auto rec = makeRecorder(dir);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    for (const auto& p : packets) rec->pushData(std::make_shared<core::EncodedFramePacket>(p));
+    rec->pushData(makeTestAlert(3000));
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop();
+    collect->stop();
+
+    const auto mp4 = firstMp4(dir);
+    ASSERT_FALSE(mp4.empty());
+    const std::string stem = mp4.stem().string();
+    // PreviewView.parseEvidenceName expects <label>_YYYYMMDD_HHMMSS[_mmm].
+    const std::regex ui_pattern(R"(^(.*)_([0-9]{8})_([0-9]{6})(?:_([0-9]{3}))?$)");
+    EXPECT_TRUE(std::regex_match(stem, ui_pattern)) << stem;
+}
+
+TEST(EvidenceRecorder, RetentionDeletesExpiredClips) {
+    auto dir = uniqueTestDir("evid_rec_retention");
+    const auto old_clip = dir / "old_clip.mp4";
+    {
+        std::ofstream out(old_clip, std::ios::binary);
+        out << "old";
+    }
+    std::filesystem::last_write_time(
+        old_clip, std::filesystem::file_time_type::clock::now() - std::chrono::hours(2));
+
+    auto rec = makeRecorder(dir, 0.5, 1, 1);
+    ASSERT_NE(rec, nullptr);
+    ASSERT_TRUE(rec->start());
+    EXPECT_TRUE(waitUntil([&] { return !std::filesystem::exists(old_clip); }, 3000));
+    rec->stop();
 }
 
 TEST(EvidenceRecorder, SinkAndRecorderShareOneEncode) {

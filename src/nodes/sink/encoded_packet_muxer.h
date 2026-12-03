@@ -6,6 +6,7 @@
 
 struct AVFormatContext;
 struct AVStream;
+struct AVPacket;
 
 namespace ai_stream {
 namespace nodes {
@@ -36,6 +37,7 @@ private:
     bool header_written_ = false;
     int64_t pts_base_ = 0;
     bool has_pts_base_ = false;
+    AVPacket* packet_ = nullptr;
 };
 
 } // namespace nodes

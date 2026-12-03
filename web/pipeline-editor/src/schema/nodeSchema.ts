@@ -195,6 +195,20 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       ftp: { type: 'json', label: 'ftp', default: { enabled: false } },
     },
   },
+  evidence_recorder: {
+    label: '证据片段(编码包复用)', category: 'evidence', color: '#0a8',
+    fields: {
+      output_dir: { type: 'path', label: '输出目录', default: './evidence_event' },
+      ring_seconds: { type: 'int', label: '编码包 ring 秒', default: 8, min: 1, hint: '必须覆盖 pre_seconds，配置偏小时会自动抬高' },
+      pre_seconds: { type: 'number', label: 'pre-roll 秒', default: 1, min: 0, step: 0.5 },
+      post_seconds: { type: 'number', label: 'post-roll 秒', default: 2, min: 0, step: 0.5 },
+      max_ring_packets: { type: 'int', label: 'ring 最大包数', default: 1024, min: 16 },
+      filename_prefix: { type: 'string', label: '文件名前缀(无告警名时)', default: 'event' },
+      retention_hours: { type: 'int', label: '保留小时(0=不清理)', default: 24, min: 0 },
+      check_interval_min: { type: 'int', label: '清理间隔(分)', default: 10, min: 1 },
+      queue: { type: 'json', label: 'queue', default: { capacity: 256, drop_policy: 'drop_oldest' } },
+    },
+  },
 
   // ===== draw =====
   osd_draw: {

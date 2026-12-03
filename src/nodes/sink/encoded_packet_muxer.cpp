@@ -79,6 +79,13 @@ bool EncodedPacketMuxer::open(const std::string& url, const std::string& format,
         }
     }
 
+    packet_ = av_packet_alloc();
+    if (!packet_) {
+        LOG_ERROR("[EncodedPacketMuxer] Failed to allocate packet");
+        close();
+        return false;
+    }
+
     AVDictionary* opts = nullptr;
     av_dict_set(&opts, "movflags", "faststart", 0);
     ret = avformat_write_header(fmt_ctx_, &opts);
@@ -103,12 +110,12 @@ bool EncodedPacketMuxer::open(const std::string& url, const std::string& format,
 bool EncodedPacketMuxer::write(const core::EncodedFramePacket& packet) {
     if (!header_written_ || !fmt_ctx_ || !stream_) return false;
 
-    AVPacket* pkt = av_packet_alloc();
-    if (!pkt) return false;
-    if (av_new_packet(pkt, static_cast<int>(packet.data.size())) < 0) {
-        av_packet_free(&pkt);
+    if (!packet_) return false;
+    av_packet_unref(packet_);
+    if (av_new_packet(packet_, static_cast<int>(packet.data.size())) < 0) {
         return false;
     }
+    AVPacket* pkt = packet_;
     if (!packet.data.empty()) {
         std::memcpy(pkt->data, packet.data.data(), packet.data.size());
     }
@@ -129,7 +136,7 @@ bool EncodedPacketMuxer::write(const core::EncodedFramePacket& packet) {
     av_packet_rescale_ts(pkt, src_tb, stream_->time_base);
 
     int ret = av_interleaved_write_frame(fmt_ctx_, pkt);
-    av_packet_free(&pkt);
+    av_packet_unref(packet_);
     if (ret < 0) {
         char errbuf[256] = {0};
         av_strerror(ret, errbuf, sizeof(errbuf));
@@ -152,6 +159,9 @@ void EncodedPacketMuxer::close() {
         }
         avformat_free_context(fmt_ctx_);
         fmt_ctx_ = nullptr;
+    }
+    if (packet_) {
+        av_packet_free(&packet_);
     }
     stream_ = nullptr;
     header_written_ = false;

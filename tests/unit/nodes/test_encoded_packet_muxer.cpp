@@ -53,6 +53,26 @@ TEST(EncodedPacketMuxer, WritesPlayableMp4) {
     avformat_close_input(&in);
 }
 
+TEST(EncodedPacketMuxer, WritesPlayableFlv) {
+    const auto dir = uniqueTestDir("muxer_flv");
+    const auto src = (dir / "src.flv").string();
+    const auto out = (dir / "out.flv").string();
+    auto packets = makeTestEncodedPackets(src);
+    ASSERT_FALSE(packets.empty());
+
+    EncodedPacketMuxer muxer;
+    ASSERT_TRUE(muxer.open(out, "flv", packets.front()));
+    for (const auto& p : packets) ASSERT_TRUE(muxer.write(p));
+    muxer.close();
+
+    AVFormatContext* in = nullptr;
+    ASSERT_EQ(avformat_open_input(&in, out.c_str(), nullptr, nullptr), 0);
+    ASSERT_EQ(avformat_find_stream_info(in, nullptr), 0);
+    ASSERT_GE(in->nb_streams, 1u);
+    EXPECT_EQ(in->streams[0]->codecpar->codec_id, AV_CODEC_ID_H264);
+    avformat_close_input(&in);
+}
+
 TEST(EncodedPacketMuxer, RejectsMissingExtradata) {
     core::EncodedFramePacket p;
     p.codec_id = 27;

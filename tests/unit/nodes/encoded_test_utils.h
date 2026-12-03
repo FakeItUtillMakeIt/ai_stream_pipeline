@@ -3,8 +3,18 @@
 #include "sink/encoder_base.h"
 #include "ai_stream/core/packet.h"
 #include <opencv2/opencv.hpp>
+#include <chrono>
 #include <filesystem>
 #include <vector>
+
+inline std::filesystem::path uniqueTestDir(const std::string& prefix) {
+    auto p = std::filesystem::temp_directory_path() /
+             (prefix + "_" + std::to_string(
+                 std::chrono::high_resolution_clock::now().time_since_epoch().count()));
+    std::filesystem::remove_all(p);
+    std::filesystem::create_directories(p);
+    return p;
+}
 
 inline std::vector<ai_stream::core::EncodedFramePacket> makeTestEncodedPackets(
         const std::string& flv, int frames = 20) {

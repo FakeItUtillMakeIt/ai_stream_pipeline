@@ -7,10 +7,27 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <filesystem>
+#include <iomanip>
+#include <sstream>
 
 namespace ai_stream {
 namespace nodes {
+
+namespace {
+
+// PreviewView.parseEvidenceName expects <label>_YYYYMMDD_HHMMSS[_mmm].
+std::string formatEvidenceTimestamp(int64_t wall_ms) {
+    const std::time_t tt = static_cast<std::time_t>(wall_ms / 1000);
+    const std::tm tm = utils::TimeUtil::safeLocaltime(tt);
+    std::ostringstream ss;
+    ss << std::put_time(&tm, "%Y%m%d_%H%M%S")
+       << "_" << std::setfill('0') << std::setw(3) << (wall_ms % 1000);
+    return ss.str();
+}
+
+} // namespace
 
 EvidenceRecorderNode::EvidenceRecorderNode()
     : core::QueuedNode<core::Node>("EvidenceRecorder") {}
@@ -30,6 +47,8 @@ bool EvidenceRecorderNode::configureImpl(const std::string& node_id,
         pre_seconds_ = std::max(0.0, params.value("pre_seconds", pre_seconds_));
         post_seconds_ = std::max(0.0, params.value("post_seconds", post_seconds_));
         filename_prefix_ = params.value("filename_prefix", filename_prefix_);
+        retention_hours_ = std::max(0, params.value("retention_hours", retention_hours_));
+        check_interval_min_ = std::max(1, params.value("check_interval_min", check_interval_min_));
 
         // ring 必须覆盖 pre-roll，否则关键帧会在事件前被裁掉。
         const int required_ring = static_cast<int>(std::ceil(pre_seconds_));
@@ -68,12 +87,24 @@ bool EvidenceRecorderNode::onStartup() {
     muxer_.reset();
     current_path_.clear();
 
-    LOG_INFO_FMT("[EvidenceRecorder] Started: dir={}, ring={}s, pre={:.1f}s, post={:.1f}s",
-                 resolved_dir_, ring_seconds_, pre_seconds_, post_seconds_);
+    if (retention_hours_ > 0) {
+        VideoRolloverConfig rc;
+        rc.video_dir = resolved_dir_;
+        rc.retention_hours = static_cast<uint32_t>(retention_hours_);
+        rc.check_interval_min = static_cast<uint32_t>(check_interval_min_);
+        rc.enabled = true;
+        rollover_.setLogContext(pipelineId(), name_);
+        rollover_.configure(rc);
+        rollover_.start();
+    }
+
+    LOG_INFO_FMT("[EvidenceRecorder] Started: dir={}, ring={}s, pre={:.1f}s, post={:.1f}s, retention={}h",
+                 resolved_dir_, ring_seconds_, pre_seconds_, post_seconds_, retention_hours_);
     return true;
 }
 
 void EvidenceRecorderNode::onShutdown() {
+    rollover_.stop();
     finishClip();
     ring_.clear();
     LOG_INFO("[EvidenceRecorder] Stopped");
@@ -171,6 +202,7 @@ void EvidenceRecorderNode::onAlert(
     bool triggered = false;
     bool extended = false;
     int64_t event_ts = fallback_ts;
+    std::string trigger_name = filename_prefix_;
 
     for (const auto& result : packet->alert_result) {
         if (result.rule_status == rules::RuleStatus::RULE_STATUS_FAIL) continue;
@@ -192,6 +224,9 @@ void EvidenceRecorderNode::onAlert(
                 last_alert_detect_ms_ = dedup_ms;
                 triggered = true;
                 event_ts = ts;
+                trigger_name = !event.alert_name.empty()
+                    ? event.alert_name
+                    : (!result.rule_name.empty() ? result.rule_name : filename_prefix_);
             } else if (event.status == rules::AlertStatus::ALERT_STATUS_LAST &&
                        recording_.load()) {
                 extended = true;
@@ -202,7 +237,7 @@ void EvidenceRecorderNode::onAlert(
 
     if (triggered) {
         if (!recording_.load()) {
-            startClip(event_ts);
+            startClip(event_ts, trigger_name);
         } else {
             last_event_ms_ = std::max(last_event_ms_, event_ts);
             last_event_wall_ms_ = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
@@ -222,7 +257,7 @@ void EvidenceRecorderNode::trimRing(int64_t newest_ts_ms) {
     }
 }
 
-bool EvidenceRecorderNode::startClip(int64_t event_ms) {
+bool EvidenceRecorderNode::startClip(int64_t event_ms, const std::string& alert_name) {
     if (disabled_ || ring_.empty()) return false;
 
     const int64_t target = event_ms - static_cast<int64_t>(pre_seconds_ * 1000.0);
@@ -247,13 +282,19 @@ bool EvidenceRecorderNode::startClip(int64_t event_ms) {
 
     const auto& first = ring_[static_cast<size_t>(start)];
     const int64_t wall_ms = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
-    std::string base = filename_prefix_ + "_" + std::to_string(first->stream_id) +
-                       "_" + std::to_string(event_ms) + "_" + std::to_string(wall_ms);
-    std::filesystem::path path = std::filesystem::path(resolved_dir_) / (base + ".mp4");
-    int suffix = 1;
-    while (std::filesystem::exists(path)) {
+    const std::string label = utils::sanitizePathComponent(
+        alert_name.empty() ? filename_prefix_ : alert_name);
+
+    // Keep the old evidence filename convention (<label>_YYYYMMDD_HHMMSS_mmm)
+    // so PreviewView can parse type/time. On collision, advance the wall clock
+    // by 1ms instead of appending a suffix that would break the parser.
+    std::filesystem::path path;
+    int64_t unique_ms = wall_ms;
+    for (;;) {
         path = std::filesystem::path(resolved_dir_) /
-               (base + "_" + std::to_string(suffix++) + ".mp4");
+               (label + "_" + formatEvidenceTimestamp(unique_ms) + ".mp4");
+        if (!std::filesystem::exists(path)) break;
+        ++unique_ms;
     }
 
     current_path_ = path.string();

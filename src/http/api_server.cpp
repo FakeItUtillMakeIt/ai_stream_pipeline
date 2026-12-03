@@ -522,6 +522,12 @@ void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
                     if (!d.empty()) {
                         m.evidence_dirs.push_back(utils::evidenceSubdir(d, pipeline_id));
                     }
+                    int retention = 24;
+                    if (params.contains("retention_hours") &&
+                        params["retention_hours"].is_number_integer()) {
+                        retention = std::max(0, params["retention_hours"].get<int>());
+                    }
+                    m.retention_hours = std::max(m.retention_hours, retention);
                 }
             }
         }

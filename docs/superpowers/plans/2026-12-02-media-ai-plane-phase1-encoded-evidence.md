@@ -795,3 +795,16 @@ were unsafe. These corrections are now part of the implementation and tests:
   writing fails.
 
 The reviewer's remaining deferred items are recorded in the execution ledger.
+
+### Follow-up completion (2026-12-03)
+
+- `evidence_recorder` now starts `VideoRollover` with configurable
+  `retention_hours` / `check_interval_min`; `0` disables cleanup.
+- Evidence filenames use the legacy UI-compatible
+  `<alert_name>_YYYYMMDD_HHMMSS_mmm.mp4` format; collisions advance the
+  timestamp by 1ms instead of adding a suffix that would break the parser.
+- `evidence_recorder.output_dir` and retention are registered in
+  `ApiServer::extractMeta`.
+- Pipeline editor schema now exposes `evidence_recorder` fields.
+- Added tests for UI filename compatibility, retention cleanup, and FLV muxing;
+  the muxer reuses one `AVPacket`.
