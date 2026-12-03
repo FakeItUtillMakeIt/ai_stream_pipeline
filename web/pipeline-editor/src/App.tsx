@@ -611,7 +611,7 @@ function Editor() {
             proOptions={{ hideAttribution: true }}
             deleteKeyCode={['Delete', 'Backspace']} fitView
           >
-            <Background /><Controls />
+            <Background gap={26} size={1} color="rgba(24,120,210,0.22)" /><Controls />
           </ReactFlow>
           {issues.length > 0 && (
             <div className="issues">

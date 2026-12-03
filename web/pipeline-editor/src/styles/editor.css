@@ -1,0 +1,60 @@
+/* ============================================================
+ * 画布与编辑器（react-flow）大屏化覆写
+ * 依赖 styles/theme.css 的全局 token；main.tsx 中在
+ * @xyflow/react/dist/style.css 之后引入。
+ * ============================================================ */
+
+.react-flow {
+  --xy-background-color: transparent;
+  --xy-edge-stroke-default: rgba(125, 159, 190, .85);
+  --xy-edge-stroke-width-default: 2;
+  --xy-edge-stroke-selected-default: var(--cyan);
+  --xy-connection-line-stroke-default: var(--cyan);
+  --xy-handle-background-color-default: var(--blue);
+  --xy-handle-border-color-default: var(--cyan);
+  --xy-controls-button-background-color: rgba(7, 22, 42, .92);
+  --xy-controls-button-background-color-hover: rgba(21, 88, 150, .85);
+  --xy-controls-button-color: var(--text);
+  --xy-controls-button-border-color: var(--line);
+  --xy-mini-map-background: #071426;
+  --xy-mini-map-border-color: var(--line);
+}
+.react-flow__pane { cursor: default; }
+.react-flow__edge-path { stroke: var(--xy-edge-stroke-default); }
+.react-flow__edge.selected .react-flow__edge-path,
+.react-flow__edge:focus .react-flow__edge-path { stroke: var(--cyan); filter: drop-shadow(0 0 4px rgba(39, 214, 255, .6)); }
+.react-flow__handle { width: 9px; height: 9px; background: var(--blue); border: 1px solid var(--cyan); box-shadow: 0 0 6px rgba(39, 214, 255, .5); }
+.react-flow__attribution { display: none; }
+
+/* 画布容器：暗色面板 + 细网格（与全站背景同构，密度略大以便连线可读） */
+.canvas {
+  background:
+    linear-gradient(rgba(24, 120, 210, .06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(24, 120, 210, .06) 1px, transparent 1px),
+    radial-gradient(ellipse at 50% 0%, rgba(21, 88, 150, .22), transparent 60%),
+    var(--bg-2);
+  background-size: 26px 26px, 26px 26px, auto, auto;
+  border-left: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+}
+
+/* 节点卡片（pnode）：大屏面板语言 */
+.pnode {
+  background: linear-gradient(180deg, rgba(11, 31, 56, .95), rgba(7, 22, 42, .95));
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: inset 0 1px 0 rgba(91, 187, 255, .12), 0 4px 14px rgba(0, 0, 0, .35);
+}
+.pnode .hd { border-radius: 5px 5px 0 0; letter-spacing: .02em; }
+.pnode.sel { border-color: var(--cyan); box-shadow: 0 0 0 1px var(--cyan), var(--glow); }
+.pnode .body { color: var(--text); }
+
+/* 左侧节点库 */
+.palette { background: rgba(7, 22, 42, .75); border-right: 1px solid var(--line); }
+.palette-item { background: rgba(11, 31, 56, .82); border-color: var(--line); }
+.palette-item:hover { border-color: var(--cyan); }
+
+/* 右侧属性/日志抽屉 */
+.right { background: rgba(7, 22, 42, .88); border-left: 1px solid var(--line); }
+.rule-card { background: rgba(11, 31, 56, .7); }
+.issues { background: rgba(7, 22, 42, .95); border-color: var(--line); box-shadow: 0 6px 20px rgba(0, 0, 0, .4); }
