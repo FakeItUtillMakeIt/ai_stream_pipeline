@@ -127,6 +127,9 @@ decode → ai_sampler → resize_normalize → detection_infer
 - 完整双平面示例见 `config/pipelines/media_ai_plane_demo.json`：
   `decode → frame_tee` 分媒体/分析两路，分析路经 `ai_sampler` 后推理，
   媒体路经 `latest_overlay_merge → draw → sink`，证据由 sink 编码包复用。
+- 该 demo 使用 CPU BGR 解码（`hw_decoder=false, output_bgr=true`），因为当前
+  draw 需要 CPU/GPU BGR；GPU NV12-only 媒体帧还需要一个 GPU 色彩转换/OSD
+  节点，暂不在本阶段。demo 只使用 `evidence_recorder`，不挂旧 evidence 节点。
 
 ### 编码包复用证据（`evidence_recorder`）
 

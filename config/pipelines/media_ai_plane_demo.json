@@ -57,28 +57,12 @@
         "to": "sink1"
       },
       {
-        "from": "draw1",
-        "to": "evid1"
-      },
-      {
-        "from": "alert1",
-        "to": "evid1"
-      },
-      {
         "from": "alert1",
         "to": "evid_rec"
       },
       {
         "from": "sink1",
         "to": "evid_rec"
-      },
-      {
-        "from": "evid1",
-        "to": "vlm1"
-      },
-      {
-        "from": "evid1",
-        "to": "report1"
       }
     ],
     "nodes": [
@@ -106,9 +90,9 @@
       {
         "id": "decode1",
         "params": {
-          "hw_decoder": true,
-          "output_bgr": false,
-          "output_nv12": true,
+          "hw_decoder": false,
+          "output_bgr": true,
+          "output_nv12": false,
           "queue": {
             "capacity": 8,
             "drop_policy": "drop_oldest"
@@ -244,99 +228,6 @@
           "y": 223
         },
         "type": "alert"
-      },
-      {
-        "id": "evid1",
-        "params": {
-          "queue": {
-            "capacity": 8,
-            "drop_policy": "drop_oldest"
-          },
-          "rollover": {
-            "check_interval_min": 10,
-            "enabled": true,
-            "retention_hours": 1
-          },
-          "snapshot": {
-            "enabled": true,
-            "output_dir": "./evidence/snapshots"
-          },
-          "video": {
-            "bitrate": 4000,
-            "enabled": false,
-            "encoder": "h264_nvenc",
-            "fps": 25,
-            "output_dir": "./evidence/template2/videos",
-            "post_frames": 40,
-            "pre_frames": 20
-          }
-        },
-        "position": {
-          "x": 2560,
-          "y": 135
-        },
-        "type": "evidence"
-      },
-      {
-        "id": "vlm1",
-        "params": {
-          "api_key": "${VLM_API_KEY}",
-          "confidence_threshold": 0.6,
-          "cooldown_s": 30,
-          "enable_thinking": false,
-          "enabled": true,
-          "max_side": 1024,
-          "max_tokens": 512,
-          "model": "qwen3.8-27b",
-          "prompts": {
-            "child_near_wall": {
-              "question": "请判断：儿童是否处在墙或大门附近（在其旁边、贴近或倚靠，存在翻越/坠落风险即可，不要求正在攀爬）。只判真假，仅输出 {\"verdict\":true/false,\"confidence\":0.0-1.0,\"reason\":\"不超过20字\"}"
-            },
-            "fighting": {
-              "question": "请判断：图中是否确实发生斗殴/肢体冲突（多人扭打）？误报常见于正常接触或遮挡。只判真假，仅输出 {\"verdict\":true/false,\"confidence\":0.0-1.0,\"reason\":\"不超过20字\"}"
-            },
-            "person_intrusion": {
-              "question": "请判断：该人员是否确实进入了划定的禁区/入侵区域。只判真假，仅输出 {\"verdict\":true/false,\"confidence\":0.0-1.0,\"reason\":\"不超过20字\"}"
-            }
-          },
-          "queue": {
-            "capacity": 8,
-            "drop_policy": "drop_oldest"
-          },
-          "retries": 1,
-          "review_dir": "./vlm_review",
-          "timeout_ms": 15000,
-          "unmatched_policy": "auto",
-          "url": "http://8.137.122.254:21610/v1"
-        },
-        "position": {
-          "x": 2810,
-          "y": 210
-        },
-        "type": "vlm_gate"
-      },
-      {
-        "id": "report1",
-        "params": {
-          "api_key": "",
-          "attach_image": true,
-          "enabled": true,
-          "image_field": "snapshot_base64",
-          "image_max_side": 0,
-          "queue": {
-            "capacity": 8,
-            "drop_policy": "drop_oldest"
-          },
-          "retries": 1,
-          "source": "ai_stream",
-          "timeout_ms": 3000,
-          "url": "http://127.0.0.1:8902/alert"
-        },
-        "position": {
-          "x": 3087,
-          "y": 125
-        },
-        "type": "report"
       },
       {
         "id": "draw1",
