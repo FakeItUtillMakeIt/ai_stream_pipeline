@@ -64,6 +64,8 @@
 | `tracker` | TrackerNode | OCSort/ByteTrack 跟踪（类别跃迁 + ID 缝合） |
 | `alert` | AlertNode | 告警规则容器 |
 | `fusion` | FusionNodeImpl | 多推理源融合 |
+| `overlay_publish` | OverlayPublishNode | 给 AI 结果打 branch_id，发布到 overlay 端口 |
+| `latest_overlay_merge` | LatestOverlayMergeNode | 双输入：媒体帧 + 最新 overlay；按 (stream, branch) 合并后给 draw |
 | `osd_draw` | OSD 绘制（CPU/GPU 自适应，框绘制走 HAL） | 中文绘制需 OpenCV freetype |
 | `evidence` | EvidenceNode | 证据链录制/上传；落告警快照后转发事件给下游（见下） |
 | `evidence_recorder` | EvidenceRecorderNode | 消费 `ENCODED_FRAME` + `META_DATA`，复用编码包写事件片段 MP4，不再二次编码 |
@@ -104,6 +106,22 @@ decode → ai_sampler → resize_normalize → detection_infer
 - CPU BGR 帧在 `ai_sample=false` 时直接跳过 resize/normalize；
 - GPU NV12-only 帧仍需要 preprocess 生成媒体 BGR，供 draw/sink 使用；
   真正的 preprocess 旁路要等 Phase 3 双平面/overlay 接入后再做。
+
+### 多输入端口与最新 Overlay 合并（Phase 3）
+
+边可以指定下游输入端口：
+
+```json
+{"from": "frame_tee", "to": "latest_overlay_merge", "to_port": "frame"}
+{"from": "overlay_publish", "to": "latest_overlay_merge", "to_port": "overlay"}
+```
+
+- `overlay_publish`：把 `InferenceResultPacket` 打上 `branch_id` 后发布；
+- `latest_overlay_merge`：按 `(stream_id, branch_id)` 保存最新 AI 结果；
+  媒体帧到达时，把未超过 `overlay_ttl_ms` 的各分支 detections/pose/action/
+  relations/alert_result 合并成一个结果，供 draw 使用；
+- overlay 端口容量足够吸收多模型分支的同一轮结果；frame 端口保持低延迟；
+- 所有端口都收到 `STREAM_END` 后节点才停止。
 
 ### 编码包复用证据（`evidence_recorder`）
 

@@ -30,6 +30,12 @@ public:
     // 核心数据处理入口
     virtual void pushData(std::shared_ptr<BasePacket> packet) = 0;
 
+    // 端口化输入：多输入节点覆写；普通节点默认把任意端口当单输入处理。
+    virtual void pushData(const std::string& port, std::shared_ptr<BasePacket> packet) {
+        (void)port;
+        pushData(std::move(packet));
+    }
+
     // 下游能力：默认只接受 CPU packet。GPU 友好节点可覆写为 true。
     virtual bool acceptsGpuFrame() const { return false; }
 
@@ -53,14 +59,23 @@ public:
     // 能穿过中间的 CPU 节点（如 tracker/alert）到达更远处的 GPU 节点。
     void addDownstream(std::shared_ptr<Node> downstream) {
         if (downstream) {
-            downstreams_.push_back({downstream, downstream->acceptsGpuFrame()});
+            downstreams_.push_back({downstream, downstream->acceptsGpuFrame(), "in"});
         }
     }
 
     // 显式指定该分支是否需要 GPU payload（由 Pipeline 建链时传播）
     void addDownstream(std::shared_ptr<Node> downstream, bool gpu_needed) {
         if (downstream) {
-            downstreams_.push_back({downstream, gpu_needed});
+            downstreams_.push_back({downstream, gpu_needed, "in"});
+        }
+    }
+
+    // 端口化下游：edge 的 to_port 决定数据进入下游哪个输入端口。
+    void addDownstream(std::shared_ptr<Node> downstream, bool gpu_needed,
+                       const std::string& port) {
+        if (downstream) {
+            downstreams_.push_back({downstream, gpu_needed,
+                                    port.empty() ? "in" : port});
         }
     }
 
@@ -93,6 +108,7 @@ protected:
     struct DownstreamRef {
         std::weak_ptr<Node> node;
         bool gpu_needed = false;
+        std::string port = "in";
     };
 
     std::string name_;

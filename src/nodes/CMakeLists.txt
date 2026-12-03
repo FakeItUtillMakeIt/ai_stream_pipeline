@@ -19,6 +19,8 @@ set(NODES_SOURCES
     preprocess/ai_sampler.cpp
     postprocess/detection_post.cpp
     fusion/fusion_node.cpp
+    fusion/overlay_publish.cpp
+    fusion/latest_overlay_merge.cpp
 )
 
 # 预处理节点：根据 CUDA 支持选择 CPU 或 GPU 版本

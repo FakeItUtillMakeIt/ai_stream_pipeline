@@ -159,6 +159,18 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   },
 
   // ===== fusion =====
+  overlay_publish: {
+    label: 'Overlay发布', category: 'fusion', color: '#c90',
+    fields: {
+      branch_id: { type: 'string', label: '分支标识', hint: '多模型时区分 det1/det2；默认节点 id' },
+    },
+  },
+  latest_overlay_merge: {
+    label: '最新Overlay合并', category: 'fusion', color: '#c90',
+    fields: {
+      overlay_ttl_ms: { type: 'int', label: 'overlay TTL(ms)', default: 1500, min: 0, hint: '超过 TTL 的分支结果不再画到当前帧' },
+    },
+  },
   fusion: {
     label: '融合', category: 'fusion', color: '#c90',
     fields: {

@@ -107,9 +107,9 @@ void Node::broadcast(std::shared_ptr<BasePacket> packet) {
         ++valid_idx;
 
         if (weak_down.gpu_needed) {
-            down->pushData(branch);
+            down->pushData(weak_down.port, branch);
         } else {
-            down->pushData(trimGpuPayload(branch));
+            down->pushData(weak_down.port, trimGpuPayload(branch));
         }
     }
     // 清理已失效的下游弱引用（构建完成后 downstreams_ 无并发写入）

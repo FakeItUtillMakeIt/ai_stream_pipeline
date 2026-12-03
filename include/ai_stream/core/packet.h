@@ -489,6 +489,9 @@ struct InferenceResultPacket : public BasePacket {
     // 本帧未执行推理，detections 复用上一轮结果。下游可据此避免把
     // 重复框当作新的观测（例如不做轨迹状态推进），同时继续输出当前帧。
     bool inference_skipped = false;
+    // 多模型分支标识：overlay_publish 写入，latest_overlay_merge 按
+    // (stream_id, branch_id) 保存各自最新结果。
+    std::string branch_id;
 
     std::vector<BBox> detections;                       // 检测结果列表
     std::vector<PoseResult> pose_results;
