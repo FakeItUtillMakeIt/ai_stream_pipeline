@@ -417,7 +417,16 @@ bool ResizeNormalizeNode::processGpuFrame(const std::shared_ptr<core::VideoFrame
     } else if (frame->is_gpu && frame->d_ptr) {
         src_width = frame->d_width;
         src_height = frame->d_height;
-        if (frame->d_data_uv && frame->d_pitch_uv > 0) {
+        if (frame->d_bgr_ptr && frame->d_bgr_width > 0 && frame->d_bgr_height > 0) {
+            // media_color 已在 GPU 内做过一次 NV12→BGR：直接复用设备端
+            // BGR 作为缩放源，全链路只转换一次，不再重复 cvtColor。
+            src_width = frame->d_bgr_width;
+            src_height = frame->d_bgr_height;
+            src_ptr = static_cast<const uint8_t*>(frame->d_bgr_ptr);
+            src_pitch = frame->d_bgr_pitch > 0
+                ? static_cast<size_t>(frame->d_bgr_pitch)
+                : static_cast<size_t>(src_width) * kChannels;
+        } else if (frame->d_data_uv && frame->d_pitch_uv > 0) {
             // 硬件解码 NV12 帧：显存内 NV12→BGR（NPP kernel），免 H2D 整帧
             // 上传；转换结果同时作为下游 GPU OSD 的 d_bgr_ptr。
             const size_t bgr_pitch = static_cast<size_t>(src_width) * kChannels;

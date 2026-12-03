@@ -7,10 +7,6 @@
         "to": "decode1"
       },
       {
-        "from": "decode1",
-        "to": "tee1"
-      },
-      {
         "from": "tee1",
         "to": "ai_sample"
       },
@@ -63,6 +59,14 @@
       {
         "from": "sink1",
         "to": "evid_rec"
+      },
+      {
+        "from": "decode1",
+        "to": "media_color1"
+      },
+      {
+        "from": "media_color1",
+        "to": "tee1"
       }
     ],
     "nodes": [
@@ -90,9 +94,9 @@
       {
         "id": "decode1",
         "params": {
-          "hw_decoder": false,
-          "output_bgr": true,
-          "output_nv12": false,
+          "hw_decoder": true,
+          "output_bgr": false,
+          "output_nv12": true,
           "queue": {
             "capacity": 8,
             "drop_policy": "drop_oldest"
@@ -343,6 +347,21 @@
         "position": {
           "x": 3400,
           "y": 320
+        }
+      },
+      {
+        "id": "media_color1",
+        "type": "media_color",
+        "params": {
+          "ensure_cpu_bgr": false,
+          "queue": {
+            "capacity": 8,
+            "drop_policy": "drop_oldest"
+          }
+        },
+        "position": {
+          "x": 245,
+          "y": 210
         }
       }
     ]

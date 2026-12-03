@@ -63,7 +63,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       output_bgr: { type: 'bool', label: '输出BGR', default: true,
         hint: 'CPU BGR；与“输出NV12”二选一。pose/VLM 等节点仍依赖 BGR' },
       output_nv12: { type: 'bool', label: '输出NV12(GPU预处理直通)', default: false,
-        hint: 'NV12 直通到 NPP 预处理，最省 CPU；需关闭“输出BGR”' },
+        hint: 'NV12 直通到 NPP 预处理，最省 CPU；需关闭“输出BGR”。双平面媒体链路在 frame_tee 前加 media_color 做唯一一次 NV12→BGR' },
       hw_decoder_type: { type: 'enum', label: '硬解类型', values: ['', 'h264_cuvid', 'hevc_cuvid'] },
     },
   },
@@ -85,6 +85,14 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       detector_node: { type: 'string', label: '检测节点 id', required: true, default: 'infer_yolov8', hint: '读取该 detection 节点的 scheduler 目标' },
       enabled: { type: 'bool', label: '启用', default: true, hint: '关闭时保留 detection 原有门控' },
       queue: { type: 'json', label: 'queue', default: { capacity: 64, drop_policy: 'drop_oldest' } },
+    },
+  },
+  media_color: {
+    label: '媒体颜色准备', category: 'preprocess', color: '#7a6',
+    fields: {
+      ensure_cpu_bgr: { type: 'bool', label: '下载CPU BGR', default: false,
+        hint: 'GPU NV12→BGR 只做一次；下游 CPU OSD/快照需要时再开' },
+      queue: { type: 'json', label: 'queue', default: { capacity: 8, drop_policy: 'drop_oldest' } },
     },
   },
 

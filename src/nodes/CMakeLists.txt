@@ -17,6 +17,7 @@ set(NODES_SOURCES
     sink/encoded_packet_muxer.cpp
     preprocess/resize_normalize.cpp
     preprocess/ai_sampler.cpp
+    preprocess/media_color.cpp
     postprocess/detection_post.cpp
     fusion/fusion_node.cpp
     fusion/overlay_publish.cpp
