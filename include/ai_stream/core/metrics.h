@@ -18,6 +18,7 @@ namespace core {
 struct NodeMetrics {
     std::string node_name;
     std::string pipeline_id;
+    std::string node_type;  // 节点类型（如 "rtmp_sink"/"detection_infer"），未注册时为空串
 
     uint64_t total_packets = 0;
     uint64_t dropped_packets = 0;
@@ -46,6 +47,9 @@ public:
     void recordLatency(const std::string& pipeline_id, const std::string& node_name, uint64_t latency_ms);
     void recordProcessed(const std::string& pipeline_id, const std::string& node_name);
     void recordDropped(const std::string& pipeline_id, const std::string& node_name);
+
+    // 设置节点类型（由 pipeline 构建时调用），未注册的节点 type 为空串
+    void setNodeType(const std::string& pipeline_id, const std::string& node_name, const std::string& type);
 
     void setGpuMemoryMb(int mb);
     void setGpuMemoryTotalMb(int mb);

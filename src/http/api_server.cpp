@@ -1868,6 +1868,7 @@ void ApiServer::handleMetricsPipeline(const httplib::Request& req, httplib::Resp
             uint64_t minv = m.total_packets > 0 ? m.min_latency_ms : 0;
             nodes_json.push_back({
                 {"node_name", m.node_name},
+                {"type", m.node_type},
                 {"total_packets", m.total_packets},
                 {"dropped_packets", m.dropped_packets},
                 {"latency_ms", {

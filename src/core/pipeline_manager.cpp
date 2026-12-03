@@ -90,6 +90,8 @@ namespace ai_stream
 
                     // 节点名统一为配置 id：日志/指标/producer_id 均以此区分同类节点实例
                     node->setName(id);
+                    node->setType(type);
+                    core::MetricsCollector::instance().setNodeType(id_, id, type);
 
                     nodes_[id] = node;
                     LOG_INFO_FMT("[Pipeline {}] Created node: {} (type: {})", id_, id, type);

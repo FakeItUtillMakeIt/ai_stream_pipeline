@@ -386,6 +386,14 @@ void MetricsCollector::recordDropped(const std::string& pipeline_id, const std::
     m.dropped_packets++;
 }
 
+void MetricsCollector::setNodeType(const std::string& pipeline_id, const std::string& node_name, const std::string& type) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    auto& m = metrics_[makeKey(pipeline_id, node_name)];
+    m.pipeline_id = pipeline_id;
+    m.node_name = node_name;
+    m.node_type = type;
+}
+
 void MetricsCollector::setGpuMemoryMb(int mb) {
     gpu_memory_mb_.store(mb);
 }
@@ -499,6 +507,7 @@ std::string MetricsCollector::formatJson() const {
             const uint64_t minv = (m.min_latency_ms != std::numeric_limits<uint64_t>::max()) ? m.min_latency_ms : 0;
             nodes_json.push_back({
                 {"node_name", m.node_name},
+                {"type", m.node_type},
                 {"total_packets", m.total_packets},
                 {"dropped_packets", m.dropped_packets},
                 {"latency_ms", {

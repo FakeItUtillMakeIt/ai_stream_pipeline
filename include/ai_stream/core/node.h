@@ -52,6 +52,10 @@ public:
 
     // 设置节点名称（Pipeline 构建时设为配置中的节点 id）
     void setName(const std::string& name) { name_ = name; }
+
+    // 节点类型（来自配置中的 "type" 字段，如 "rtmp_sink"/"detection_infer"）
+    const std::string& getType() const { return type_; }
+    void setType(const std::string& type) { type_ = type; }
     
     // 添加下游节点 (一流多用的关键)
     // gpu_needed 默认取下游节点自身的能力；Pipeline 建链时会传入
@@ -116,6 +120,7 @@ protected:
     };
 
     std::string name_;
+    std::string type_;
     std::vector<DownstreamRef> downstreams_;
     std::weak_ptr<Pipeline> pipeline_;
     std::atomic<bool> running_{false};
