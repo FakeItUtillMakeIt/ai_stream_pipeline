@@ -1,48 +1,5 @@
-/* ===== 主题变量（明/暗） ===== */
-:root, .theme-light {
-  color-scheme: light;
-  --bg: #f5f6f8; --panel: #ffffff; --panel-2: #f4f6f8; --border: #e0e4e8;
-  --text: #222; --text-dim: #667; --muted: #999;
-  --topbar: #1f2733; --topbar-fg: #fff;
-  --btn-bg: #374151; --btn-fg: #fff; --btn-border: #4a5568;
-  --primary: #1e88ff; --danger: #d9534f;
-  --log-bg: #0f141a; --log-fg: #cfe3ff;
-  --info: #9aa4b2; --warn: #e0a800; --error: #ff5b5b;
-  --node-wait: #9e9e9e; --node-run: #2ecc71; --node-err: #e74c3c;
-}
-.theme-dark {
-  color-scheme: dark;
-  --bg: #12161c; --panel: #1a2029; --panel-2: #1f2733; --border: #2c3644;
-  --text: #dfe6ef; --text-dim: #9fb0c3; --muted: #6b7686;
-  --topbar: #0d1117; --topbar-fg: #e6edf3;
-  --btn-bg: #2b3543; --btn-fg: #e6edf3; --btn-border: #3a4658;
-  --primary: #2f9bff; --danger: #e0524e;
-  --log-bg: #0b0f14; --log-fg: #cfe3ff;
-  --info: #8b98a8; --warn: #f0c000; --error: #ff6b6b;
-  --node-wait: #7c8794; --node-run: #2ecc71; --node-err: #ff5252;
-}
+/* 视图样式（编辑器/实施台/告警/预览）。主题 token 与外壳组件在 styles/*.css。 */
 
-* { box-sizing: border-box; }
-html, body, #root { margin: 0; height: 100%; font-family: system-ui, "Segoe UI", sans-serif; color: var(--text); }
-body { background: var(--bg); }
-
-.app { display: flex; flex-direction: column; height: 100vh; background: var(--bg); color: var(--text); }
-
-.topbar { display: flex; align-items: center; gap: 6px; padding: 8px 10px; background: var(--topbar); color: var(--topbar-fg); flex-wrap: wrap; }
-.topbar .title { font-weight: 700; margin-right: 8px; }
-.topbar .spacer { flex: 1; }
-.topbar .pid, .topbar .cfg { padding: 5px 8px; border-radius: 5px; border: 1px solid #3a4657; background: #2b3542; color: var(--topbar-fg); font-size: 12px; }
-.topbar .pid { width: 150px; } .topbar .cfg { width: 140px; }
-.dirty-flag { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: #24303e; color: #cfe3ff; white-space: nowrap; }
-
-.btn { padding: 5px 10px; border: 1px solid var(--btn-border); background: var(--btn-bg); color: var(--btn-fg); border-radius: 5px; cursor: pointer; font-size: 12px; }
-.btn:hover { filter: brightness(1.15); }
-.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
-.btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
-.btn.tiny { padding: 2px 7px; font-size: 11px; }
-.btn.active { outline: 2px solid var(--primary); }
-
-.main { flex: 1; display: flex; min-height: 0; }
 
 /* ===== 左侧节点库：可折叠分组 ===== */
 .palette { width: 160px; overflow-y: auto; background: var(--panel-2); border-right: 1px solid var(--border); padding: 8px; }
@@ -172,31 +129,9 @@ body { background: var(--bg); }
 .chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-dim); cursor: pointer; user-select: none; }
 .chk input { cursor: pointer; }
 
-/* ===== 编辑器顶栏分组 ===== */
-.topbar .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; }
-.topbar .brand .logo { width: 18px; height: 18px; border-radius: 5px; background: linear-gradient(135deg, #4c8dff, #7ee2a0); }
-.topbar .sep { width: 1px; height: 22px; background: var(--border); margin: 0 2px; }
-.topbar .group { display: flex; align-items: center; gap: 6px; }
-.topbar .glabel { font-size: 11px; color: #8b98a8; margin-right: 2px; letter-spacing: .3px; }
-.topbar .btn { display: inline-flex; align-items: center; gap: 5px; }
-.topbar .btn .ic { font-size: 13px; line-height: 1; }
-.topbar .btn.ok { color: #7ee2a0; border-color: #2f5d38; }
-.topbar .btn.ok:hover { background: rgba(63,185,80,.1); }
-.topbar .btn.warn { color: #e8c46a; border-color: #6a5a2a; }
-.topbar .btn.warn:hover { background: rgba(210,153,34,.1); }
-.topbar .btn.ghost { background: transparent; }
+/* ===== 编辑器顶栏分组（外壳样式在 shell.css，此处仅补充编辑器特有部分） ===== */
 .topbar .btn.icon { padding: 6px 9px; }
-.topbar .pill { font-size: 11px; padding: 2px 8px; border-radius: 20px; border: 1px solid #3a4657; color: #c7d2de; }
-.topbar .pill.dirty { color: #e8c46a; border-color: #6a5a2a; background: rgba(210,153,34,.1); }
-.topbar .pill.saved { color: #7ee2a0; border-color: #2f5d38; background: rgba(63,185,80,.1); }
-.topbar .seg { display: inline-flex; background: #2b3542; border: 1px solid #3a4657; border-radius: 8px; padding: 2px; }
-.topbar .seg button { border: none; background: transparent; color: #c7d2de; padding: 5px 11px; border-radius: 6px; font-size: 12px; cursor: pointer; }
-.topbar .seg button.on { background: var(--primary); color: #fff; }
-.topbar .switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #c7d2de; cursor: pointer; user-select: none; }
-.topbar .switch .track { width: 30px; height: 17px; border-radius: 20px; background: #3a3f4a; position: relative; transition: .15s; }
-.topbar .switch .track::after { content: ""; position: absolute; width: 13px; height: 13px; border-radius: 50%; background: #fff; top: 2px; left: 2px; transition: .15s; }
-.topbar .switch.on .track { background: var(--primary); }
-.topbar .switch.on .track::after { left: 15px; }
+
 
 /* 证据列表 */
 .ev-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
@@ -218,9 +153,7 @@ body { background: var(--bg); }
 .ev-act { color: var(--primary); font-size: 12px; white-space: nowrap; }
 .ev-media { display: block; width: 100%; max-height: 48vh; background: #000; margin: 0; border-top: 1px solid var(--border); }
 
-/* ===== 通用小按钮 ===== */
-.btn.sm { padding: 3px 9px; font-size: 12px; }
-.btn.ghost { background: transparent; }
+/* 通用小按钮样式已并入 styles/shell.css */
 
 /* ===== 实施控制台（卡片式） ===== */
 .impl { display: flex; flex-direction: column; width: 100%; height: 100vh; color: var(--text); }
@@ -309,21 +242,7 @@ body { background: var(--bg); }
 .impl-cfg { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: var(--panel-2); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .impl-cfg .cfg { background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 5px; padding: 5px 8px; font-size: 12px; width: 220px; }
 
-/* ===== 登录页 ===== */
-.login-splash { display: flex; align-items: center; justify-content: center; height: 100vh; color: var(--muted); }
-.login-wrap { display: flex; align-items: center; justify-content: center; height: 100vh; width: 100%; background: radial-gradient(1200px 600px at 50% -10%, #1a2233, var(--bg)); }
-.login-card { width: 360px; max-width: 92vw; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 22px 22px 18px; box-shadow: 0 20px 60px rgba(0,0,0,.45); }
-.login-brand { font-size: 18px; font-weight: 700; text-align: center; margin-bottom: 16px; }
-.login-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
-.login-tab { flex: 1; padding: 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2); color: var(--dim); cursor: pointer; font-size: 13px; }
-.login-tab.on { border-color: #3a5a8c; color: #cfe0ff; background: rgba(76,141,255,.12); }
-.login-desc { font-size: 12px; color: var(--muted); margin-bottom: 14px; min-height: 32px; }
-.login-field { margin-bottom: 12px; }
-.login-field label { display: block; font-size: 12px; color: var(--dim); margin-bottom: 5px; }
-.login-field input { width: 100%; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
-.login-err { font-size: 12px; color: var(--danger); background: rgba(248,81,73,.1); border: 1px solid var(--danger); border-radius: 6px; padding: 7px 9px; margin-bottom: 10px; }
-.login-btn { width: 100%; padding: 9px; font-size: 14px; margin-top: 4px; }
-.login-foot { font-size: 11px; color: var(--muted); text-align: center; margin-top: 12px; }
+/* ===== 登录页样式已迁至 styles/login.css ===== */
 .impl-mask { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 9; }
 .impl-drawer { position: fixed; top: 0; right: 0; width: 440px; max-width: 92vw; height: 100%; background: var(--panel); border-left: 1px solid var(--border); box-shadow: -10px 0 40px rgba(0,0,0,.5); z-index: 10; display: flex; flex-direction: column; }
 .impl-dh { display: flex; align-items: center; padding: 14px 16px; border-bottom: 1px solid var(--border); }
@@ -600,16 +519,8 @@ body { background: var(--bg); }
   .pv-kv span { min-width: 0; }
 }
 
-/* 浅色主题下提高状态色对比度 */
-.theme-light .pv-state-badge.running { color: #1a7f37; border-color: #9bd9b0; background: rgba(46,204,113,.12); }
-.theme-light .pv-live-status.playing { color: #1a7f37; }
-.theme-light .pv-copy-hint { color: #1a7f37; }
-.theme-light .pv-status-dot.running { box-shadow: 0 0 0 3px rgba(46,204,113,.14); }
-.theme-light .ev-kind { color: #e6edf3; }
+/* 明色主题已删除；按钮态样式统一在 styles/shell.css */
 
-.btn:disabled { opacity: .55; cursor: not-allowed; filter: none; }
-
-a.btn { text-decoration: none; }
 
 .ev-sk-media { height: auto; aspect-ratio: 16 / 9; }
 
@@ -713,19 +624,6 @@ a.btn { text-decoration: none; }
 .al-new { padding: 3px 9px; border: 1px solid #6a5a2a; border-radius: 20px; background: rgba(210,153,34,.12); color: #e8c46a; font-size: 11px; cursor: pointer; }
 .al-new:hover { border-color: var(--warn); }
 
-/* ===== 全局导航 + 健康条 P1 ===== */
-.gnav { display: flex; align-items: center; gap: 10px; flex: none; flex-wrap: wrap; padding: 6px 12px; background: #0b1016; color: #e6edf3; border-bottom: 1px solid var(--border); }
-.gnav .spacer { flex: 1; }
-.gnav-brand { font-size: 13px; font-weight: 700; letter-spacing: .02em; }
-.gnav-tabs { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid #2c3644; border-radius: 8px; background: #151c26; }
-.gnav-tabs button { padding: 4px 10px; border: 0; border-radius: 6px; background: transparent; color: #9fb0c3; font-size: 12px; cursor: pointer; }
-.gnav-tabs button:hover { color: #e6edf3; }
-.gnav-tabs button.on { background: var(--primary); color: #fff; }
-.gnav-health { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.gnav-pill { display: inline-flex; align-items: center; gap: 4px; color: #9fb0c3; font-size: 11px; }
-.gnav-pill i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
-.gnav-pill.ok i { background: #3fb950; box-shadow: 0 0 0 2px rgba(63,185,80,.12); }
-.gnav-pill.bad i { background: #f85149; }
-.gnav-metric { color: #9fb0c3; font-size: 11px; white-space: nowrap; }
-.gnav-role { padding: 2px 8px; border: 1px solid #3a5a8c; border-radius: 20px; color: #9cc2ff; font-size: 11px; }
+/* ===== 全局导航样式已迁至 styles/shell.css ===== */
+
 .app > .preview, .app > .impl, .app > .alerts { height: auto; flex: 1; min-height: 0; }

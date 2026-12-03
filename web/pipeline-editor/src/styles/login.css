@@ -1,0 +1,78 @@
+/* ===== 登录页（大屏语言：居中面板 + 辉光边框） ===== */
+.login-splash {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100vh;
+  color: var(--muted);
+  letter-spacing: .1em;
+}
+.login-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100vh;
+  width: 100%;
+}
+.login-card {
+  width: 380px;
+  max-width: 92vw;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  padding: 26px 26px 20px;
+  box-shadow: inset 0 1px 0 rgba(91, 187, 255, .18), 0 0 40px rgba(21, 88, 150, .35), 0 20px 60px rgba(0, 0, 0, .5);
+}
+.login-brand {
+  font-size: 19px;
+  font-weight: 700;
+  text-align: center;
+  letter-spacing: .12em;
+  color: #e8f6ff;
+  text-shadow: 0 0 18px rgba(39, 214, 255, .45);
+  margin-bottom: 4px;
+}
+.login-brand::after {
+  content: '';
+  display: block;
+  width: 120px;
+  height: 1px;
+  margin: 12px auto 14px;
+  background: linear-gradient(90deg, transparent, var(--cyan), transparent);
+}
+.login-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+.login-tab {
+  flex: 1;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+}
+.login-tab.on { border-color: var(--cyan); color: var(--cyan); background: rgba(39, 214, 255, .1); }
+.login-desc { font-size: 12px; color: var(--muted); margin-bottom: 14px; min-height: 32px; line-height: 1.6; }
+.login-field { margin-bottom: 12px; }
+.login-field label { display: block; font-size: 12px; color: var(--text-dim); margin-bottom: 5px; letter-spacing: .04em; }
+.login-field input {
+  width: 100%;
+  background: rgba(4, 15, 30, .7);
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+.login-field input:focus { outline: none; border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(39, 214, 255, .15); }
+.login-err {
+  font-size: 12px;
+  color: #ff9daa;
+  background: rgba(255, 83, 100, .1);
+  border: 1px solid rgba(255, 83, 100, .45);
+  border-radius: 6px;
+  padding: 7px 9px;
+  margin-bottom: 10px;
+}
+.login-btn { width: 100%; padding: 9px; font-size: 14px; margin-top: 4px; letter-spacing: .3em; }
+.login-foot { font-size: 11px; color: var(--muted); text-align: center; margin-top: 12px; line-height: 1.6; }

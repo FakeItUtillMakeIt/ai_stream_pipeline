@@ -87,7 +87,6 @@ function Editor() {
   const [logOpen, setLogOpen] = useState(true);
   const logRef = useRef<HTMLDivElement>(null);
 
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => load('editorTheme', 'dark'));
   const [status, setStatus] = useState<Status>('waiting');
   const [view, setView] = useState<ViewName>(viewFromHash);
   const [previewId, setPreviewId] = useState('');
@@ -106,7 +105,6 @@ function Editor() {
   const rf = useReactFlow();
 
   useEffect(() => { localStorage.setItem('apiSettings', JSON.stringify(settings)); }, [settings]);
-  useEffect(() => { localStorage.setItem('editorTheme', JSON.stringify(theme)); }, [theme]);
   useEffect(() => { localStorage.setItem('editorStore', JSON.stringify(store)); }, [store]);
   useEffect(() => { localStorage.setItem('editorSavedSig', JSON.stringify(savedSig)); }, [savedSig]);
   useEffect(() => { localStorage.setItem('editorOverwrite', JSON.stringify(overwrite)); }, [overwrite]);
@@ -512,9 +510,9 @@ function Editor() {
   const shownLog = log.filter((l) => levels[l.level]);
 
   // 登录 gate：未校验完不渲染任何业务界面；服务启用鉴权且未登录 → 登录页
-  if (!checked) return <div className={`app theme-${theme}`}><div className="login-splash">正在校验登录状态…</div></div>;
+  if (!checked) return <div className="app"><div className="login-splash">正在校验登录状态…</div></div>;
   if (authEnabled && role !== 'dev' && role !== 'impl')
-    return <div className={`app theme-${theme}`}><LoginView settings={settings} setSettings={setSettings} /></div>;
+    return <div className="app"><LoginView settings={settings} setSettings={setSettings} /></div>;
 
   if (view === 'wall') {
     return <WallView settings={settings} onBack={() => { setView('impl'); refreshStatus(); }} />;
@@ -522,7 +520,7 @@ function Editor() {
 
   if (view === 'impl') {
     return (
-      <div className={`app theme-${theme}`}>
+      <div className="app">
         <GlobalNav settings={settings} view="impl" role={role} onNavigate={navigate} />
         <ImplConsole settings={settings} setSettings={setSettings} role={role}
           onOpenPreview={(id, tab) => { setPreviewId(id); setPreviewTab(tab || 'preview'); setPreviewFrom('impl'); setView('preview'); }}
@@ -534,7 +532,7 @@ function Editor() {
 
   if (view === 'alerts') {
     return (
-      <div className={`app theme-${theme}`}>
+      <div className="app">
         <GlobalNav settings={settings} view="alerts" role={role} onNavigate={navigate} />
         <AlertsView settings={settings} initialPipeline={previewId}
           backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
@@ -545,7 +543,7 @@ function Editor() {
 
   if (view === 'preview') {
     return (
-      <div className={`app theme-${theme}`}>
+      <div className="app">
         <GlobalNav settings={settings} view="preview" role={role} onNavigate={navigate} />
         <PreviewView settings={settings} initialId={previewId} initialTab={previewTab}
           backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
@@ -555,7 +553,7 @@ function Editor() {
   }
 
   return (
-    <div className={`app theme-${theme}`}>
+    <div className="app">
       <GlobalNav settings={settings} view="editor" role={role} onNavigate={navigate} />
       <div className="topbar">
         <div className="brand"><span className="logo" />Pipeline Editor</div>
@@ -596,7 +594,6 @@ function Editor() {
         <div className="spacer" />
         <label className={'switch' + (overwrite ? ' on' : '')} onClick={() => setOverwrite(!overwrite)} title="已存在同 id 时先停止销毁再重建"><span className="track" />覆盖重建</label>
         <button className="btn ghost icon" onClick={() => syncFromServer()} title="同步服务器（拉运行态并导入外部新建管道）">⟳</button>
-        <button className="btn ghost icon" onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))} title="主题">{theme === 'dark' ? '☀' : '🌙'}</button>
         {authEnabled && <button className="btn ghost icon" onClick={() => setSettings({ ...settings, token: '' })} title="退出登录">⏻</button>}
       </div>
 
@@ -610,7 +607,7 @@ function Editor() {
             onNodeClick={(_, n) => { setSelectedId(n.id); setSelectedEdgeId(null); }}
             onEdgeClick={(_, e) => { setSelectedEdgeId(e.id); setSelectedId(null); }}
             onPaneClick={() => { setSelectedEdgeId(null); setSelectedId(null); }}
-            nodeTypes={nodeTypes} colorMode={theme}
+            nodeTypes={nodeTypes} colorMode="dark"
             proOptions={{ hideAttribution: true }}
             deleteKeyCode={['Delete', 'Backspace']} fitView
           >
