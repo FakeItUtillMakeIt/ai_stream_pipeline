@@ -101,7 +101,7 @@ bool EncodedPacketMuxer::open(const std::string& url, const std::string& format,
     }
 
     header_written_ = true;
-    LOG_INFO_FMT("[EncodedPacketMuxer] Opened {} ({}x{}, {} packets base {}/{})",
+    LOG_INFO_FMT("[EncodedPacketMuxer] Opened {} ({}x{}, base {}/{})",
                  url, first.width, first.height,
                  first.time_base_num, first.time_base_den);
     return true;
