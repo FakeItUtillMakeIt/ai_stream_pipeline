@@ -38,7 +38,8 @@ InferenceScheduler& InferenceScheduler::instance() {
 void InferenceScheduler::registerNode(const std::string& pipeline_id,
                                       const std::string& node_id,
                                       int min_fps, int max_fps, int priority,
-                                      bool batched, const std::string& worker_key) {
+                                      bool batched, const std::string& worker_key,
+                                      const std::string& role) {
     std::lock_guard<std::mutex> lock(mutex_);
     NodeKey key{pipeline_id, node_id};
     auto& st = nodes_[key];
@@ -47,6 +48,11 @@ void InferenceScheduler::registerNode(const std::string& pipeline_id,
     st.priority = std::clamp(priority, 0, 2);
     st.batched = batched;
     st.worker_key = worker_key;
+    if (role == "analyze" || role == "record" || role == "stream") {
+        st.role = role;
+    } else {
+        st.role = "stream";
+    }
     st.registered_ms = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
     // batched 节点在首个 tick 之前没有 worker 容量数据。若此时 target=0，
     // 多路会同时按源帧率满速提交，瞬间把共享 worker 队列和显存打满，
@@ -163,6 +169,12 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
 
     std::unordered_map<std::string, int> nodes_per_pipeline;
     std::unordered_map<std::string, int> batched_clients;
+    struct WorkerRoleCount {
+        int video = 0;
+        int analyze = 0;
+        double video_floor = 0.0;
+    };
+    std::unordered_map<std::string, WorkerRoleCount> worker_roles;
     for (const auto& [key, st] : nodes_) {
         // batched 节点由共享 worker 限流，不参与非 batched 的公平分配；
         // 统计时排除它们，避免抬高 pipeline/sibling 分母拉低其他节点。
@@ -170,6 +182,13 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
             nodes_per_pipeline[key.pipeline]++;
         } else {
             batched_clients[st.worker_key]++;
+            auto& roles = worker_roles[st.worker_key];
+            if (st.role == "analyze") {
+                roles.analyze++;
+            } else {
+                roles.video++;
+                roles.video_floor += st.min_fps;
+            }
         }
     }
     const int pipeline_count = static_cast<int>(nodes_per_pipeline.size());
@@ -204,16 +223,42 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
             const int clients = has_capacity
                 ? capacity_it->second.active_clients
                 : std::max(1, batched_clients[st.worker_key]);
+            const auto& roles = worker_roles[st.worker_key];
+            const bool mixed_roles = roles.video > 0 && roles.analyze > 0;
+            const bool warming = warmup_ms > 0 && st.registered_ms > 0 &&
+                now_ms >= st.registered_ms &&
+                now_ms - st.registered_ms < warmup_ms;
+
             if (has_capacity) {
-                if (st.max_fps > 0) {
-                    const double fair_share =
-                        capacity_it->second.capacity_fps / clients * 0.9;
-                    desired = std::min(static_cast<double>(st.max_fps), fair_share);
-                } else if (clients > 4) {
-                    // 1~4 路保持满帧推理；5 路以上才按实际容量降采样。
-                    desired = capacity_it->second.capacity_fps / clients * 0.9;
+                const double budget = capacity_it->second.capacity_fps * 0.9;
+                if (!mixed_roles) {
+                    // 单一角色：保持原有行为，避免回归。
+                    if (st.max_fps > 0) {
+                        desired = std::min(static_cast<double>(st.max_fps),
+                                           budget / clients);
+                    } else if (clients > 4) {
+                        desired = budget / clients;
+                    } else {
+                        desired = 0.0;
+                    }
+                } else if (budget <= roles.video_floor) {
+                    // 容量连视频路保底都不够：分析路先停（0.01 ≈ 暂停，
+                    // 不能用 0，0 在 scheduler 里表示“不限制”），视频路按比例降。
+                    if (st.role == "analyze") {
+                        desired = 0.01;
+                    } else {
+                        desired = std::max(0.5, budget / std::max(1, roles.video));
+                    }
+                } else if (st.role == "analyze") {
+                    // 视频保底先扣掉，剩余容量给纯分析路。
+                    desired = (budget - roles.video_floor) /
+                              std::max(1, roles.analyze);
                 } else {
-                    desired = 0.0;
+                    // 推流/录像路的 AI 只拿保底；视频本身不依赖 AI。
+                    desired = static_cast<double>(st.min_fps);
+                }
+                if (st.max_fps > 0 && desired > 0.0) {
+                    desired = std::min(desired, static_cast<double>(st.max_fps));
                 }
             } else if (st.max_fps > 0) {
                 desired = st.max_fps;
@@ -223,14 +268,25 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
                 desired = 0.0;
             }
 
-            const bool warming = warmup_ms > 0 && st.registered_ms > 0 &&
-                now_ms >= st.registered_ms &&
-                now_ms - st.registered_ms < warmup_ms;
             const int effective_min = warming
                 ? std::min(2, std::max(1, st.min_fps))
                 : std::max(1, st.min_fps);
             if (desired > 0.0) {
-                desired = clampFps(desired, effective_min, st.max_fps);
+                if (mixed_roles) {
+                    // 混合角色下允许分析路/容量不足的视频路低于单节点
+                    // min_fps，否则硬下限会超发总预算。
+                    desired = (st.role == "analyze")
+                        ? std::max(0.01, desired)
+                        : std::max(0.5, desired);
+                    if (warming && st.role != "analyze") {
+                        desired = std::min(desired, static_cast<double>(effective_min));
+                    }
+                    if (st.max_fps > 0) {
+                        desired = std::min(desired, static_cast<double>(st.max_fps));
+                    }
+                } else {
+                    desired = clampFps(desired, effective_min, st.max_fps);
+                }
             }
             st.target_fps = desired;
             continue;
@@ -325,6 +381,7 @@ nlohmann::json InferenceScheduler::snapshot() const {
             {"min_fps", st.min_fps},
             {"max_fps", st.max_fps},
             {"priority", st.priority},
+            {"role", st.role},
             {"batched", st.batched},
             {"target_fps", st.target_fps},
             {"actual_fps", st.measured_fps},

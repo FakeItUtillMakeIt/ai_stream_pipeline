@@ -224,6 +224,44 @@ TEST_F(InferenceSchedulerTest, BatchedCapacityKeepsSmallDeploymentsFullAndShares
     EXPECT_DOUBLE_EQ(explicit_node.value("target_fps", -1.0), 10.0);
 }
 
+TEST_F(InferenceSchedulerTest, BatchedMixedRolesReserveVideoFloor) {
+    // 8 路推流保底 4 FPS，8 路纯分析吃剩余容量。
+    for (int i = 0; i < 8; ++i) {
+        scheduler().registerNode("video" + std::to_string(i), "infer", 4, 0, 1,
+                                 true, "workerMixed", "stream");
+        scheduler().registerNode("analyze" + std::to_string(i), "infer", 1, 0, 1,
+                                 true, "workerMixed", "analyze");
+    }
+    scheduler().setBatchedCapacity("workerMixed", 100.0, 16);
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+
+    for (int i = 0; i < 8; ++i) {
+        auto video = findNode(scheduler().snapshot(), "video" + std::to_string(i), "infer");
+        auto analyze = findNode(scheduler().snapshot(), "analyze" + std::to_string(i), "infer");
+        EXPECT_DOUBLE_EQ(video.value("target_fps", -1.0), 4.0);
+        EXPECT_DOUBLE_EQ(analyze.value("target_fps", -1.0), 7.25);
+    }
+}
+
+TEST_F(InferenceSchedulerTest, BatchedMixedRolesPauseAnalysisWhenVideoFloorWins) {
+    for (int i = 0; i < 8; ++i) {
+        scheduler().registerNode("videoLow" + std::to_string(i), "infer", 4, 0, 1,
+                                 true, "workerLow", "stream");
+    }
+    for (int i = 0; i < 4; ++i) {
+        scheduler().registerNode("analyzeLow" + std::to_string(i), "infer", 1, 0, 1,
+                                 true, "workerLow", "analyze");
+    }
+    scheduler().setBatchedCapacity("workerLow", 20.0, 12);
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+
+    auto video = findNode(scheduler().snapshot(), "videoLow0", "infer");
+    auto analyze = findNode(scheduler().snapshot(), "analyzeLow0", "infer");
+    EXPECT_DOUBLE_EQ(video.value("target_fps", -1.0), 2.25);
+    EXPECT_LE(analyze.value("target_fps", -1.0), 0.02);
+    EXPECT_GT(analyze.value("target_fps", -1.0), 0.0);
+}
+
 TEST_F(InferenceSchedulerTest, GatingFollowsTargetFps) {
     scheduler().registerNode("p1", "infer", 2, 10, 1);
     scheduler().tick(1000, 100, 8000, 92, 100, 16);

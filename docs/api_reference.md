@@ -383,6 +383,41 @@ relation 节点额外做了两项保护：
 
 `gpu_util_percent=-1` 表示当前平台不可读。Jetson 走 sysfs，x86 优先动态加载 NVML，不依赖硬链接。
 
+### 角色化推理调度
+
+`detector_config.inference` 增加 `role`：
+
+```json
+{
+  "detector_config": {
+    "inference": {
+      "enabled": true,
+      "role": "stream",
+      "min_fps": 4,
+      "priority": 1
+    }
+  }
+}
+```
+
+- `stream` / `record`：视频/证据关键路，AI 先拿 `min_fps` 保底；
+- `analyze`：只做分析的纯 AI 路，使用视频路保底后的剩余容量；
+- 缺省 `role="stream"`，旧图行为不变；
+- 所有角色仍共享同一个模型/worker，不额外加载模型。
+
+混合角色时，scheduler 按 worker 计算：
+
+```text
+budget = capacity * 0.9
+video_floor = Σ(stream/record.min_fps)
+analyze_target = (budget - video_floor) / analyze_clients
+video_target = min_fps
+```
+
+容量连 `video_floor` 都不够时，`analyze` 降到 `0.01 FPS`（近似暂停，不能用
+`0`，因为 `0` 在 scheduler 表示“不限制”），视频路按 `budget/video_clients`
+比例降。sink 视频 FPS 不受 AI 降级影响，因为双平面已经解耦。
+
 ### 推理调度相关环境变量
 
 | 变量 | 默认 | 说明 |

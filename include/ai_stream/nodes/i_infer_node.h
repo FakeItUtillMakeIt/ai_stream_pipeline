@@ -154,6 +154,7 @@ public:
             const int max_fps = sched->value("max_fps", 0);
             const int priority = sched->value("priority", 1);
             setInferenceBudget(enabled, min_fps, max_fps, priority);
+            setInferenceRole(sched->value("role", std::string("stream")));
         }
         return true;
     }
@@ -161,6 +162,9 @@ public:
     // 可选：参与全局推理预算调度。默认不影响未接入调度的推理节点。
     virtual void setInferenceBudget(bool /*enabled*/, int /*min_fps*/,
                                     int /*max_fps*/, int /*priority*/) {}
+
+    // 调度角色：stream / record / analyze。
+    virtual void setInferenceRole(const std::string& /*role*/) {}
 
     // 子类可覆盖以处理额外参数（如 cuda_graph）
     virtual void setExtraParam(const std::string& key, const nlohmann::json& value) {

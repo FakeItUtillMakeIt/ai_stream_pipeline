@@ -424,6 +424,41 @@ TEST_F(DetectionSchedulerTest, BatchedClientSubmitsSingleFramePerRequest) {
     collect->stop();
 }
 
+TEST_F(DetectionSchedulerTest, RegistersConfiguredInferenceRole) {
+    auto fake = std::make_shared<SharedBatchWorker>("fake_role", 8, 1,
+        [&](const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+            return echoInference(frames);
+        });
+    auto infer = std::make_shared<DetectionInferNode>();
+    nlohmann::json params = {
+        {"queue", {{"capacity", 64}}},
+        {"detector_config", {
+            {"batch_size", 1},
+            {"batch_inference", true},
+            {"inference", {
+                {"enabled", true},
+                {"role", "analyze"},
+                {"min_fps", 1}
+            }}
+        }}
+    };
+    infer->setName("infer_role");
+    ASSERT_TRUE(infer->configure("infer_role", params));
+    infer->setBatchWorkerForTest(fake);
+    ASSERT_TRUE(infer->start());
+
+    auto snap = core::InferenceScheduler::instance().snapshot();
+    bool found = false;
+    for (const auto& n : snap["nodes"]) {
+        if (n.value("pipeline", "") == "" && n.value("node", "") == "infer_role") {
+            EXPECT_EQ(n.value("role", ""), "analyze");
+            found = true;
+        }
+    }
+    EXPECT_TRUE(found);
+    infer->stop();
+}
+
 TEST_F(DetectionSchedulerTest, SamplerDecisionOverridesSchedulerPerFrame) {
     std::mutex mu;
     std::vector<int64_t> submitted;

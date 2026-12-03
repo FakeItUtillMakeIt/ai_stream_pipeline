@@ -22,7 +22,8 @@ public:
     // 未配置 max_fps 时不限速，配置了则直接使用该显式上限。
     void registerNode(const std::string& pipeline_id, const std::string& node_id,
                       int min_fps, int max_fps, int priority, bool batched = false,
-                      const std::string& worker_key = {});
+                      const std::string& worker_key = {},
+                      const std::string& role = "stream");
     void unregisterNode(const std::string& pipeline_id, const std::string& node_id);
 
     // 共享批处理 worker 上报：可用推理吞吐和当前活跃客户端数。
@@ -75,6 +76,7 @@ private:
         int priority = 1;
         bool batched = false;
         std::string worker_key;
+        std::string role = "stream";   // stream/record/analyze
         int64_t registered_ms = 0;
         double target_fps = 0.0;      // 0 = 不限制（跟随输入帧率）
         double ewma_latency_ms = 0.0;

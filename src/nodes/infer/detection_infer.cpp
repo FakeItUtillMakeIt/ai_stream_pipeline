@@ -217,7 +217,8 @@ bool DetectionInferNode::onStartup() {
             scheduled_pipeline_id_, scheduled_node_id_,
             min_inference_fps_, max_inference_fps_, inference_priority_,
             batch_worker_ != nullptr,
-            batch_worker_ ? batch_worker_->label() : std::string());
+            batch_worker_ ? batch_worker_->label() : std::string(),
+            inference_role_);
         scheduler_registered_ = true;
     }
     LOG_INFO_FMT("[DetectionInfer] Started with max_batch={}, backend={}, cuda_graph={}, pinned_memory={}, batch_inference={}, schedule={}",

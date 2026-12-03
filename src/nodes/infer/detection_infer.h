@@ -133,6 +133,14 @@ public:
         inference_priority_ = std::max(0, std::min(2, priority));
     }
 
+    void setInferenceRole(const std::string& role) override {
+        if (role == "analyze" || role == "record" || role == "stream") {
+            inference_role_ = role;
+        } else {
+            inference_role_ = "stream";
+        }
+    }
+
     // 设置置信度阈值
     void setConfidenceThreshold(float thresh) override { confidence_threshold_ = thresh; }
 
@@ -311,6 +319,7 @@ private:
     int min_inference_fps_ = 2;
     int max_inference_fps_ = 0;   // 0 = 单路低负载不限制，多路/高负载自动降频
     int inference_priority_ = 1;
+    std::string inference_role_ = "stream";
     bool scheduler_registered_ = false;
     std::string scheduled_pipeline_id_;
     std::string scheduled_node_id_;
