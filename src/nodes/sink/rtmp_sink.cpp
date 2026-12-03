@@ -135,7 +135,10 @@ bool RTMPSinkNode::initEncoder(int width, int height) {
         });
     }
     const bool ok = encoder_->init(output_url_, "flv", w, h, bitrate_, encoder_name);
-    if (!ok && hardware_lease_) {
+    if (!ok) {
+        // 无条件归还：release 同时清租约与降级记录（幂等）。
+        // 降级 sink 没有租约，若只在 hardware_lease_ 时归还，
+        // fallback 记录会泄漏到下一次运行（误标“软编·降级”）。
         core::EncoderBudget::instance().release(pipelineId());
         hardware_lease_ = false;
     }
@@ -148,10 +151,10 @@ void RTMPSinkNode::closeEncoder() {
         encoder_->close();
         encoder_.reset();
     }
-    if (hardware_lease_) {
-        core::EncoderBudget::instance().release(pipelineId());
-        hardware_lease_ = false;
-    }
+    // 无条件归还预算：降级（libx264）sink 没有租约但有 fallback 记录，
+    // 停止时必须一并清除，否则大屏会挂着已停管线的“软编·降级”徽标。
+    core::EncoderBudget::instance().release(pipelineId());
+    hardware_lease_ = false;
 }
 
 REGISTER_NODE("rtmp_sink", RTMPSinkNode)
