@@ -12,7 +12,7 @@ await build({
 });
 
 const require = createRequire(import.meta.url);
-const { pickSinkFps, deriveEncoderBadge, mapMetrics } = require('/tmp/opencode/runtimeStats.test.cjs');
+const { pickSinkFps, deriveEncoderBadge, mapMetrics, wallEncoderBadge } = require('/tmp/opencode/runtimeStats.test.cjs');
 
 // --- pickSinkFps：只认 type==='rtmp_sink'；无 sink → undefined（“—”而非 0）
 assert.strictEqual(pickSinkFps([{ node_name: 'draw1', type: 'osd_draw', fps: 25 }, { node_name: 'sink1', type: 'rtmp_sink', fps: 24.7 }]), 24.7);
@@ -61,5 +61,12 @@ assert.strictEqual(st.pipelines.c.encoder, 'soft');
 // 空/坏输入不崩
 assert.deepStrictEqual(mapMetrics(null).pipelines, {});
 assert.deepStrictEqual(mapMetrics({}).inferNodes, []);
+
+// --- wallEncoderBadge：停止的管线不得显示编码徽标（metrics 条目在停止后仍残留）
+const rtHw = { mediaFps: 25, ai: [], encoder: 'hw', running: true };
+assert.strictEqual(wallEncoderBadge(true, rtHw), 'hw');
+assert.strictEqual(wallEncoderBadge(false, rtHw), undefined);   // stopped → 无徽标
+assert.strictEqual(wallEncoderBadge(true, undefined), 'unknown');
+assert.strictEqual(wallEncoderBadge(false, undefined), undefined);
 
 console.log('runtimeStats tests passed');

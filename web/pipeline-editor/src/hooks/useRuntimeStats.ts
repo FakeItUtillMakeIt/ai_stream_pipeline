@@ -71,6 +71,15 @@ export function deriveEncoderBadge(id: string, running: boolean, enc?: EncoderSt
   return 'soft';
 }
 
+/**
+ * 大屏单元格的编码徽标：停止的管线不显示（metrics 条目在停止后仍残留，
+ * 直接取 rt.encoder 会把已释放租约的管线误标“软编”）。
+ */
+export function wallEncoderBadge(running: boolean, rt?: PipelineRuntime): EncoderBadge | undefined {
+  if (!running) return undefined;
+  return rt?.encoder ?? 'unknown';
+}
+
 /** 纯函数：metrics JSON → 运行态结构（便于测试与复用） */
 export function mapMetrics(mt: any): RuntimeStats {
   const out: RuntimeStats = { pipelines: {}, inferNodes: [], batchWorkers: [] };

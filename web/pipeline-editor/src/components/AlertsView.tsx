@@ -11,11 +11,19 @@ interface AlertRec {
   event_clip?: string;   // evidence_recorder 回填的事件片段相对路径（旧记录可能没有）
 }
 
+// 片段不可播的文案：CWD 之外的目录（../ 相对路径）会被 alerts/file 403 拒绝，
+// 文件其实存在——指引去证据浏览器，而不是谎称“已清理”。
+export function clipMissingMessage(path: string): string {
+  return path.startsWith('..')
+    ? '片段目录不在服务运行目录内，请到证据浏览器查看'
+    : '片段已清理或不可达';
+}
+
 // 事件片段播放：告警详情内嵌；文件已被 retention 清理/不可达时显示占位，不报错弹窗。
 function EventClip({ settings, path }: { settings: ApiSettings; path: string }) {
   const [failed, setFailed] = useState(false);
   const url = api.alertFileUrl(settings, path);
-  if (failed) return <div className="al-clip-missing">片段已清理或不可达：{path.split('/').pop()}</div>;
+  if (failed) return <div className="al-clip-missing">{clipMissingMessage(path)}：{path.split('/').pop()}</div>;
   return (
     <div className="al-clip">
       <div className="al-clip-head">

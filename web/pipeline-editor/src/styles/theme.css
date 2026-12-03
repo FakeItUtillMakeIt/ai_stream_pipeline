@@ -35,6 +35,7 @@
   --warn: #ffc857;
   --danger: #ff5364;
   --err: var(--danger);
+  --error: var(--danger);
   --info: #9bcdf0;
 
   /* 日志与节点态 */

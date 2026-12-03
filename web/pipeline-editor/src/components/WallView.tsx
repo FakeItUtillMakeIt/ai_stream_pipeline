@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
-import { useRuntimeStats, InferNodeStat } from '../hooks/useRuntimeStats';
+import { useRuntimeStats, wallEncoderBadge, InferNodeStat } from '../hooks/useRuntimeStats';
 import { LivePlayer, MediaImg } from './Media';
 import './wall.css';
 
@@ -300,7 +300,7 @@ export default function WallView({ settings, onBack }: Props) {
                   <span className="wall-enc-note">不限模式（硬件编码会话未设上限）</span>
                 ) : encoder.fallback_pipelines.length ? (
                   encoder.fallback_pipelines.map((id) => (
-                    <span className="wall-enc-chip" key={id} title="NVENC 预算已满，降级软件编码">⬇ {id} · 软编降级</span>
+                    <span className="wall-enc-chip" key={id} title="硬件编码会话预算已满，降级软件编码">⬇ {id} · 软编降级</span>
                   ))
                 ) : (
                   <span className="wall-enc-note">无降级管线</span>
@@ -395,7 +395,7 @@ export default function WallView({ settings, onBack }: Props) {
                   const n = inferByPipeline[p.id];
                   const aiTarget = n ? n.targetFps : 0;
                   const aiActual = n ? n.actualFps : 0;
-                  const encBadge = rt?.encoder;
+                  const encBadge = wallEncoderBadge(p.running, rt);
                   return (
                     <div className="wall-cell-bottom">
                       <div className="wall-cell-enc">

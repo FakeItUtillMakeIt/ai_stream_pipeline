@@ -105,6 +105,11 @@ pipeline+名称+时间窗猜匹配不可靠（同类型告警密集、retention 
 - `/api/v1/alerts`、`/api/v1/alerts/recent` 记录透出 `event_clip`；
   播放走既有 `/api/v1/evidence/file`。
 - 无匹配记录（如告警未落库）→ 跳过回填，不报错。
+- **已知限制（v1）**：`output_dir` 位于服务器运行目录（CWD）之外时，
+  回填的相对路径以 `../` 开头，`/api/v1/alerts/file` 的 CWD 安全栏
+  会 403 拒绝——文件本身存在且可在证据浏览器播放。前端对此显示
+  「片段目录不在服务运行目录内，请到证据浏览器查看」而非「已清理」。
+  后续跟进：改经 `/api/v1/evidence/file`（dir_index+name）解析播放。
 
 ### 4.5 节点指标补 type 字段
 现状：`NodeMetrics` 只有 `node_name`（管线内节点 id，如 `sink1`），
