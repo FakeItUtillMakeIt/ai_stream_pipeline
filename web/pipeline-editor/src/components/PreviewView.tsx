@@ -14,6 +14,8 @@ interface EvFile {
   kind: string;
   size: number;
   mtime_ms?: number;
+  // 服务端目录用途分类（snapshot/video/event），旧后端可能缺省
+  category?: string;
 }
 
 interface EvidenceMeta {
@@ -251,6 +253,7 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
   const [filesUpdated, setFilesUpdated] = useState<number | null>(null);
   const [evQuery, setEvQuery] = useState('');
   const [evKind, setEvKind] = useState<EvidenceKind>('all');
+  const [evCat, setEvCat] = useState<'all' | 'event' | 'snapshot' | 'video'>('all');
   const [evRange, setEvRange] = useState<'all' | 'today' | '7d' | '30d'>('all');
   const [evChecked, setEvChecked] = useState<Record<string, boolean>>({});
   const [evBatchBusy, setEvBatchBusy] = useState(false);
@@ -440,6 +443,7 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
     setFilesUpdated(null);
     setEvQuery('');
     setEvKind('all');
+    setEvCat('all');
     setEvSelected(null);
     setFilesTotal(0);
     setFilesHasMore(false);
@@ -599,11 +603,12 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
       return { ...file, ...meta, ts, timeText, mediaKind, key: `${file.dir_index}/${file.name}` };
     }).filter((item) => {
       if (evKind !== 'all' && item.mediaKind !== evKind) return false;
+      if (evCat !== 'all' && (item.category || '') !== evCat) return false;
       if (cutoff > 0 && (!item.ts || item.ts < cutoff)) return false;
       if (!query) return true;
       return [item.name, item.typeLabel, item.timeText].some((text) => text.toLowerCase().includes(query));
     }).sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0) || b.name.localeCompare(a.name));
-  }, [files, evKind, evQuery, evRange]);
+  }, [files, evKind, evCat, evQuery, evRange]);
 
   const evCheckedItems = evidenceItems.filter((item) => evChecked[item.key]);
 
@@ -873,6 +878,17 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                 placeholder="搜索类型 / 文件名 / 时间"
                 aria-label="搜索证据"
               />
+              <div className="ev-filters" role="group" aria-label="证据来源分类">
+                {([['all', '全部来源'], ['event', '事件片段'], ['snapshot', '快照'], ['video', '录像']] as const).map(([cat, label]) => (
+                  <button
+                    key={cat}
+                    className={'ev-filter' + (evCat === cat ? ' on' : '')}
+                    onClick={() => setEvCat(cat)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
               <div className="ev-filters">
                 {(['all', 'image', 'video'] as const).map((kind) => (
                   <button
