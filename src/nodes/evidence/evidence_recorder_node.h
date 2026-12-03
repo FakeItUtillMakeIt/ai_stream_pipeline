@@ -74,7 +74,7 @@ private:
     std::string last_alert_id_;
     int64_t last_alert_detect_ms_ = 0;
     std::string current_path_;
-    std::vector<std::string> clip_uids_;
+    std::vector<std::pair<std::string, int64_t>> clip_uids_;  // uid + trigger_time_ts
 };
 
 } // namespace nodes

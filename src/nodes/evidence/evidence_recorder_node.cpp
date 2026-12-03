@@ -259,17 +259,20 @@ void EvidenceRecorderNode::onAlert(
     }
 
     if (triggered) {
-        // Clear clip_uids_ at the start of a new clip trigger
-        clip_uids_.clear();
-        
-        // Append alert records for each triggered event before starting/extending clip
+        // Append alert records for each triggered event
         const std::string pid = pipelineId();
+        const int64_t trigger_time_ts = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+        
+        if (!recording_.load()) {
+            clip_uids_.clear();  // Clear only when starting a NEW clip, not on extension
+        }
+        
         for (const auto* ev : triggered_events) {
             auto rec = buildAlertRecord(pid, *ev);
             std::string uid = rec.value("uid", "");
             core::AlertStore::instance().append(std::move(rec));
             if (!uid.empty()) {
-                clip_uids_.push_back(std::move(uid));
+                clip_uids_.push_back({uid, trigger_time_ts});
             }
         }
         
@@ -374,8 +377,8 @@ void EvidenceRecorderNode::finishClip() {
         std::string rel = std::filesystem::relative(current_path_,
                               std::filesystem::current_path(), ec).generic_string();
         if (!ec && !rel.empty()) {
-            for (const auto& uid : clip_uids_) {
-                nlohmann::json patch = {{"uid", uid}, {"event_clip", rel}};
+            for (const auto& [uid, trigger_ts] : clip_uids_) {
+                nlohmann::json patch = {{"uid", uid}, {"event_clip", rel}, {"ts", trigger_ts}};
                 core::AlertStore::instance().append(std::move(patch));
             }
         }

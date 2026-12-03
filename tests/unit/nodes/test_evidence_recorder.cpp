@@ -3,6 +3,7 @@
 #include "sink/rtmp_sink.h"
 #include "encoded_test_utils.h"
 #include "ai_stream/core/alert_store.h"
+#include "utils/time_util.h"
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 #include <filesystem>
@@ -521,6 +522,174 @@ TEST(EvidenceRecorder, ClipsLinkToAlertRecordByUid) {
             EXPECT_TRUE(item["pre_gate"].is_object());
             EXPECT_EQ(item["pre_gate"].value("triggered", false), true);
             EXPECT_EQ(item["pre_gate"].value("alert_name", ""), "person_intrusion");
+            break;
+        }
+    }
+    EXPECT_TRUE(found) << "Expected uid " << expected_uid << " not found";
+}
+
+TEST(EvidenceRecorder, MultipleAlertsInOneClipBothGetEventClip) {
+    auto dir = uniqueTestDir("evid_rec_multi");
+    auto state_dir = dir / "alert_state";
+    std::filesystem::create_directories(state_dir);
+    core::AlertStore::instance().init(state_dir.string());
+
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 80);
+    ASSERT_FALSE(packets.empty());
+
+    auto rec = makeRecorder(dir, 2.0);  // longer post-roll to keep clip open
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    // Alert A triggers clip
+    auto make_alert_a = []() {
+        auto pkt = std::make_shared<core::InferenceResultPacket>();
+        pkt->timestamp_ms = 3000;
+        rules::AlertResult ar;
+        ar.rule_name = "rule_a";
+        ar.rule_status = rules::RuleStatus::RULE_STATUS_OK;
+        ar.alert_type = rules::AlertType::PERSON_INTRUSION;
+        rules::AlertEvent ev;
+        ev.alert_id = "alert_a";
+        ev.alert_name = "person_intrusion";
+        ev.alert_type = rules::AlertType::PERSON_INTRUSION;
+        ev.detect_ms = 3000;
+        ev.status = rules::AlertStatus::ALERT_STATUS_OCCUR;
+        ev.description = "alert A";
+        ev.level = rules::AlertLevel::WARNING;
+        ar.alert_events.push_back(ev);
+        pkt->alert_result.push_back(ar);
+        return pkt;
+    };
+
+    // Alert B fires while clip is still recording (different alert_id)
+    auto make_alert_b = []() {
+        auto pkt = std::make_shared<core::InferenceResultPacket>();
+        pkt->timestamp_ms = 3500;
+        rules::AlertResult ar;
+        ar.rule_name = "rule_b";
+        ar.rule_status = rules::RuleStatus::RULE_STATUS_OK;
+        ar.alert_type = rules::AlertType::FIGHTING;
+        rules::AlertEvent ev;
+        ev.alert_id = "alert_b";
+        ev.alert_name = "fighting";
+        ev.alert_type = rules::AlertType::FIGHTING;
+        ev.detect_ms = 3500;
+        ev.status = rules::AlertStatus::ALERT_STATUS_OCCUR;
+        ev.description = "alert B";
+        ev.level = rules::AlertLevel::INFO;
+        ar.alert_events.push_back(ev);
+        pkt->alert_result.push_back(ar);
+        return pkt;
+    };
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(make_alert_a());  // triggers clip
+    pushUntil(rec, packets, i, 3500);
+    rec->pushData(make_alert_b());  // extends clip, should NOT clear A's uid
+    pushUntil(rec, packets, i, 5000);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+
+    rec->stop();
+    collect->stop();
+
+    // Query AlertStore - both A and B should have event_clip
+    int total = 0;
+    auto q = core::AlertStore::instance().query("", "", "", "", 0, 0, "", 100, 0, total);
+    
+    const std::string uid_a = core::AlertStore::makeUid("", "alert_a", static_cast<int>(rules::AlertType::PERSON_INTRUSION), 3000);
+    const std::string uid_b = core::AlertStore::makeUid("", "alert_b", static_cast<int>(rules::AlertType::FIGHTING), 3500);
+    
+    bool found_a = false, found_b = false;
+    for (const auto& item : q["items"]) {
+        std::string uid = item.value("uid", "");
+        if (uid == uid_a) {
+            found_a = true;
+            EXPECT_TRUE(item.contains("event_clip")) << "Alert A should have event_clip";
+            EXPECT_TRUE(item["event_clip"].is_string());
+            EXPECT_TRUE(item["event_clip"].get<std::string>().size() >= 4);
+        } else if (uid == uid_b) {
+            found_b = true;
+            EXPECT_TRUE(item.contains("event_clip")) << "Alert B should have event_clip";
+            EXPECT_TRUE(item["event_clip"].is_string());
+            EXPECT_TRUE(item["event_clip"].get<std::string>().size() >= 4);
+        }
+    }
+    EXPECT_TRUE(found_a) << "Alert A record not found";
+    EXPECT_TRUE(found_b) << "Alert B record not found";
+}
+
+TEST(EvidenceRecorder, BackfillPreservesTriggerTimeTs) {
+    auto dir = uniqueTestDir("evid_rec_ts");
+    auto state_dir = dir / "alert_state";
+    std::filesystem::create_directories(state_dir);
+    core::AlertStore::instance().init(state_dir.string());
+
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 60);
+    ASSERT_FALSE(packets.empty());
+
+    auto rec = makeRecorder(dir, 0.5);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    // Capture time before trigger
+    int64_t before_trigger = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+    
+    auto alert_pkt = std::make_shared<core::InferenceResultPacket>();
+    alert_pkt->timestamp_ms = 3000;
+    rules::AlertResult ar;
+    ar.rule_name = "test_rule";
+    ar.rule_status = rules::RuleStatus::RULE_STATUS_OK;
+    ar.alert_type = rules::AlertType::PERSON_INTRUSION;
+    rules::AlertEvent ev;
+    ev.alert_id = "ts_test";
+    ev.alert_name = "person_intrusion";
+    ev.alert_type = rules::AlertType::PERSON_INTRUSION;
+    ev.detect_ms = 3000;
+    ev.status = rules::AlertStatus::ALERT_STATUS_OCCUR;
+    ev.description = "ts test";
+    ev.level = rules::AlertLevel::WARNING;
+    ar.alert_events.push_back(ev);
+    alert_pkt->alert_result.push_back(ar);
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(alert_pkt);
+    
+    // Capture time after trigger (this is when ts should be recorded)
+    int64_t after_trigger = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+    
+    // Add some delay to ensure clip close time is different
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    
+    pushUntil(rec, packets, i, 4000);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+
+    rec->stop();
+    collect->stop();
+
+    // Query AlertStore
+    int total = 0;
+    auto q = core::AlertStore::instance().query("", "", "", "", 0, 0, "", 10, 0, total);
+    const std::string expected_uid = core::AlertStore::makeUid("", "ts_test", static_cast<int>(rules::AlertType::PERSON_INTRUSION), 3000);
+    
+    bool found = false;
+    for (const auto& item : q["items"]) {
+        if (item.value("uid", "") == expected_uid) {
+            found = true;
+            int64_t ts = item.value("ts", (int64_t)0);
+            // ts should be close to trigger time, not close time
+            EXPECT_GE(ts, before_trigger) << "ts should be >= time before trigger";
+            EXPECT_LE(ts, after_trigger + 100) << "ts should be close to trigger time, not close time";
             break;
         }
     }
