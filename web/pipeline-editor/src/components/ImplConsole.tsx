@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo, waitState } from '../api/client';
+import { useRuntimeStats, EncoderBadge } from '../hooks/useRuntimeStats';
 import { PipelineDoc, getPath, setPath, Overrides, TemplateDef, detectOverrides } from '../types';
 import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
 import { RULE_SCHEMA } from '../schema/ruleSchema';
@@ -150,6 +151,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   onOpenPreview: (id: string, tab?: 'preview' | 'evidence' | 'metrics') => void; onOpenAlerts: (id?: string) => void; onBackToDev: () => void;
 }) {
   const [insts, setInsts] = useState<Inst[]>([]);
+  const runtime = useRuntimeStats(settings);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState<Record<string, string>>({});
   const [edit, setEdit] = useState<null | EditState>(null);
@@ -505,6 +507,29 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                   {i.rules.length ? i.rules.map((r) => <span key={r.type} className="impl-chip on">{ruleLabel(r.type)}</span>) : <span className="impl-chip">—</span>}
                 </div></div>
                 <div className="impl-kv"><span className="impl-k">推流</span><span className={'impl-sw' + (i.push ? ' on' : '')}>{i.push ? '开' : '关'}</span></div>
+                {(() => {
+                  const running = i.info.state === 'running';
+                  const rt = runtime.pipelines[i.id];
+                  const roles = rt ? Array.from(new Set(rt.ai.map((n) => n.role || 'stream'))) : [];
+                  const target = rt && rt.ai.length ? Math.max(...rt.ai.map((n) => n.targetFps)) : 0;
+                  const actual = rt ? rt.ai.reduce((s, n) => s + n.actualFps, 0) / Math.max(1, rt.ai.length) : 0;
+                  const badge: EncoderBadge = running ? (rt?.encoder ?? 'unknown') : 'unknown';
+                  const encText = badge === 'hw' ? '硬编' : badge === 'soft-fallback' ? '软编·降级' : badge === 'soft' ? '软编' : '—';
+                  const encCls = badge === 'hw' ? ' cyan' : badge === 'soft-fallback' ? ' warn' : '';
+                  if (!running) {
+                    return <div className="impl-kv"><span className="impl-k">运行态</span><span className="impl-rt-off">未运行</span></div>;
+                  }
+                  return (
+                    <div className="impl-kv"><span className="impl-k">运行态</span>
+                      <div className="impl-runtime">
+                        {roles.map((r) => <span key={r} className="impl-role" title="调度角色">{r}</span>)}
+                        <span title="AI 面：目标 / 实际推理 FPS">{target > 0 ? `AI ${target.toFixed(1)}→${actual.toFixed(1)}` : `AI ∞→${actual.toFixed(1)}`} fps</span>
+                        <span title="媒体面：rtmp_sink 输出 FPS（无 sink 节点显示 —）">{rt?.mediaFps !== undefined ? `流 ${rt.mediaFps.toFixed(1)} fps` : '流 —'}</span>
+                        <span className={'impl-enc' + encCls} title="硬件编码预算状态">{encText}</span>
+                      </div>
+                    </div>
+                  );
+                })()}
                 <div className="impl-kv"><span className="impl-k">自检</span>
                   <div className="impl-dots">{i.scBusy ? <span className="impl-sub">探测中…</span> : sc.map((x, k) => <span key={k} className={'impl-m ' + x.level} title={x.label + '：' + x.detail} />)}</div>
                   <span className="impl-diag" onClick={() => setOpenDiag((o) => ({ ...o, [i.id]: !o[i.id] }))}>{openDiag[i.id] ? '详情 ▴' : '详情 ▾'}</span>
