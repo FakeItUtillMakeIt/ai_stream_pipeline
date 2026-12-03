@@ -194,11 +194,11 @@
 .wall-alarm-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .wall-alarm-thumb span { font-size: 9px; color: var(--muted); }
 .wall-alarm-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.wall-alarm-body b { font-size: 12px; font-weight: 500; color: #ff9daa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wall-alarm-body b { font-size: 12px; font-weight: 500; color: var(--danger-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wall-alarm-body span { font-size: 10px; color: #a6c8e4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wall-alarm-body em { font-size: 9px; color: var(--muted); font-style: normal; margin-top: auto; }
 .wall-sev { align-self: flex-start; font-size: 9px; padding: 1px 5px; border-radius: 2px; white-space: nowrap; }
-.wall-sev.p0 { color: #ff8f9a; background: rgba(255, 83, 100, .14); border: 1px solid rgba(255, 83, 100, .35); }
+.wall-sev.p0 { color: var(--danger-soft); background: rgba(255, 83, 100, .14); border: 1px solid rgba(255, 83, 100, .35); }
 .wall-sev.p1 { color: var(--warn); background: rgba(255, 200, 87, .1); border: 1px solid rgba(255, 200, 87, .28); }
 .wall-top3 { padding: 6px 10px 10px; }
 .wall-top3 + .wall-top3 { border-top: 1px dashed rgba(42, 154, 255, .16); }
@@ -209,7 +209,7 @@
 .wall-top3-bar { grid-column: 2 / 4; height: 2px; background: rgba(255, 255, 255, .06); margin-top: -2px; }
 .wall-top3-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--blue), var(--cyan)); }
 .wall-rank { width: 15px; height: 15px; display: inline-flex; align-items: center; justify-content: center; border-radius: 2px; font-size: 9px; background: rgba(42, 154, 255, .18); color: #9bcdf0; }
-.wall-rank.r1 { background: rgba(255, 83, 100, .25); color: #ff9daa; }
+.wall-rank.r1 { background: rgba(255, 83, 100, .25); color: var(--danger-soft); }
 .wall-rank.r2 { background: rgba(255, 200, 87, .22); color: var(--warn); }
 .wall-rank.r3 { background: rgba(46, 229, 138, .18); color: var(--ok); }
 

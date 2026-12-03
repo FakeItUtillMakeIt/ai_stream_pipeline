@@ -493,7 +493,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                 <div>
                   <div className="impl-name">{i.id}</div>
                   <div className="impl-tpl">child_intrusion_fighting_fusion</div>
-                  {i.info.last_error && <div style={{ color: '#ff7a86', fontSize: 10, marginTop: 2 }} title={i.info.last_error}>{i.info.last_error}</div>}
+                  {i.info.last_error && <div style={{ color: 'var(--danger-soft)', fontSize: 10, marginTop: 2 }} title={i.info.last_error}>{i.info.last_error}</div>}
                 </div>
                 <span className={'impl-st ' + i.info.state} title={i.info.last_error || ''}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span>
               </div>
@@ -587,7 +587,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                     <td><span className={'impl-st ' + i.info.state} title={i.info.last_error || ''}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span></td>
                     <td>
                       <div className="impl-name">{i.id}</div>
-                      {i.info.last_error && <div style={{ color: '#ff7a86', fontSize: 10, marginTop: 2 }} title={i.info.last_error}>{i.info.last_error}</div>}
+                      {i.info.last_error && <div style={{ color: 'var(--danger-soft)', fontSize: 10, marginTop: 2 }} title={i.info.last_error}>{i.info.last_error}</div>}
                     </td>
                     <td><span className="impl-url">{i.loading ? '载入中…' : (i.sourceUrl || '—')}</span></td>
                     <td><div className="impl-chips">{i.rules.length ? i.rules.map((r) => <span key={r.type} className="impl-chip on">{ruleLabel(r.type)}</span>) : <span className="impl-chip">—</span>}</div></td>
