@@ -30,6 +30,9 @@ export interface InferNodeStat {
 export interface PipelineRuntime {
   /** rtmp_sink 节点 FPS；无 sink 节点（纯分析管线）时为 undefined */
   mediaFps?: number;
+  /** 实际 AI 推理 FPS：推理节点 metrics 之和（调度器 actual_fps 是合批
+   *  worker 吞吐，跨路归因会虚高，不能当单路实际速率）；无推理节点 undefined */
+  aiFps?: number;
   /** 该管线全部受调度节点（检测/姿态/行为…）的调度状态 */
   ai: InferNodeStat[];
   /** 硬件编码徽标三态（未运行 → unknown） */
@@ -107,10 +110,15 @@ export function mapMetrics(mt: any): RuntimeStats {
   out.batchWorkers = Array.isArray(infer.batch_workers) ? infer.batch_workers : [];
 
   const pipes = mt.pipelines && typeof mt.pipelines === 'object' ? mt.pipelines : {};
+  const INFER_TYPES = new Set(['detection_infer', 'pose_infer', 'action_recognition_videomae', 'relation_recognition']);
   for (const [id, list] of Object.entries(pipes)) {
     const ai = nodes.filter((n) => n.pipeline === id);
+    const inferFps = (Array.isArray(list) ? list : [])
+      .filter((n: any) => n && INFER_TYPES.has(n.type))
+      .map((n: any) => num(n.fps));
     out.pipelines[id] = {
       mediaFps: pickSinkFps(list as any[]),
+      aiFps: inferFps.length ? inferFps.reduce((a: number, b: number) => a + b, 0) : undefined,
       ai,
       encoder: deriveEncoderBadge(id, true, out.encoder),
       running: true,

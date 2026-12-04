@@ -394,7 +394,7 @@ export default function WallView({ settings, onBack }: Props) {
                   const media = rt?.mediaFps;
                   const n = inferByPipeline[p.id];
                   const aiTarget = n ? n.targetFps : 0;
-                  const aiActual = n ? n.actualFps : 0;
+                  const aiActual = rt?.aiFps ?? 0;   // 节点实际处理速率（调度器 actual 是合批吞吐，虚高）
                   const encBadge = wallEncoderBadge(p.running, rt);
                   return (
                     <div className="wall-cell-bottom">
@@ -403,7 +403,7 @@ export default function WallView({ settings, onBack }: Props) {
                         {encBadge === 'hw' && <em className="ok">硬编</em>}
                         {encBadge === 'soft-fallback' && <em className="warn">软编·降级</em>}
                         {encBadge === 'soft' && <em>软编</em>}
-                        {n && <span className="dim"> · 推理 {aiTarget > 0 ? aiTarget.toFixed(1) : '∞'}/{aiActual.toFixed(1)}</span>}
+                        {n && <span className="dim"> · AI {aiActual.toFixed(1)} fps{aiTarget > 0 ? ` / 目标${aiTarget.toFixed(1)}` : ''}</span>}
                       </div>
                       {p.running && (
                         <div className="wall-cell-fps">
@@ -412,10 +412,10 @@ export default function WallView({ settings, onBack }: Props) {
                             <div className="bar thin"><i className="blue" style={{ width: `${Math.min(100, (media ?? 0) / 30 * 100)}%` }} /></div>
                             <span>{media !== undefined ? media.toFixed(1) : '—'}</span>
                           </div>
-                          <div className="wall-fps-row" title="AI 面：调度目标/实际推理 FPS">
+                          <div className="wall-fps-row" title="AI 面：实际推理 FPS（节点处理速率）/ 调度目标">
                             <b>AI</b>
                             <div className="bar thin"><i style={{ width: `${aiTarget > 0 ? Math.min(100, aiActual / aiTarget * 100) : (aiActual > 0 ? 100 : 0)}%` }} /></div>
-                            <span>{n ? `${aiActual.toFixed(1)}/${aiTarget > 0 ? aiTarget.toFixed(1) : '∞'}` : '—'}</span>
+                            <span>{n ? `${aiActual.toFixed(1)}${aiTarget > 0 ? '/' + aiTarget.toFixed(1) : ''}` : '—'}</span>
                           </div>
                         </div>
                       )}

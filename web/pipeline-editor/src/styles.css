@@ -164,9 +164,12 @@
 .impl-err { padding: 8px 16px; color: var(--danger); background: rgba(255,80,80,.08); }
 .impl-sum { display: flex; gap: 14px; padding: 9px 16px; color: var(--dim); font-size: 12px; border-bottom: 1px solid var(--border); background: #141821; }
 .impl-sum b { color: var(--text); }
-.impl-grid { flex: 1; overflow: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; padding: 16px; align-content: start; }
+/* flex-wrap 而非 grid：Chromium 对 grid 行动态内容（预览挂载/详情展开）
+   不重算行轨道高度，overflow:hidden 卡片会裁掉按钮/详情；flex 行交叉
+   尺寸随内容可靠重算。align-items:flex-start 让每卡保持自身内容高度。 */
+.impl-grid { flex: 1; overflow: auto; display: flex; flex-wrap: wrap; gap: 14px; padding: 16px; align-content: flex-start; align-items: flex-start; }
 .impl-empty { grid-column: 1/-1; color: var(--muted); padding: 24px; text-align: center; }
-.impl-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+.impl-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; flex: 1 1 320px; min-width: 280px; }
 .impl-card.st-err { border-color: #5a2b2b; } .impl-card.st-warn { border-color: #5a4a1f; }
 .impl-ch { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; }
 .impl-name { font-weight: 700; font-size: 15px; }
@@ -193,7 +196,7 @@
 .impl-m { width: 8px; height: 8px; border-radius: 50%; }
 .impl-m.ok { background: var(--ok); } .impl-m.warn { background: var(--warn); } .impl-m.err { background: var(--err); } .impl-m.idle { background: var(--off); }
 .impl-diag { margin-left: auto; font-size: 11px; color: var(--primary); cursor: pointer; }
-.impl-diagbox { margin: 0 14px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); padding: 9px 11px; font-size: 12px; }
+.impl-diagbox { margin: 0 14px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); padding: 9px 11px; font-size: 12px; max-height: 280px; overflow-y: auto; }
 .impl-diagitem { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; color: var(--dim); }
 .impl-diagitem .impl-dot { margin-top: 5px; flex: none; }
 .idi-label { flex: none; width: 64px; color: var(--muted); }
@@ -236,7 +239,7 @@
 .il-last.hot { color: var(--warn); }
 .il-last:hover { text-decoration: underline; }
 .impl-cf { display: flex; gap: 6px; padding: 10px 14px; border-top: 1px solid var(--border); background: #141821; flex-wrap: wrap; margin-top: auto; }
-.impl-add { border: 1px dashed var(--border); border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); min-height: 180px; cursor: pointer; gap: 8px; }
+.impl-add { border: 1px dashed var(--border); border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); min-height: 180px; cursor: pointer; gap: 8px; flex: 1 1 320px; }
 .impl-add:hover { border-color: var(--primary); color: var(--primary); }
 .impl-plus { font-size: 28px; }
 .impl-cfg { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: var(--panel-2); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
