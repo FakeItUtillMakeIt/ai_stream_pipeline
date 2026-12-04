@@ -346,7 +346,7 @@ export default function WallView({ settings, onBack }: Props) {
                   <div className="wall-batch-row" key={w.label || w.model_path || i} title={w.model_path || ''}>
                     <span>{modelBasename(w.model_path)}</span>
                     <b>batch {Number(w.avg_batch || 0).toFixed(2)}</b>
-                    <i>{clients} 路 · wait {wait}ms · 推理 {Number(w.avg_infer_ms || 0).toFixed(1)} ms · 队列 {depth}</i>
+                    <i>{clients} 路 · wait {wait}ms · 推理 {Number(w.avg_infer_ms || 0).toFixed(1)} ms/批{Number(w.avg_batch || 0) > 0 ? ` (${(Number(w.avg_infer_ms || 0) / Number(w.avg_batch)).toFixed(1)} ms/帧)` : ''} · 队列 {depth}</i>
                     <div className="wall-progress"><i style={{ width: `${queueRatio}%` }} /></div>
                   </div>
                 );
