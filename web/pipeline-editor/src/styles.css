@@ -628,6 +628,18 @@
 
 .impl-chk { margin-right: 2px; cursor: pointer; }
 
+/* 结构化字段渲染（size/vec3/object/map） */
+.size-row { display: flex; align-items: center; gap: 6px; }
+.size-row input { flex: 1; min-width: 0; padding: 5px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--text); font-size: 12px; }
+.size-row input:focus { outline: none; border-color: var(--cyan); }
+.size-x { color: var(--muted); }
+.obj-sub { border-left: 2px solid var(--line); padding-left: 8px; margin-top: 4px; }
+.obj-sub .field { margin: 6px 0; }
+.map-rows { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
+.map-row { display: flex; gap: 5px; align-items: center; }
+.map-row input { flex: 1; min-width: 0; padding: 4px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--text); font-size: 12px; }
+.map-row input:focus { outline: none; border-color: var(--cyan); }
+
 /* 运行态行（大屏语言：role 徽标 + 双平面 FPS + 编码三态） */
 .impl-runtime { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .impl-role { font-size: 10px; padding: 1px 7px; border-radius: 20px; border: 1px solid rgba(59, 140, 255, .5); background: rgba(59, 140, 255, .12); color: var(--blue-soft); }

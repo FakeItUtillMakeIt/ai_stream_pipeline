@@ -4,7 +4,8 @@
 
 export type FieldType =
   | 'string' | 'path' | 'number' | 'int' | 'bool' | 'enum'
-  | 'stringList' | 'nodeRefList' | 'json' | 'rulelist';
+  | 'stringList' | 'nodeRefList' | 'json' | 'rulelist'
+  | 'size' | 'vec3' | 'object' | 'map' | 'model';
 
 export interface FieldDef {
   type: FieldType;
@@ -16,6 +17,9 @@ export interface FieldDef {
   max?: number;
   step?: number;
   hint?: string;
+  fields?: Record<string, FieldDef>;                    // object 子 schema
+  category?: 'detect' | 'pose' | 'action' | 'relation'; // model 下拉目录
+  mapValue?: 'int' | 'question';                        // map 值形态
 }
 
 export interface NodeTypeDef {
@@ -75,8 +79,8 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       output_width: { type: 'int', label: '输出宽', required: true, default: 640 },
       output_height: { type: 'int', label: '输出高', required: true, default: 640 },
       keep_aspect_ratio: { type: 'bool', label: '保持比例(letterbox)', default: true },
-      mean: { type: 'json', label: '均值[3]', hint: '如 [0.485,0.456,0.406]' },
-      std: { type: 'json', label: '方差[3]', hint: '如 [0.229,0.224,0.225]' },
+      mean: { type: 'vec3', label: '均值[3]', hint: '如 [0.485,0.456,0.406]' },
+      std: { type: 'vec3', label: '方差[3]', hint: '如 [0.229,0.224,0.225]' },
     },
   },
   ai_sampler: {
@@ -84,7 +88,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     fields: {
       detector_node: { type: 'string', label: '检测节点 id', required: true, default: 'infer_yolov8', hint: '读取该 detection 节点的 scheduler 目标' },
       enabled: { type: 'bool', label: '启用', default: true, hint: '关闭时保留 detection 原有门控' },
-      queue: { type: 'json', label: 'queue', default: { capacity: 64, drop_policy: 'drop_oldest' } },
+      queue: { type: 'object', fields: { capacity: { type: 'int', label: '容量', min: 1 }, drop_policy: { type: 'enum', label: '丢弃策略', values: ['drop_newest', 'drop_oldest', 'block'] } }, label: 'queue', default: { capacity: 64, drop_policy: 'drop_oldest' } },
     },
   },
   media_color: {
@@ -92,7 +96,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     fields: {
       ensure_cpu_bgr: { type: 'bool', label: '下载CPU BGR', default: false,
         hint: 'GPU NV12→BGR 只做一次；下游 CPU OSD/快照需要时再开' },
-      queue: { type: 'json', label: 'queue', default: { capacity: 8, drop_policy: 'drop_oldest' } },
+      queue: { type: 'object', fields: { capacity: { type: 'int', label: '容量', min: 1 }, drop_policy: { type: 'enum', label: '丢弃策略', values: ['drop_newest', 'drop_oldest', 'block'] } }, label: 'queue', default: { capacity: 8, drop_policy: 'drop_oldest' } },
     },
   },
 
@@ -103,7 +107,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       'detector_config.model_path': { type: 'path', label: '模型(.engine)', required: true },
       'detector_config.conf_threshold': { type: 'number', label: '置信阈值', default: 0.25, min: 0, max: 1, step: 0.05 },
       'detector_config.nms_threshold': { type: 'number', label: 'NMS阈值', default: 0.4, min: 0, max: 1, step: 0.05 },
-      'detector_config.input_size': { type: 'json', label: '输入尺寸', default: { width: 640, height: 640 } },
+      'detector_config.input_size': { type: 'size', label: '输入尺寸', default: { width: 640, height: 640 } },
       'detector_config.batch_size': { type: 'int', label: 'batch', default: 1, min: 1 },
       'detector_config.batch_inference': {
         type: 'bool',
@@ -116,7 +120,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       'detector_config.model_categories': { type: 'stringList', label: '支持场景类别', hint: 'ITEM_PERSON_BEHAVIOR / ITEM_SCENE_RECOGNITION / ITEM_RELATION_RECOGNITION / ITEM_ACTION_RECOGNITION' },
       'detector_config.cuda_graph': { type: 'bool', label: 'CUDA Graph', default: true },
       'detector_config.share_model': { type: 'bool', label: '共享模型池', default: false, hint: '多路同模型复用引擎节省显存；会串行推理并自动关闭 CUDA Graph' },
-      'detector_config.inference': { type: 'json', label: '推理预算', hint: '{"enabled":true,"role":"stream","min_fps":4,"max_fps":0,"priority":1}；role=stream/record/analyze，max_fps=0 表示多路/高负载时自动降频' },
+      'detector_config.inference': { type: 'object', label: '推理预算', fields: { enabled: { type: 'bool', label: '启用' }, role: { type: 'enum', label: '角色', values: ['stream', 'record', 'analyze'] }, min_fps: { type: 'number', label: '最低FPS', min: 0 }, max_fps: { type: 'number', label: '最高FPS(0=自动)', min: 0 }, priority: { type: 'int', label: '优先级', min: 0 } }, hint: '{"enabled":true,"role":"stream","min_fps":4,"max_fps":0,"priority":1}；role=stream/record/analyze，max_fps=0 表示多路/高负载时自动降频' },
     },
   },
   pose_infer: {
@@ -170,7 +174,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   frame_tee: {
     label: '媒体/AI分叉', category: 'fusion', color: '#c90',
     fields: {
-      queue: { type: 'json', label: 'queue', default: { capacity: 8, drop_policy: 'drop_oldest' } },
+      queue: { type: 'object', fields: { capacity: { type: 'int', label: '容量', min: 1 }, drop_policy: { type: 'enum', label: '丢弃策略', values: ['drop_newest', 'drop_oldest', 'block'] } }, label: 'queue', default: { capacity: 8, drop_policy: 'drop_oldest' } },
     },
   },
   overlay_publish: {
@@ -190,7 +194,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     fields: {
       mode: { type: 'enum', label: '模式', values: ['action', 'detection_merge', 'object_level'], default: 'action' },
       detection_sources: { type: 'nodeRefList', label: '检测来源节点', hint: 'detection_merge 模式' },
-      class_offsets: { type: 'json', label: 'class_id偏移', hint: '{"infer_yolov8":10}' },
+      class_offsets: { type: 'map', mapValue: 'int', label: 'class_id偏移', hint: '键=检测节点id，值=偏移' },
       wait_timeout_ms: { type: 'int', label: '配对超时(ms)', default: 200 },
       cross_nms: { type: 'bool', label: '跨源NMS', default: false },
       nms_iou_threshold: { type: 'number', label: 'NMS IoU', default: 0.5, min: 0, max: 1, step: 0.05 },
@@ -223,10 +227,10 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   evidence: {
     label: '证据(录像/截图)', category: 'evidence', color: '#0a8',
     fields: {
-      video: { type: 'json', label: 'video', default: { enabled: true, pre_frames: 20, post_frames: 40, fps: 25, encoder: 'libx264', output_dir: './evidence/videos' } },
-      snapshot: { type: 'json', label: 'snapshot', default: { enabled: true, output_dir: './evidence/snapshots' } },
-      rollover: { type: 'json', label: 'rollover', default: { enabled: true, retention_hours: 24, check_interval_min: 10 } },
-      ftp: { type: 'json', label: 'ftp', default: { enabled: false } },
+      video: { type: 'object', label: 'video', fields: { enabled: { type: 'bool', label: '启用' }, pre_frames: { type: 'int', label: '前置帧', min: 0 }, post_frames: { type: 'int', label: '后置帧', min: 0 }, fps: { type: 'int', label: 'FPS', min: 1 }, encoder: { type: 'string', label: '编码器' }, output_dir: { type: 'path', label: '输出目录' } }, default: { enabled: true, pre_frames: 20, post_frames: 40, fps: 25, encoder: 'libx264', output_dir: './evidence/videos' } },
+      snapshot: { type: 'object', label: 'snapshot', fields: { enabled: { type: 'bool', label: '启用' }, output_dir: { type: 'path', label: '输出目录' } }, default: { enabled: true, output_dir: './evidence/snapshots' } },
+      rollover: { type: 'object', label: 'rollover', fields: { enabled: { type: 'bool', label: '启用' }, retention_hours: { type: 'int', label: '保留小时', min: 0 }, check_interval_min: { type: 'int', label: '检查间隔(分)', min: 1 } }, default: { enabled: true, retention_hours: 24, check_interval_min: 10 } },
+      ftp: { type: 'object', label: 'ftp', fields: { enabled: { type: 'bool', label: '启用' } }, default: { enabled: false } },
     },
   },
   evidence_recorder: {
@@ -240,7 +244,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       filename_prefix: { type: 'string', label: '文件名前缀(无告警名时)', default: 'event' },
       retention_hours: { type: 'int', label: '保留小时(0=不清理)', default: 24, min: 0 },
       check_interval_min: { type: 'int', label: '清理间隔(分)', default: 10, min: 1 },
-      queue: { type: 'json', label: 'queue', default: { capacity: 256, drop_policy: 'drop_oldest' } },
+      queue: { type: 'object', fields: { capacity: { type: 'int', label: '容量', min: 1 }, drop_policy: { type: 'enum', label: '丢弃策略', values: ['drop_newest', 'drop_oldest', 'block'] } }, label: 'queue', default: { capacity: 256, drop_policy: 'drop_oldest' } },
     },
   },
 
@@ -248,8 +252,8 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   osd_draw: {
     label: '画面绘制(OSD)', category: 'draw', color: '#69c',
     fields: {
-      snapshot: { type: 'json', label: 'snapshot', default: { enabled: false, interval: 100, dir: './draw_snapshot/' } },
-      panel: { type: 'json', label: 'panel', default: { enabled: true } },
+      snapshot: { type: 'object', label: 'snapshot', fields: { enabled: { type: 'bool', label: '启用' }, interval: { type: 'int', label: '间隔帧', min: 1 }, dir: { type: 'path', label: '目录' } }, default: { enabled: false, interval: 100, dir: './draw_snapshot/' } },
+      panel: { type: 'object', label: 'panel', fields: { enabled: { type: 'bool', label: '启用' } }, default: { enabled: true } },
     },
   },
 
@@ -263,7 +267,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       bitrate: { type: 'int', label: '码率(kbps)', default: 4000 },
       output_width: { type: 'int', label: '输出宽', default: 1280 },
       output_height: { type: 'int', label: '输出高', default: 720 },
-      queue: { type: 'json', label: 'queue', default: { capacity: 10, drop_policy: 'drop_oldest' } },
+      queue: { type: 'object', fields: { capacity: { type: 'int', label: '容量', min: 1 }, drop_policy: { type: 'enum', label: '丢弃策略', values: ['drop_newest', 'drop_oldest', 'block'] } }, label: 'queue', default: { capacity: 10, drop_policy: 'drop_oldest' } },
     },
   },
   mp4_save: {
@@ -294,7 +298,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       cooldown_s: { type: 'int', label: '冷却(s)', default: 30 },
       unmatched_policy: { type: 'enum', label: '未配模板策略', values: ['auto', 'passthrough', 'hold'], default: 'auto' },
       review_dir: { type: 'string', label: '审计目录', default: './vlm_review' },
-      prompts: { type: 'json', label: '各告警提示词', hint: '{"child_near_wall":{"question":"..."}}' },
+      prompts: { type: 'map', mapValue: 'question', label: '各告警提示词', hint: '键=告警名，值=question 文本' },
     },
   },
   report: {

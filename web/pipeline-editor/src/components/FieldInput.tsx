@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { FieldDef } from '../schema/nodeSchema';
+import { mergeStructuredValue, unionObjectKeys, inferFieldDef } from '../graph/structuredFields';
 
 // 通用单字段渲染器：供节点属性面板与规则子表单共用。
 export default function FieldInput({ path, f, value, onChange, allNodeIds }: {
@@ -49,6 +50,88 @@ export default function FieldInput({ path, f, value, onChange, allNodeIds }: {
           </label>
         ))}
       </div></div>;
+  }
+
+  if (f.type === 'size') {
+    const v = (value && typeof value === 'object' ? value : {}) as { width?: number; height?: number };
+    const set = (k: 'width' | 'height', n: number) => onChange({ ...v, [k]: n });
+    return <div className="field">{label}
+      <div className="size-row">
+        <input type="number" min={1} value={v.width ?? 640} aria-label="宽"
+          onChange={(e) => set('width', Number(e.target.value) || 640)} />
+        <span className="size-x">×</span>
+        <input type="number" min={1} value={v.height ?? 640} aria-label="高"
+          onChange={(e) => set('height', Number(e.target.value) || 640)} />
+      </div></div>;
+  }
+
+  if (f.type === 'vec3') {
+    const arr = Array.isArray(value) ? (value as number[]) : [0, 0, 0];
+    const set = (i: number, n: number) => {
+      const next = [...arr]; while (next.length < 3) next.push(0);
+      next[i] = n; onChange(next);
+    };
+    return <div className="field">{label}
+      <div className="size-row">
+        {[0, 1, 2].map((i) => (
+          <input key={i} type="number" step={f.step || 0.001} value={arr[i] ?? 0} aria-label={`分量${i + 1}`}
+            onChange={(e) => set(i, Number(e.target.value) || 0)} />
+        ))}
+      </div></div>;
+  }
+
+  if (f.type === 'object') {
+    const obj = (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
+    const keys = unionObjectKeys(f.fields, obj);
+    return <div className="field">{label}
+      <div className="obj-sub">
+        {keys.map((k) => {
+          const sub = f.fields?.[k] ?? inferFieldDef(obj[k]);
+          return <FieldInput key={k} path={`${path}.${k}`} f={{ ...sub, label: sub.label || k }}
+            value={obj[k]} allNodeIds={allNodeIds}
+            onChange={(nv) => onChange(mergeStructuredValue(obj, { [k]: nv }))} />;
+        })}
+      </div></div>;
+  }
+
+  if (f.type === 'map') {
+    const obj = (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
+    const entries = Object.entries(obj);
+    const rebuild = (rows: [string, unknown][]) => {
+      const next: Record<string, unknown> = {};
+      for (const [k, v] of rows) if (k) next[k] = v;
+      onChange(next);
+    };
+    const setKey = (i: number, k: string) => {
+      const rows = entries.slice(); rows[i] = [k, rows[i][1]]; rebuild(rows);
+    };
+    const setVal = (i: number, v: unknown) => {
+      const rows = entries.slice(); rows[i] = [rows[i][0], v]; rebuild(rows);
+    };
+    return <div className="field">{label}
+      <div className="map-rows">
+        {entries.map(([k, v], i) => (
+          <div className="map-row" key={i}>
+            <input type="text" value={k} placeholder="键" aria-label="键"
+              onChange={(e) => setKey(i, e.target.value)} />
+            {f.mapValue === 'question'
+              ? <input type="text" value={String((v as any)?.question ?? '')} placeholder="question"
+                  aria-label="question"
+                  onChange={(e) => setVal(i, { ...((v as object) || {}), question: e.target.value })} />
+              : <input type="number" value={Number(v) || 0} aria-label="值"
+                  onChange={(e) => setVal(i, Number(e.target.value) || 0)} />}
+            <button className="btn tiny danger" onClick={() => rebuild(entries.filter((_, j) => j !== i))}>✕</button>
+          </div>
+        ))}
+        <button className="btn tiny" onClick={() => rebuild([...entries, [`key_${entries.length + 1}`, f.mapValue === 'question' ? { question: '' } : 0]])}>＋ 添加</button>
+      </div></div>;
+  }
+
+  if (f.type === 'model') {
+    // T5 替换为类别下拉 + 上传；先保留手填能力
+    return <div className="field">{label}
+      <input type="text" value={value === undefined ? '' : String(value)} placeholder={f.hint || 'models/...'}
+        onChange={(e) => onChange(e.target.value)} /></div>;
   }
 
   if (f.type === 'json') return <JsonField label={label} value={value} onChange={onChange} />;
