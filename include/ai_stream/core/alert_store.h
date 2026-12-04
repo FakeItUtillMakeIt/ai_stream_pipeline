@@ -31,6 +31,10 @@ public:
     // 追加/更新一条告警（record 需含 uid 或由本函数生成；proc 字段由确认接口维护）
     void append(nlohmann::json record);
 
+    // 仅合并已存在记录（uid 不存在返回 false，不创建 stub）——
+    // 用于事件片段等回填，避免 cap 逐出后产生无 pipeline/type 的残记录。
+    bool patchExisting(const std::string& uid, const nlohmann::json& patch);
+
     // 查询：按 pipeline/type/proc/判决/时间范围/关键字过滤，返回 {total, items[]}（新→旧）
     nlohmann::json query(const std::string& pipeline, const std::string& type, const std::string& proc,
                          const std::string& decision, int64_t from_ms, int64_t to_ms,

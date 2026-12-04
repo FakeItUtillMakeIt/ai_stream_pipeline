@@ -153,6 +153,21 @@ void AlertStore::loadLocked() {
     cur_date_ = todayStr(); cur_slice_ = 0;
 }
 
+bool AlertStore::patchExisting(const std::string& uid, const json& patch) {
+    std::lock_guard<std::mutex> lk(m_);
+    for (auto& r : recs_) {
+        if (r.value("uid", "") == uid) {
+            r.merge_patch(patch);
+            std::string ef = currentEventsFileLocked();
+            std::error_code ec; fs::create_directories(fs::path(ef).parent_path(), ec);
+            std::ofstream out(ef, std::ios::app);
+            if (out) out << r.dump() << "\n";
+            return true;
+        }
+    }
+    return false;
+}
+
 void AlertStore::append(json record) {
     std::lock_guard<std::mutex> lk(m_);
     // 部分调用方（如 VLM 闸门审计）只写 post_gate，不带 ts；

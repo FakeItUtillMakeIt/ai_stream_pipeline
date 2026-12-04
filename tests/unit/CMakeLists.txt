@@ -11,6 +11,7 @@ add_executable(test_core
     core/test_inference_scheduler.cpp
     core/test_encoder_budget.cpp
     core/test_trt_engine_check.cpp
+    core/test_alert_store_patch.cpp
 )
 
 target_include_directories(test_core PRIVATE

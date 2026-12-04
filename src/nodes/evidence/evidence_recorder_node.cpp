@@ -451,12 +451,18 @@ void EvidenceRecorderNode::finishClip() {
     } else if (!clip_failed_ && !current_path_.empty() && !clip_uids_.empty()) {
         // Success path: backfill event_clip for each uid
         std::error_code ec;
-        std::string rel = std::filesystem::relative(current_path_,
-                              std::filesystem::current_path(), ec).generic_string();
-        if (!ec && !rel.empty()) {
+        const auto cwd = std::filesystem::current_path(ec);
+        std::string rel;
+        if (!ec) {
+            rel = std::filesystem::relative(current_path_, cwd, ec).generic_string();
+        }
+        if (ec || rel.empty()) {
+            LOG_WARN_FMT("[EvidenceRecorder] event_clip backfill skipped: relative path failed ({})",
+                         ec.message());
+        } else {
             for (const auto& [uid, trigger_ts] : clip_uids_) {
-                nlohmann::json patch = {{"uid", uid}, {"event_clip", rel}, {"ts", trigger_ts}};
-                core::AlertStore::instance().append(std::move(patch));
+                nlohmann::json patch = {{"event_clip", rel}, {"ts", trigger_ts}};
+                core::AlertStore::instance().patchExisting(uid, patch);
             }
         }
     }

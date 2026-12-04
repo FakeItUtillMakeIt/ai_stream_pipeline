@@ -528,7 +528,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                         {roles.map((r) => <span key={r} className="impl-role" title="调度角色">{r}</span>)}
                         <span title="AI 面：实际推理 FPS（节点处理速率）；目标来自调度器，0=自动">AI {aiFps !== undefined ? aiFps.toFixed(1) : '—'} fps · {target > 0 ? `目标${target.toFixed(1)}` : '自动'}</span>
                         <span title="媒体面：rtmp_sink 输出 FPS（无 sink 节点显示 —）">{rt?.mediaFps !== undefined ? `流 ${rt.mediaFps.toFixed(1)} fps` : '流 —'}</span>
-                        <span className={'impl-enc' + encCls} title="硬件编码预算状态">{encText}</span>
+                        {rt?.mediaFps !== undefined && <span className={'impl-enc' + encCls} title="硬件编码预算状态">{encText}</span>}
                       </div>
                     </div>
                   );

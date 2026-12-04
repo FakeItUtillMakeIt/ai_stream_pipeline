@@ -896,10 +896,57 @@ void ApiServer::handleAlertsFile(const httplib::Request& req, httplib::Response&
     }
     std::error_code eok;
     if (!fs::exists(absN, eok)) { res.status = 404; res.set_content(R"({"error":"not found"})", "application/json"); return; }
-    std::ifstream in(absN, std::ios::binary);
-    if (!in) { res.status = 404; res.set_content(R"({"error":"not found"})", "application/json"); return; }
-    std::stringstream ss; ss << in.rdbuf();
-    res.set_content(ss.str(), evidenceMime(absN));   // set_content 第一参数是"响应体"，须先把文件读进内存
+    auto in = std::make_shared<std::ifstream>(absN, std::ios::binary);
+    if (!*in) { res.status = 404; res.set_content(R"({"error":"not found"})", "application/json"); return; }
+    in->seekg(0, std::ios::end);
+    const long long total = static_cast<long long>(in->tellg());
+    in->seekg(0, std::ios::beg);
+
+    // Range 支持：视频拖动/续传；无 Range 也流式输出，避免整片入内存
+    long long start = 0, end = total - 1;
+    const std::string range = req.get_header_value("Range");
+    bool partial = false;
+    if (!range.empty() && range.rfind("bytes=", 0) == 0) {
+        const auto spec = range.substr(6);
+        const auto dash = spec.find('-');
+        if (dash != std::string::npos) {
+            const std::string a = spec.substr(0, dash), b = spec.substr(dash + 1);
+            if (!a.empty()) {
+                start = std::atoll(a.c_str());
+                if (!b.empty()) end = std::atoll(b.c_str());
+            } else if (!b.empty()) {
+                start = std::max(0LL, total - std::atoll(b.c_str()));  // suffix range
+            }
+            if (start < total && end >= start) {
+                end = std::min(end, total - 1);
+                partial = true;
+            } else {
+                res.status = 416;
+                res.set_header("Content-Range", "bytes */" + std::to_string(total));
+                res.set_content("", "application/json");
+                return;
+            }
+        }
+    }
+    const long long len = end - start + 1;
+    if (partial) {
+        res.status = 206;
+        res.set_header("Content-Range",
+                       "bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(total));
+    }
+    res.set_header("Accept-Ranges", "bytes");
+    res.set_content_provider(static_cast<size_t>(len), evidenceMime(absN),
+        [in, start, len](size_t offset, size_t length, httplib::DataSink& sink) {
+            if (offset >= static_cast<size_t>(len)) return false;
+            in->seekg(static_cast<std::streamoff>(start + offset), std::ios::beg);
+            const size_t want = std::min(length, static_cast<size_t>(len) - offset);
+            std::vector<char> buf(want);
+            in->read(buf.data(), static_cast<std::streamsize>(want));
+            const auto got = static_cast<size_t>(in->gcount());
+            if (got == 0) return false;
+            sink.write(buf.data(), got);
+            return true;
+        });
 }
 
 std::string ApiServer::roleOf(const httplib::Request& req) const {

@@ -71,6 +71,7 @@ export function deriveEncoderBadge(id: string, running: boolean, enc?: EncoderSt
   if (!running) return 'unknown';
   if (enc && (enc.hw_pipelines || []).includes(id)) return 'hw';
   if (enc && (enc.fallback_pipelines || []).includes(id)) return 'soft-fallback';
+  if (!enc) return 'unknown';   // 旧后端无 encoder 块：不谎称软编
   return 'soft';
 }
 
@@ -152,6 +153,8 @@ export function useRuntimeStats(s: ApiSettings, intervalMs = 2000): RuntimeStats
   const lastRef = useRef<RuntimeStats | null>(null);
 
   useEffect(() => {
+    lastRef.current = null;   // 换服务器：丢弃旧服务器快照，避免闪现
+    setStats({ pipelines: {}, inferNodes: [], batchWorkers: [] });
     let poll = pollers.get(key);
     if (!poll) {
       poll = { timer: window.setInterval(() => fetchInto(key, s), intervalMs), subs: new Set(), last: { pipelines: {}, inferNodes: [], batchWorkers: [] } };

@@ -305,7 +305,7 @@ export default function WallView({ settings, onBack }: Props) {
                 ) : (
                   <span className="wall-enc-note">无降级管线</span>
                 )
-              ) : <span className="wall-enc-note">后端未上报编码预算（旧版本）</span>}
+              ) : <span className="wall-enc-note">{runtime.error || '后端未上报编码预算（旧版本）'}</span>}
             </div>
           </section>
 
@@ -400,9 +400,9 @@ export default function WallView({ settings, onBack }: Props) {
                     <div className="wall-cell-bottom">
                       <div className="wall-cell-enc">
                         <span>{p.state || (p.running ? 'running' : 'stopped')}</span>
-                        {encBadge === 'hw' && <em className="ok">硬编</em>}
-                        {encBadge === 'soft-fallback' && <em className="warn">软编·降级</em>}
-                        {encBadge === 'soft' && <em>软编</em>}
+                        {rt?.mediaFps !== undefined && encBadge === 'hw' && <em className="ok">硬编</em>}
+                        {rt?.mediaFps !== undefined && encBadge === 'soft-fallback' && <em className="warn">软编·降级</em>}
+                        {rt?.mediaFps !== undefined && encBadge === 'soft' && <em>软编</em>}
                         {n && <span className="dim"> · AI {aiActual.toFixed(1)} fps{aiTarget > 0 ? ` / 目标${aiTarget.toFixed(1)}` : ''}</span>}
                       </div>
                       {p.running && (

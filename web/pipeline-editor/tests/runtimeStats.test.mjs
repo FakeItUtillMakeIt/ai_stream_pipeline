@@ -29,7 +29,7 @@ assert.strictEqual(deriveEncoderBadge('a', true, enc), 'hw');
 assert.strictEqual(deriveEncoderBadge('b', true, enc), 'soft-fallback');
 assert.strictEqual(deriveEncoderBadge('c', true, enc), 'soft');   // 主动配置 libx264 不误标 NVENC
 assert.strictEqual(deriveEncoderBadge('a', false, enc), 'unknown');
-assert.strictEqual(deriveEncoderBadge('a', true, undefined), 'soft'); // encoder 缺失（旧后端）不崩
+assert.strictEqual(deriveEncoderBadge('a', true, undefined), 'unknown'); // encoder 缺失（旧后端）不崩
 
 // --- mapMetrics：整链装配
 const mt = {

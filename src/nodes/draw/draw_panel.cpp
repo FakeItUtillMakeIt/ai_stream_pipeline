@@ -20,7 +20,7 @@ void IDrawNode::addPanel(cv::Mat& origin, const std::vector<rules::AlertResult>&
 
     for (const auto& alert : alert_results) {
         for (const auto& alert_event : alert.alert_events) {
-            LOG_INFO_FMT("[IDrawNode] Alert: {}, Type: {}", alert_event.alert_name, static_cast<int>(alert_event.alert_type));
+            LOG_DEBUG_FMT("[IDrawNode] Alert: {}, Type: {}", alert_event.alert_name, static_cast<int>(alert_event.alert_type));
             if (alert_event.alert_item_type == rules::AlertItemType::ITEM_RELATION_RECOGNITION) {
                 relation_items.push_back(alert_event);
             }
