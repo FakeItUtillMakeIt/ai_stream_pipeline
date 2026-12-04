@@ -69,25 +69,27 @@ assert.strictEqual(wallEncoderBadge(false, rtHw), undefined);   // stopped → �
 assert.strictEqual(wallEncoderBadge(true, undefined), 'unknown');
 assert.strictEqual(wallEncoderBadge(false, undefined), undefined);
 
-// --- aiFps：实际 AI 推理速率取自节点 metrics（调度器 actual_fps 是合批 worker 吞吐，会虚高）
+// --- aiFps：AI 实际推理速率 = 调度器 actual_fps 之和（后端采样透传修复后
+// shouldRun 放行即实际执行，不再双重计数）；不用节点处理速率（含跳帧缓存路径）
 const mt2 = {
-  inference: { nodes: [{ pipeline: 'p1', node: 'infer1', role: 'stream', target_fps: 0, actual_fps: 48, skip_fps: 0 }] },
+  inference: { nodes: [
+    { pipeline: 'p1', node: 'infer1', role: 'stream', target_fps: 0, actual_fps: 24, skip_fps: 0 },
+    { pipeline: 'p2', node: 'det', role: 'stream', target_fps: 6, actual_fps: 10, skip_fps: 0 },
+    { pipeline: 'p2', node: 'pose', role: 'stream', target_fps: 0, actual_fps: 5, skip_fps: 0 },
+  ] },
   pipelines: {
     p1: [
-      { node_name: 'infer1', type: 'detection_infer', fps: 24.2 },
+      { node_name: 'infer1', type: 'detection_infer', fps: 99 },  // 节点处理速率≠推理速率
       { node_name: 'sink1', type: 'rtmp_sink', fps: 25 },
     ],
-    p2: [
-      { node_name: 'det', type: 'detection_infer', fps: 10 },
-      { node_name: 'pose', type: 'pose_infer', fps: 5 },
-    ],
+    p2: [{ node_name: 'det', type: 'detection_infer', fps: 99 }],
     p3: [{ node_name: 'sink1', type: 'rtmp_sink', fps: 25 }],
   },
 };
 const st2 = mapMetrics(mt2);
-assert.strictEqual(st2.pipelines.p1.aiFps, 24.2);            // 单推理节点=其 fps，不用调度器 48
-assert.strictEqual(st2.pipelines.p2.aiFps, 15);              // 多推理节点=总和
-assert.strictEqual(st2.pipelines.p3.aiFps, undefined);       // 无推理节点
-assert.strictEqual(st2.pipelines.p1.ai[0].targetFps, 0);     // 调度目标仍保留（0=自动）
+assert.strictEqual(st2.pipelines.p1.aiFps, 24);            // 调度器实际值，非节点 99
+assert.strictEqual(st2.pipelines.p2.aiFps, 15);            // 多节点求和
+assert.strictEqual(st2.pipelines.p3.aiFps, undefined);     // 无调度节点
+assert.strictEqual(st2.pipelines.p1.ai[0].targetFps, 0);   // 目标保留（0=自动）
 
 console.log('runtimeStats tests passed');

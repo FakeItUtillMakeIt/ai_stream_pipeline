@@ -112,7 +112,7 @@
 .pv-err { padding: 8px 12px; color: var(--danger); background: rgba(255,80,80,.08); }
 .pv-body { flex: 1; overflow: auto; }
 .pv-pane { padding: 16px; }
-.pv-video { width: 100%; max-height: 78vh; background: #000; border-radius: 8px; }
+.pv-video { width: 100%; max-height: 78vh; object-fit: contain; background: #000; border-radius: 8px; }
 .pv-player { display: flex; flex-direction: column; gap: 8px; }
 .pv-play-err { padding: 8px 10px; border-radius: 6px; color: var(--danger); background: rgba(255,80,80,.1); border: 1px solid var(--danger); font-size: 13px; }
 .pv-empty { color: var(--muted); padding: 24px; text-align: center; }
@@ -204,9 +204,9 @@
 .impl-copyc { color: var(--primary); cursor: pointer; }
 
 /* 卡片实时预览 */
-.pcv { position: relative; width: 100%; height: 180px; background: #000; border-bottom: 1px solid var(--border); }
+.pcv { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-bottom: 1px solid var(--border); }
 .pcv-live { position: absolute; inset: 0; }
-.pcv-video { width: 100%; height: 100%; object-fit: cover; background: #000; }
+.pcv-video { width: 100%; height: 100%; object-fit: contain; background: #000; }
 .pcv-ph { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--muted); font-size: 12px; background: repeating-linear-gradient(45deg, #0c0f14, #0c0f14 10px, #10141b 10px, #10141b 20px); }
 .pcv-play { font-size: 22px; color: var(--dim); }
 .pcv-err { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--err); background: rgba(0,0,0,.55); font-size: 13px; z-index: 2; }

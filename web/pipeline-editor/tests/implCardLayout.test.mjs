@@ -8,8 +8,10 @@ import assert from 'assert';
 const css = readFileSync('src/styles.css', 'utf8');
 const pcv = css.match(/\.pcv \{[^}]*\}/);
 assert.ok(pcv, '.pcv 规则缺失');
-assert.ok(!/aspect-ratio/.test(pcv[0]), '.pcv 不得使用 aspect-ratio（grid 行动态尺寸缺陷）');
-assert.ok(/height:\s*\d+px/.test(pcv[0]), '.pcv 必须有确定像素高度');
+// 卡片区已是 flex-wrap（grid 行动态尺寸缺陷不再适用），容器用源宽高比
+assert.ok(/aspect-ratio/.test(pcv[0]), '.pcv 必须用 aspect-ratio（源宽高缩放）');
+const pcvVideo = css.match(/\.pcv-video \{[^}]*\}/);
+assert.ok(pcvVideo && /object-fit:\s*contain/.test(pcvVideo[0]), '.pcv-video 必须 contain（完整画面）');
 
 // 卡片区必须 flex-wrap（grid 行动态尺寸缺陷会裁剪详情/按钮）
 const grid = css.match(/\.impl-grid \{[^}]*\}/);

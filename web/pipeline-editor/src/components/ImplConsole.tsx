@@ -132,15 +132,18 @@ function relTime(ts: number): string {
 function CardPreview({ url }: { url: string }) {
   const ref = useRef<HTMLDivElement>(null);
   const [vis, setVis] = useState(false);
+  const [ratio, setRatio] = useState('16 / 9');
   useEffect(() => {
     const el = ref.current; if (!el) return;
     const io = new IntersectionObserver(([e]) => setVis(e.isIntersecting), { threshold: 0.15 });
     io.observe(el); return () => io.disconnect();
   }, []);
   return (
-    <div className="pcv" ref={ref}>
+    <div className="pcv" ref={ref} style={{ aspectRatio: ratio }}>
       {vis && url
-        ? <LivePlayer url={url} compact />
+        ? <LivePlayer url={url} compact onMeta={(m) => {
+            if (m.width > 0 && m.height > 0) setRatio(`${m.width} / ${m.height}`);
+          }} />
         : <div className="pcv-ph"><span className="pcv-play">▶</span><span>预览</span></div>}
     </div>
   );
