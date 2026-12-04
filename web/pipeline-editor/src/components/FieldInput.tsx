@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FieldDef } from '../schema/nodeSchema';
 import { mergeStructuredValue, unionObjectKeys, inferFieldDef } from '../graph/structuredFields';
 import { ApiSettings, api } from '../api/client';
@@ -99,36 +99,7 @@ export default function FieldInput({ path, f, value, onChange, allNodeIds, setti
   }
 
   if (f.type === 'map') {
-    const obj = (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
-    const entries = Object.entries(obj);
-    const rebuild = (rows: [string, unknown][]) => {
-      const next: Record<string, unknown> = {};
-      for (const [k, v] of rows) if (k) next[k] = v;
-      onChange(next);
-    };
-    const setKey = (i: number, k: string) => {
-      const rows = entries.slice(); rows[i] = [k, rows[i][1]]; rebuild(rows);
-    };
-    const setVal = (i: number, v: unknown) => {
-      const rows = entries.slice(); rows[i] = [rows[i][0], v]; rebuild(rows);
-    };
-    return <div className="field">{label}
-      <div className="map-rows">
-        {entries.map(([k, v], i) => (
-          <div className="map-row" key={i}>
-            <input type="text" value={k} placeholder="键" aria-label="键"
-              onChange={(e) => setKey(i, e.target.value)} />
-            {f.mapValue === 'question'
-              ? <input type="text" value={String((v as any)?.question ?? '')} placeholder="question"
-                  aria-label="question"
-                  onChange={(e) => setVal(i, { ...((v as object) || {}), question: e.target.value })} />
-              : <input type="number" value={Number(v) || 0} aria-label="值"
-                  onChange={(e) => setVal(i, Number(e.target.value) || 0)} />}
-            <button className="btn tiny danger" onClick={() => rebuild(entries.filter((_, j) => j !== i))}>✕</button>
-          </div>
-        ))}
-        <button className="btn tiny" onClick={() => rebuild([...entries, [`key_${entries.length + 1}`, f.mapValue === 'question' ? { question: '' } : 0]])}>＋ 添加</button>
-      </div></div>;
+    return <MapField label={label} f={f} value={value} onChange={onChange} />;
   }
 
   if (f.type === 'model') {
@@ -217,4 +188,54 @@ function ModelField({ path, f, value, onChange, settings, role }: {
       {msg && <div className={msg.startsWith('已上传') ? 'hint' : 'err'}>{msg}</div>}
     </div>
   );
+}
+
+// map 字段：行用局部状态承载（清空键改名时行不消失），blur 才提交；
+// 外部值变化（原始 JSON 应用/切节点）时按 committed 指纹重新同步。
+function MapField({ label, f, value, onChange }: {
+  label: React.ReactNode; f: FieldDef; value: unknown; onChange: (v: unknown) => void;
+}) {
+  const toRows = (v: unknown): [string, unknown][] =>
+    Object.entries(v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+  const [rows, setRows] = useState<[string, unknown][]>(() => toRows(value));
+  const committed = useRef(JSON.stringify(value ?? {}));
+
+  useEffect(() => {
+    const s = JSON.stringify(value ?? {});
+    if (s !== committed.current) { committed.current = s; setRows(toRows(value)); }
+  }, [value]);
+
+  const commit = (next: [string, unknown][]) => {
+    const obj: Record<string, unknown> = {};
+    for (const [k, v] of next) if (k) obj[k] = v;
+    committed.current = JSON.stringify(obj);
+    onChange(obj);
+  };
+  const setLocal = (i: number, patch: Partial<[string, unknown]>) => {
+    setRows((rs) => rs.map((r, j) => (j === i ? ([patch[0] ?? r[0], patch[1] ?? r[1]] as [string, unknown]) : r)));
+  };
+
+  return <div className="field">{label}
+    <div className="map-rows">
+      {rows.map(([k, v], i) => (
+        <div className="map-row" key={i}>
+          <input type="text" value={k} placeholder="键" aria-label="键"
+            onChange={(e) => setLocal(i, [e.target.value, undefined])}
+            onBlur={() => commit(rows)} />
+          {f.mapValue === 'question'
+            ? <input type="text" value={String((v as any)?.question ?? '')} placeholder="question"
+                aria-label="question"
+                onChange={(e) => setLocal(i, [undefined, { ...((v as object) || {}), question: e.target.value }])}
+                onBlur={() => commit(rows)} />
+            : <input type="number" value={Number(v) || 0} aria-label="值"
+                onChange={(e) => setLocal(i, [undefined, Number(e.target.value) || 0])}
+                onBlur={() => commit(rows)} />}
+          <button className="btn tiny danger" onClick={() => { const next = rows.filter((_, j) => j !== i); setRows(next); commit(next); }}>✕</button>
+        </div>
+      ))}
+      <button className="btn tiny" onClick={() => {
+        const next: [string, unknown][] = [...rows, [`key_${rows.length + 1}`, f.mapValue === 'question' ? { question: '' } : 0]];
+        setRows(next); commit(next);
+      }}>＋ 添加</button>
+    </div></div>;
 }

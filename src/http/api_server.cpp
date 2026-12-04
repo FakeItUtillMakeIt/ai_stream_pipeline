@@ -654,11 +654,13 @@ void ApiServer::handleModelsUpload(const httplib::Request& req, httplib::Respons
     const fs::path dir = modelsRoot() / it->second;
     fs::create_directories(dir, ec);
     const fs::path target = dir / name;
-    if (fs::exists(target, ec)) { fail(409, "file exists"); return; }
 
     // 上传串行化：engine 校验会占用 GPU，避免并发反序列化
     static std::mutex upload_mutex;
     std::lock_guard<std::mutex> lk(upload_mutex);
+
+    // 重名检查必须在锁内：锁外检查会让并发同名上传经 rename 静默覆盖
+    if (fs::exists(target, ec)) { fail(409, "file exists"); return; }
 
     const fs::path tmp = dir / ("." + name + ".uploading");
     {
