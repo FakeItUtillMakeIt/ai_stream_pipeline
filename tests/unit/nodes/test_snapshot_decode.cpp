@@ -1,0 +1,59 @@
+#include <gtest/gtest.h>
+#include "utils/snapshot_decode.h"
+#include "encoded_test_utils.h"
+#include "ai_stream/core/packet.h"
+#include <opencv2/opencv.hpp>
+#include <deque>
+#include <filesystem>
+#include <memory>
+
+using namespace ai_stream;
+
+namespace {
+std::deque<std::shared_ptr<core::EncodedFramePacket>> makeRing(
+        const std::vector<core::EncodedFramePacket>& pkts) {
+    std::deque<std::shared_ptr<core::EncodedFramePacket>> ring;
+    for (const auto& p : pkts) ring.push_back(std::make_shared<core::EncodedFramePacket>(p));
+    return ring;
+}
+} // namespace
+
+TEST(SnapshotDecode, WritesJpegAtEventTime) {
+    auto dir = std::filesystem::temp_directory_path() / "snap_decode_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto pkts = ::makeTestEncodedPackets((dir / "src.flv").string(), 60);
+    ASSERT_FALSE(pkts.empty());
+    auto ring = makeRing(pkts);
+
+    std::string err;
+    const auto out = (dir / "snap.jpg").string();
+    ASSERT_TRUE(utils::snapshotFromEncodedRing(ring, 2000, out, 90, err)) << err;
+    ASSERT_TRUE(std::filesystem::exists(out));
+    cv::Mat img = cv::imread(out);
+    ASSERT_FALSE(img.empty());
+    EXPECT_EQ(img.cols, 64);
+    EXPECT_EQ(img.rows, 64);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SnapshotDecode, EmptyRingFails) {
+    std::deque<std::shared_ptr<core::EncodedFramePacket>> ring;
+    std::string err;
+    EXPECT_FALSE(utils::snapshotFromEncodedRing(ring, 1000, "/tmp/should_not_exist.jpg", 90, err));
+    EXPECT_FALSE(err.empty());
+}
+
+TEST(SnapshotDecode, NoKeyframeFails) {
+    auto dir = std::filesystem::temp_directory_path() / "snap_decode_nokf";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto pkts = ::makeTestEncodedPackets((dir / "src.flv").string(), 30);
+    ASSERT_FALSE(pkts.empty());
+    auto ring = makeRing(pkts);
+    for (auto& p : ring) p->keyframe = false;
+    std::string err;
+    EXPECT_FALSE(utils::snapshotFromEncodedRing(ring, 1500, (dir / "x.jpg").string(), 90, err));
+    EXPECT_FALSE(err.empty());
+    std::filesystem::remove_all(dir);
+}
