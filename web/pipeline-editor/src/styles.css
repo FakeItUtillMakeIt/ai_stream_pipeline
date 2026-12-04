@@ -169,7 +169,9 @@
    尺寸随内容可靠重算。align-items:flex-start 让每卡保持自身内容高度。 */
 .impl-grid { flex: 1; overflow: auto; display: flex; flex-wrap: wrap; gap: 14px; padding: 16px; align-content: flex-start; align-items: flex-start; }
 .impl-empty { grid-column: 1/-1; color: var(--muted); padding: 24px; text-align: center; }
-.impl-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; flex: 1 1 320px; min-width: 280px; }
+/* 固定列数不拉伸：flex-grow 会让最后一排不足整排时拉伸填满，与上排
+   列宽错位；缩放/改窗口时断点响应（zoom 改变 CSS 视口宽度）。 */
+.impl-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; flex: 0 0 calc((100% - 42px) / 4); min-width: 0; }
 .impl-card.st-err { border-color: #5a2b2b; } .impl-card.st-warn { border-color: #5a4a1f; }
 .impl-ch { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; }
 .impl-name { font-weight: 700; font-size: 15px; }
@@ -239,7 +241,7 @@
 .il-last.hot { color: var(--warn); }
 .il-last:hover { text-decoration: underline; }
 .impl-cf { display: flex; gap: 6px; padding: 10px 14px; border-top: 1px solid var(--border); background: #141821; flex-wrap: wrap; margin-top: auto; }
-.impl-add { border: 1px dashed var(--border); border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); min-height: 180px; cursor: pointer; gap: 8px; flex: 1 1 320px; }
+.impl-add { border: 1px dashed var(--border); border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); min-height: 180px; cursor: pointer; gap: 8px; flex: 0 0 calc((100% - 42px) / 4); }
 .impl-add:hover { border-color: var(--primary); color: var(--primary); }
 .impl-plus { font-size: 28px; }
 .impl-cfg { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: var(--panel-2); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
@@ -659,3 +661,13 @@
 /* ===== 全局导航样式已迁至 styles/shell.css ===== */
 
 .app > .preview, .app > .impl, .app > .alerts { height: auto; flex: 1; min-height: 0; }
+
+@media (max-width: 1400px) {
+  .impl-card, .impl-add { flex-basis: calc((100% - 28px) / 3); }
+}
+@media (max-width: 1000px) {
+  .impl-card, .impl-add { flex-basis: calc((100% - 14px) / 2); }
+}
+@media (max-width: 640px) {
+  .impl-card, .impl-add { flex-basis: 100%; }
+}

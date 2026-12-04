@@ -21,4 +21,8 @@ assert.ok(grid && /display:\s*flex/.test(grid[0]) && /flex-wrap:\s*wrap/.test(gr
 const diag = css.match(/\.impl-diagbox \{[^}]*\}/);
 assert.ok(diag && /overflow-y:\s*auto/.test(diag[0]), '.impl-diagbox 必须可滚动');
 
+// 卡片不拉伸（flex-grow:0）：最后一排与上排列宽对齐
+const card = css.match(/\.impl-card \{[^}]*\}/);
+assert.ok(card && /flex:\s*0 0/.test(card[0]), '.impl-card 必须 flex-grow:0（末排对齐）');
+
 console.log('implCardLayout tests passed');
