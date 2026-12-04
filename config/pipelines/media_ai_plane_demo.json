@@ -331,7 +331,7 @@
         "id": "evid_rec",
         "type": "evidence_recorder",
         "params": {
-          "output_dir": "./evidence_event",
+          "output_dir": "./evidence",
           "ring_seconds": 8,
           "pre_seconds": 1,
           "post_seconds": 2,

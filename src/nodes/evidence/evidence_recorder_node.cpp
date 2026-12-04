@@ -86,7 +86,7 @@ bool EvidenceRecorderNode::configureImpl(const std::string& node_id,
         if (params.contains("snapshot") && params["snapshot"].is_object()) {
             const auto& sn = params["snapshot"];
             snapshot_enabled_ = sn.value("enabled", snapshot_enabled_);
-            snapshot_dir_ = sn.value("output_dir", snapshot_dir_);
+            snapshot_dir_ = sn.value("output_dir", std::string());  // 缺省派生
             snapshot_quality_ = std::max(1, std::min(100, sn.value("quality", snapshot_quality_)));
         }
 
@@ -105,7 +105,9 @@ bool EvidenceRecorderNode::configureImpl(const std::string& node_id,
 }
 
 bool EvidenceRecorderNode::onStartup() {
-    resolved_dir_ = utils::evidenceSubdir(output_dir_, pipelineId());
+    // 统一布局：<output_dir>/video/<pid> 片段 + <output_dir>/snapshots/<pid> 快照
+    resolved_dir_ = utils::evidenceSubdir(
+        (std::filesystem::path(output_dir_) / "video").generic_string(), pipelineId());
     std::error_code ec;
     std::filesystem::create_directories(resolved_dir_, ec);
     if (ec) {
@@ -135,7 +137,10 @@ bool EvidenceRecorderNode::onStartup() {
         }
     }
 
-    resolved_snapshot_dir_ = utils::evidenceSubdir(snapshot_dir_, pipelineId());
+    const std::string snap_base = snapshot_dir_.empty()
+        ? (std::filesystem::path(output_dir_) / "snapshots").generic_string()
+        : snapshot_dir_;
+    resolved_snapshot_dir_ = utils::evidenceSubdir(snap_base, pipelineId());
     if (snapshot_enabled_) {
         std::error_code sec;
         std::filesystem::create_directories(resolved_snapshot_dir_, sec);

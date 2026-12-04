@@ -55,7 +55,7 @@ private:
     void failAndDisable(const std::string& reason);
     int64_t postRollMs() const;
 
-    std::string output_dir_ = "./evidence_event";
+    std::string output_dir_ = "./evidence";
     std::string resolved_dir_;
     int ring_seconds_ = 8;
     size_t max_ring_packets_ = 1024;
@@ -82,7 +82,7 @@ private:
 
     // 快照（告警触发时从编码包环一次性解码，自带 OSD）
     bool snapshot_enabled_ = false;
-    std::string snapshot_dir_ = "./evidence/snapshots";
+    std::string snapshot_dir_;  // 空=派生 <output_dir>/snapshots
     std::string resolved_snapshot_dir_;
     int snapshot_quality_ = 90;
     std::string last_snapshot_path_;

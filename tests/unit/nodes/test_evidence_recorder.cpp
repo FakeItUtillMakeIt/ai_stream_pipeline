@@ -58,14 +58,14 @@ private:
 int countMp4(const std::filesystem::path& dir) {
     int count = 0;
     if (!std::filesystem::exists(dir)) return 0;
-    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir)) {
         if (e.path().extension() == ".mp4") count++;
     }
     return count;
 }
 
 std::filesystem::path firstMp4(const std::filesystem::path& dir) {
-    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir)) {
         if (e.path().extension() == ".mp4") return e.path();
     }
     return {};
@@ -444,7 +444,8 @@ TEST(EvidenceRecorder, FilenameMatchesEvidenceUiPattern) {
 
 TEST(EvidenceRecorder, RetentionDeletesExpiredClips) {
     auto dir = uniqueTestDir("evid_rec_retention");
-    const auto old_clip = dir / "old_clip.mp4";
+    std::filesystem::create_directories(dir / "video");
+    const auto old_clip = dir / "video" / "old_clip.mp4";
     {
         std::ofstream out(old_clip, std::ios::binary);
         out << "old";

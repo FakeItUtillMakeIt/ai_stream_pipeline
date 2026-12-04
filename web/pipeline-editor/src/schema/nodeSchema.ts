@@ -238,7 +238,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     fields: {
       ftp: { type: 'object', label: 'FTP上传', fields: { enabled: { type: 'bool', label: '启用' }, server: { type: 'string', label: '服务器' }, port: { type: 'int', label: '端口' }, username: { type: 'string', label: '用户名' }, password: { type: 'string', label: '密码' }, remote_dir: { type: 'string', label: '远端目录' }, use_tls: { type: 'bool', label: 'TLS' }, delete_after_upload: { type: 'bool', label: '传后删除' }, max_retry: { type: 'int', label: '重试次数', min: 0 } }, default: { enabled: false } },
       snapshot: { type: 'object', label: '快照', fields: { enabled: { type: 'bool', label: '启用' }, output_dir: { type: 'path', label: '输出目录' }, quality: { type: 'int', label: 'JPEG质量', min: 1, max: 100 } }, default: { enabled: false, output_dir: './evidence/snapshots', quality: 90 } },
-      output_dir: { type: 'path', label: '输出目录', default: './evidence_event' },
+      output_dir: { type: 'path', label: '父目录(下含 video/snapshots)', default: './evidence' },
       ring_seconds: { type: 'int', label: '编码包 ring 秒', default: 8, min: 1, hint: '必须覆盖 pre_seconds，配置偏小时会自动抬高' },
       pre_seconds: { type: 'number', label: 'pre-roll 秒', default: 1, min: 0, step: 0.5 },
       post_seconds: { type: 'number', label: 'post-roll 秒', default: 2, min: 0, step: 0.5 },

@@ -522,12 +522,18 @@ void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
                     m.retention_hours = std::max(m.retention_hours, retention);
                 }
                 // 编码包复用的新证据节点：目录同样按实例隔离并登记到 meta。
-                if (type == "evidence_recorder" &&
-                    params.contains("output_dir") && params["output_dir"].is_string()) {
-                    const std::string d = params["output_dir"].get<std::string>();
+                if (type == "evidence_recorder") {
+                    const std::string d = params.value("output_dir", std::string("./evidence"));
                     if (!d.empty()) {
-                        m.evidence_dirs.push_back(utils::evidenceSubdir(d, pipeline_id));
+                        // 与 recorder 布局一致：video/ 片段 + snapshots/ 快照
+                        m.evidence_dirs.push_back(utils::evidenceSubdir(
+                            (fs::path(d) / "video").generic_string(), pipeline_id));
                         m.evidence_dir_kinds.push_back("event");
+                        std::string sn = (fs::path(d) / "snapshots").generic_string();
+                        if (params.contains("snapshot") && params["snapshot"].is_object())
+                            sn = params["snapshot"].value("output_dir", sn);
+                        m.evidence_dirs.push_back(utils::evidenceSubdir(sn, pipeline_id));
+                        m.evidence_dir_kinds.push_back("snapshot");
                     }
                     int retention = 24;
                     if (params.contains("retention_hours") &&
