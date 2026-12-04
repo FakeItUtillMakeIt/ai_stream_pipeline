@@ -5,6 +5,7 @@
 #include "ai_stream/core/alert_store.h"
 #include "sink/encoded_packet_muxer.h"
 #include "video_rollover.h"
+#include "utils/snapshot_decode.h"
 
 #include <atomic>
 #include <deque>
@@ -75,6 +76,13 @@ private:
     int64_t last_alert_detect_ms_ = 0;
     std::string current_path_;
     std::vector<std::pair<std::string, int64_t>> clip_uids_;  // uid + trigger_time_ts
+
+    // 快照（告警触发时从编码包环一次性解码，自带 OSD）
+    bool snapshot_enabled_ = false;
+    std::string snapshot_dir_ = "./evidence/snapshots";
+    std::string resolved_snapshot_dir_;
+    int snapshot_quality_ = 90;
+    std::string last_snapshot_path_;
 };
 
 } // namespace nodes

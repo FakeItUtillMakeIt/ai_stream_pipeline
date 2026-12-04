@@ -236,6 +236,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   evidence_recorder: {
     label: '证据片段(编码包复用)', category: 'evidence', color: '#0a8',
     fields: {
+      snapshot: { type: 'object', label: '快照', fields: { enabled: { type: 'bool', label: '启用' }, output_dir: { type: 'path', label: '输出目录' }, quality: { type: 'int', label: 'JPEG质量', min: 1, max: 100 } }, default: { enabled: false, output_dir: './evidence/snapshots', quality: 90 } },
       output_dir: { type: 'path', label: '输出目录', default: './evidence_event' },
       ring_seconds: { type: 'int', label: '编码包 ring 秒', default: 8, min: 1, hint: '必须覆盖 pre_seconds，配置偏小时会自动抬高' },
       pre_seconds: { type: 'number', label: 'pre-roll 秒', default: 1, min: 0, step: 0.5 },

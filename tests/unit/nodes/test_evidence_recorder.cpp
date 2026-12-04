@@ -116,7 +116,8 @@ bool waitUntil(const std::function<bool()>& pred, int timeout_ms = 3000) {
 std::shared_ptr<EvidenceRecorderNode> makeRecorder(const std::filesystem::path& dir,
                                                    double post_seconds = 0.5,
                                                    int retention_hours = 0,
-                                                   int check_interval_min = 1) {
+                                                   int check_interval_min = 1,
+                                                   const nlohmann::json& extra = nlohmann::json::object()) {
     auto rec = std::make_shared<EvidenceRecorderNode>();
     nlohmann::json params = {
         {"output_dir", dir.string()},
@@ -128,8 +129,17 @@ std::shared_ptr<EvidenceRecorderNode> makeRecorder(const std::filesystem::path& 
         {"check_interval_min", check_interval_min},
         {"queue", {{"capacity", 256}}}
     };
+    for (auto it = extra.begin(); it != extra.end(); ++it) params[it.key()] = it.value();
     if (!rec->configure("rec", params)) return nullptr;
     return rec;
+}
+
+int countJpg(const std::filesystem::path& dir) {
+    int n = 0;
+    if (!std::filesystem::exists(dir)) return 0;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir))
+        if (e.path().extension() == ".jpg") n++;
+    return n;
 }
 
 } // namespace
@@ -811,3 +821,82 @@ TEST(EvidenceRecorder, DedupAlertReplaysNoDuplicateRecord) {
     EXPECT_EQ(count, 1) << "Expected exactly 1 record for uid " << expected_uid;
 }
 
+
+// 快照：告警触发 → JPEG 落盘 + 记录 pre_gate.snapshot（uid 公式不变）。
+TEST(EvidenceRecorder, SnapshotOnAlertLinksRecordAndPacket) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_snap";
+    std::filesystem::remove_all(dir);
+    core::AlertStore::instance().init((dir / "state").string());
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 80);
+    ASSERT_FALSE(packets.empty());
+
+    nlohmann::json extra = {{"snapshot", {{"enabled", true}, {"output_dir", (dir / "snaps").string()}}}};
+    auto rec = makeRecorder(dir, 0.5, 0, 1, extra);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(makeTestAlert(3000));
+    pushUntil(rec, packets, i, 4500);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop();
+    collect->stop();
+
+    EXPECT_GE(countJpg(dir / "snaps"), 1);
+    int total = 0;
+    auto q = core::AlertStore::instance().query("", "", "", "", 0, 0, "", 10, 0, total);
+    ASSERT_TRUE(q.contains("items"));
+    ASSERT_FALSE(q["items"].empty());
+    const auto& rec0 = q["items"][0];
+    EXPECT_TRUE(rec0.contains("pre_gate"));
+    EXPECT_FALSE(rec0["pre_gate"].value("snapshot", std::string()).empty());
+    std::filesystem::remove_all(dir);
+}
+
+TEST(EvidenceRecorder, SnapshotDisabledNoJpeg) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_snap_off";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 60);
+    ASSERT_FALSE(packets.empty());
+    auto rec = makeRecorder(dir);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(makeTestAlert(3000));
+    pushUntil(rec, packets, i, 4000);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop(); collect->stop();
+    EXPECT_EQ(countJpg(dir), 0);
+    EXPECT_GE(countMp4(dir), 1);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(EvidenceRecorder, SnapshotEmptyRingSkipsGracefully) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_snap_empty";
+    std::filesystem::remove_all(dir);
+    core::AlertStore::instance().init((dir / "state").string());
+    nlohmann::json extra = {{"snapshot", {{"enabled", true}, {"output_dir", (dir / "snaps").string()}}}};
+    auto rec = makeRecorder(dir, 0.5, 0, 1, extra);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+    rec->pushData(makeTestAlert(1000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop(); collect->stop();
+    EXPECT_EQ(countJpg(dir / "snaps"), 0);
+    std::filesystem::remove_all(dir);
+}

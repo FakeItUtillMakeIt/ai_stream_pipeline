@@ -3,6 +3,7 @@
 #include "3rd_party/log_mgr/log_mgr.h"
 #include "registry/node_factory.h"
 #include "utils/evidence_path.h"
+#include "utils/snapshot_decode.h"
 #include "utils/time_util.h"
 
 #include <algorithm>
@@ -70,6 +71,13 @@ bool EvidenceRecorderNode::configureImpl(const std::string& node_id,
         retention_hours_ = std::max(0, params.value("retention_hours", retention_hours_));
         check_interval_min_ = std::max(1, params.value("check_interval_min", check_interval_min_));
 
+        if (params.contains("snapshot") && params["snapshot"].is_object()) {
+            const auto& sn = params["snapshot"];
+            snapshot_enabled_ = sn.value("enabled", snapshot_enabled_);
+            snapshot_dir_ = sn.value("output_dir", snapshot_dir_);
+            snapshot_quality_ = std::max(1, std::min(100, sn.value("quality", snapshot_quality_)));
+        }
+
         // ring 必须覆盖 pre-roll，否则关键帧会在事件前被裁掉。
         const int required_ring = static_cast<int>(std::ceil(pre_seconds_));
         if (ring_seconds_ < required_ring) {
@@ -107,9 +115,16 @@ bool EvidenceRecorderNode::onStartup() {
     muxer_.reset();
     current_path_.clear();
 
+    resolved_snapshot_dir_ = utils::evidenceSubdir(snapshot_dir_, pipelineId());
+    if (snapshot_enabled_) {
+        std::error_code sec;
+        std::filesystem::create_directories(resolved_snapshot_dir_, sec);
+    }
+
     if (retention_hours_ > 0) {
         VideoRolloverConfig rc;
         rc.video_dir = resolved_dir_;
+        rc.snapshot_dir = snapshot_enabled_ ? resolved_snapshot_dir_ : "";
         rc.retention_hours = static_cast<uint32_t>(retention_hours_);
         rc.check_interval_min = static_cast<uint32_t>(check_interval_min_);
         rc.enabled = true;
@@ -223,13 +238,13 @@ void EvidenceRecorderNode::onAlert(
     bool triggered = false;
     int64_t event_ts = fallback_ts;
     std::string trigger_name = filename_prefix_;
-    std::vector<const rules::AlertEvent*> triggered_events;
+    std::vector<rules::AlertEvent*> triggered_events;
 
-    for (const auto& result : packet->alert_result) {
+    for (auto& result : packet->alert_result) {
         if (result.rule_status == rules::RuleStatus::RULE_STATUS_FAIL) continue;
         if (result.alert_events.empty()) continue;
 
-        for (const auto& event : result.alert_events) {
+        for (auto& event : result.alert_events) {
             const int64_t ts = event.detect_ms > 0 ? event.detect_ms : fallback_ts;
             if (ts <= 0) continue;
 
@@ -256,6 +271,35 @@ void EvidenceRecorderNode::onAlert(
     }
 
     if (triggered) {
+        // 快照：从编码包环一次性解码事件帧（编码包来自 draw 之后，自带 OSD），
+        // 挂到告警事件 extra_data → 随广播给 vlm_gate，并经 buildAlertRecord
+        // 补进 pre_gate.snapshot。失败仅跳过，不影响片段与告警链路。
+        if (snapshot_enabled_) {
+            std::string serr;
+            const int64_t wall = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+            const std::string label = utils::sanitizePathComponent(
+                trigger_name.empty() ? filename_prefix_ : trigger_name);
+            std::error_code sec;
+            std::filesystem::create_directories(resolved_snapshot_dir_, sec);
+            std::filesystem::path spath;
+            int64_t unique = wall;
+            for (;;) {
+                spath = std::filesystem::path(resolved_snapshot_dir_) /
+                        (label + "_" + formatEvidenceTimestamp(unique) + ".jpg");
+                if (!std::filesystem::exists(spath, sec)) break;
+                ++unique;
+            }
+            if (utils::snapshotFromEncodedRing(ring_, event_ts, spath.string(),
+                                               snapshot_quality_, serr)) {
+                for (auto* ev : triggered_events) {
+                    if (!ev->extra_data.is_object()) ev->extra_data = nlohmann::json::object();
+                    ev->extra_data["snapshot_path"] = spath.string();
+                }
+                last_snapshot_path_ = spath.string();
+            } else {
+                LOG_WARN_FMT("[EvidenceRecorder] snapshot skipped: {}", serr);
+            }
+        }
         // Append alert records for each triggered event
         const std::string pid = pipelineId();
         const int64_t trigger_time_ts = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
