@@ -445,18 +445,22 @@ TEST(EvidenceRecorder, FilenameMatchesEvidenceUiPattern) {
 TEST(EvidenceRecorder, RetentionDeletesExpiredClips) {
     auto dir = uniqueTestDir("evid_rec_retention");
     std::filesystem::create_directories(dir / "video");
+    std::filesystem::create_directories(dir / "snapshots");
     const auto old_clip = dir / "video" / "old_clip.mp4";
-    {
-        std::ofstream out(old_clip, std::ios::binary);
+    const auto old_snap = dir / "snapshots" / "old_snap.jpg";
+    for (const auto& f : {old_clip, old_snap}) {
+        std::ofstream out(f, std::ios::binary);
         out << "old";
+        out.close();
+        std::filesystem::last_write_time(
+            f, std::filesystem::file_time_type::clock::now() - std::chrono::hours(2));
     }
-    std::filesystem::last_write_time(
-        old_clip, std::filesystem::file_time_type::clock::now() - std::chrono::hours(2));
 
     auto rec = makeRecorder(dir, 0.5, 1, 1);
     ASSERT_NE(rec, nullptr);
     ASSERT_TRUE(rec->start());
     EXPECT_TRUE(waitUntil([&] { return !std::filesystem::exists(old_clip); }, 3000));
+    EXPECT_TRUE(waitUntil([&] { return !std::filesystem::exists(old_snap); }, 3000));
     rec->stop();
 }
 

@@ -20,11 +20,12 @@ bool snapshotFromEncodedRing(
         std::string& err) {
     if (ring.empty()) { err = "empty ring"; return false; }
 
-    // 回放/缓存告警的 detect_ms 可能早于 ring 窗口（ AlertNode 跳帧回放），
-    // 夹取到环内：旧事件取当前帧（告警被处理的时刻）。
-    const int64_t target = std::clamp(target_ts_ms,
-                                      ring.front()->timestamp_ms,
-                                      ring.back()->timestamp_ms);
+    // 回放/缓存告警的 detect_ms 可能早于 ring 窗口（AlertNode 跳帧回放，
+    // 原始事件帧已出环不可恢复）：取环内最新帧=告警被处理的时刻（此时
+    // 推理与告警 OSD 已活跃）；晚于环尾 likewise 取最新。
+    const int64_t target = target_ts_ms < ring.front()->timestamp_ms
+        ? ring.back()->timestamp_ms
+        : std::min(target_ts_ms, ring.back()->timestamp_ms);
     // 起点：≤ target 的最近关键帧；GOP 大于 ring 窗口时回退环内第一个
     // 关键帧（与 startClip pre-roll 回退一致）；终点：≤ target 的最后包。
     int start = -1;

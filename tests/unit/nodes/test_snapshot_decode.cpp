@@ -4,6 +4,7 @@
 #include "ai_stream/core/packet.h"
 #include <opencv2/opencv.hpp>
 #include <deque>
+#include <fstream>
 #include <filesystem>
 #include <memory>
 
@@ -83,5 +84,12 @@ TEST(SnapshotDecode, TargetOlderThanRingClamps) {
     auto ring = makeRing(pkts);   // ts 1000..3360
     std::string err;
     EXPECT_TRUE(utils::snapshotFromEncodedRing(ring, 125, (dir / "c.jpg").string(), 90, err)) << err;
+    // 旧事件取最新帧：与显式以环尾 ts 为 target 的快照逐字节一致
+    EXPECT_TRUE(utils::snapshotFromEncodedRing(
+        ring, ring.back()->timestamp_ms, (dir / "tail.jpg").string(), 90, err)) << err;
+    std::ifstream a(dir / "c.jpg", std::ios::binary), b(dir / "tail.jpg", std::ios::binary);
+    std::string ba((std::istreambuf_iterator<char>(a)), std::istreambuf_iterator<char>());
+    std::string bb((std::istreambuf_iterator<char>(b)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(ba, bb);
     std::filesystem::remove_all(dir);
 }

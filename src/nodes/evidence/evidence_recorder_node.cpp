@@ -149,7 +149,7 @@ bool EvidenceRecorderNode::onStartup() {
     if (retention_hours_ > 0) {
         VideoRolloverConfig rc;
         rc.video_dir = resolved_dir_;
-        rc.snapshot_dir = snapshot_enabled_ ? resolved_snapshot_dir_ : "";
+        rc.snapshot_dir = resolved_snapshot_dir_;  // 历史快照也需清理，不受当前开关影响
         rc.retention_hours = static_cast<uint32_t>(retention_hours_);
         rc.check_interval_min = static_cast<uint32_t>(check_interval_min_);
         rc.enabled = true;
