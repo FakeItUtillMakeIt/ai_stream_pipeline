@@ -5,6 +5,8 @@
 #include "ai_stream/core/alert_store.h"
 #include "sink/encoded_packet_muxer.h"
 #include "video_rollover.h"
+#include "ftp_uploader.h"
+#include "utils/snapshot_decode.h"
 
 #include <atomic>
 #include <deque>
@@ -35,6 +37,8 @@ public:
                        const nlohmann::json& params) override;
 
     bool isRecording() const { return recording_.load(); }
+    size_t ftpFailedCount() const { return ftp_uploader_.failedCount(); }
+    size_t ftpUploadedCount() const { return ftp_uploader_.uploadedCount(); }
 
 protected:
     bool onStartup() override;
@@ -51,7 +55,7 @@ private:
     void failAndDisable(const std::string& reason);
     int64_t postRollMs() const;
 
-    std::string output_dir_ = "./evidence_event";
+    std::string output_dir_ = "./evidence";
     std::string resolved_dir_;
     int ring_seconds_ = 8;
     size_t max_ring_packets_ = 1024;
@@ -75,6 +79,21 @@ private:
     int64_t last_alert_detect_ms_ = 0;
     std::string current_path_;
     std::vector<std::pair<std::string, int64_t>> clip_uids_;  // uid + trigger_time_ts
+
+    // 快照（告警触发时从编码包环一次性解码，自带 OSD）
+    bool snapshot_enabled_ = false;
+    std::string snapshot_dir_;  // 空=派生 <output_dir>/snapshots
+    std::string resolved_snapshot_dir_;
+    int snapshot_quality_ = 90;
+    int snapshot_delay_frames_ = 3;   // 告警→draw→encode 链路延迟，等面板入流再截
+    int snapshot_pending_ = 0;
+    std::string pending_snapshot_path_;
+    std::string last_snapshot_path_;
+
+    // FTP 上传（复用 FtpUploader：异步队列/重试/TLS/传后删除）
+    bool ftp_enabled_ = false;
+    FtpConfig ftp_config_;
+    FtpUploader ftp_uploader_;
 };
 
 } // namespace nodes

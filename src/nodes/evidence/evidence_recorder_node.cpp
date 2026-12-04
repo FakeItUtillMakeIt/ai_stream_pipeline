@@ -3,6 +3,7 @@
 #include "3rd_party/log_mgr/log_mgr.h"
 #include "registry/node_factory.h"
 #include "utils/evidence_path.h"
+#include "utils/snapshot_decode.h"
 #include "utils/time_util.h"
 
 #include <algorithm>
@@ -70,6 +71,26 @@ bool EvidenceRecorderNode::configureImpl(const std::string& node_id,
         retention_hours_ = std::max(0, params.value("retention_hours", retention_hours_));
         check_interval_min_ = std::max(1, params.value("check_interval_min", check_interval_min_));
 
+        if (params.contains("ftp") && params["ftp"].is_object()) {
+            const auto& f = params["ftp"];
+            ftp_enabled_ = f.value("enabled", ftp_enabled_);
+            ftp_config_.server = f.value("server", ftp_config_.server);
+            ftp_config_.port = f.value("port", ftp_config_.port);
+            ftp_config_.username = f.value("username", ftp_config_.username);
+            ftp_config_.password = f.value("password", ftp_config_.password);
+            ftp_config_.remote_dir = f.value("remote_dir", ftp_config_.remote_dir);
+            ftp_config_.use_tls = f.value("use_tls", ftp_config_.use_tls);
+            ftp_config_.delete_after_upload = f.value("delete_after_upload", ftp_config_.delete_after_upload);
+            ftp_config_.max_retry = f.value("max_retry", ftp_config_.max_retry);
+        }
+        if (params.contains("snapshot") && params["snapshot"].is_object()) {
+            const auto& sn = params["snapshot"];
+            snapshot_enabled_ = sn.value("enabled", snapshot_enabled_);
+            snapshot_dir_ = sn.value("output_dir", std::string());  // 缺省派生
+            snapshot_quality_ = std::max(1, std::min(100, sn.value("quality", snapshot_quality_)));
+            snapshot_delay_frames_ = std::max(0, sn.value("delay_frames", snapshot_delay_frames_));
+        }
+
         // ring 必须覆盖 pre-roll，否则关键帧会在事件前被裁掉。
         const int required_ring = static_cast<int>(std::ceil(pre_seconds_));
         if (ring_seconds_ < required_ring) {
@@ -85,7 +106,9 @@ bool EvidenceRecorderNode::configureImpl(const std::string& node_id,
 }
 
 bool EvidenceRecorderNode::onStartup() {
-    resolved_dir_ = utils::evidenceSubdir(output_dir_, pipelineId());
+    // 统一布局：<output_dir>/video/<pid> 片段 + <output_dir>/snapshots/<pid> 快照
+    resolved_dir_ = utils::evidenceSubdir(
+        (std::filesystem::path(output_dir_) / "video").generic_string(), pipelineId());
     std::error_code ec;
     std::filesystem::create_directories(resolved_dir_, ec);
     if (ec) {
@@ -107,9 +130,27 @@ bool EvidenceRecorderNode::onStartup() {
     muxer_.reset();
     current_path_.clear();
 
+    if (ftp_enabled_) {
+        ftp_uploader_.setLogContext(pipelineId(), name_);
+        if (!ftp_uploader_.initialize(ftp_config_)) {
+            LOG_WARN("[EvidenceRecorder] FTP init failed; evidence stays local");
+            ftp_enabled_ = false;
+        }
+    }
+
+    const std::string snap_base = snapshot_dir_.empty()
+        ? (std::filesystem::path(output_dir_) / "snapshots").generic_string()
+        : snapshot_dir_;
+    resolved_snapshot_dir_ = utils::evidenceSubdir(snap_base, pipelineId());
+    if (snapshot_enabled_) {
+        std::error_code sec;
+        std::filesystem::create_directories(resolved_snapshot_dir_, sec);
+    }
+
     if (retention_hours_ > 0) {
         VideoRolloverConfig rc;
         rc.video_dir = resolved_dir_;
+        rc.snapshot_dir = resolved_snapshot_dir_;  // 历史快照也需清理，不受当前开关影响
         rc.retention_hours = static_cast<uint32_t>(retention_hours_);
         rc.check_interval_min = static_cast<uint32_t>(check_interval_min_);
         rc.enabled = true;
@@ -124,6 +165,7 @@ bool EvidenceRecorderNode::onStartup() {
 }
 
 void EvidenceRecorderNode::onShutdown() {
+    ftp_uploader_.shutdown();
     rollover_.stop();
     finishClip();
     ring_.clear();
@@ -198,6 +240,19 @@ void EvidenceRecorderNode::onEncoded(
     last_packet_wall_ms_ = now;
     trimRing(ts);
 
+    if (snapshot_pending_ > 0 && --snapshot_pending_ == 0 &&
+        !pending_snapshot_path_.empty()) {
+        std::string serr;
+        if (utils::snapshotFromEncodedRing(ring_, ring_.back()->timestamp_ms,
+                                           pending_snapshot_path_, snapshot_quality_, serr)) {
+            last_snapshot_path_ = pending_snapshot_path_;
+            if (ftp_enabled_) ftp_uploader_.enqueue(last_snapshot_path_);
+        } else {
+            LOG_WARN_FMT("[EvidenceRecorder] snapshot skipped: {}", serr);
+        }
+        pending_snapshot_path_.clear();
+    }
+
     if (!recording_.load() || !muxer_) return;
 
     if (!muxer_->write(*ring_.back())) {
@@ -221,16 +276,15 @@ void EvidenceRecorderNode::onAlert(
         : last_packet_ts_;
 
     bool triggered = false;
-    bool extended = false;
     int64_t event_ts = fallback_ts;
     std::string trigger_name = filename_prefix_;
-    std::vector<const rules::AlertEvent*> triggered_events;
+    std::vector<rules::AlertEvent*> triggered_events;
 
-    for (const auto& result : packet->alert_result) {
+    for (auto& result : packet->alert_result) {
         if (result.rule_status == rules::RuleStatus::RULE_STATUS_FAIL) continue;
         if (result.alert_events.empty()) continue;
 
-        for (const auto& event : result.alert_events) {
+        for (auto& event : result.alert_events) {
             const int64_t ts = event.detect_ms > 0 ? event.detect_ms : fallback_ts;
             if (ts <= 0) continue;
 
@@ -250,15 +304,40 @@ void EvidenceRecorderNode::onAlert(
                     ? event.alert_name
                     : (!result.rule_name.empty() ? result.rule_name : filename_prefix_);
                 triggered_events.push_back(&event);
-            } else if (event.status == rules::AlertStatus::ALERT_STATUS_LAST &&
-                       recording_.load()) {
-                extended = true;
-                event_ts = std::max(event_ts, ts);
             }
+            // LAST（持续告警）不再延长片段：与旧 evidence 节点一致，
+            // 片段只覆盖触发时刻前后 pre/post 窗口，到点即收尾。
         }
     }
 
     if (triggered) {
+        // 快照：从编码包环一次性解码事件帧（编码包来自 draw 之后，自带 OSD），
+        // 挂到告警事件 extra_data → 随广播给 vlm_gate，并经 buildAlertRecord
+        // 补进 pre_gate.snapshot。失败仅跳过，不影响片段与告警链路。
+        if (snapshot_enabled_) {
+            std::string serr;
+            const int64_t wall = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+            const std::string label = utils::sanitizePathComponent(
+                trigger_name.empty() ? filename_prefix_ : trigger_name);
+            std::error_code sec;
+            std::filesystem::create_directories(resolved_snapshot_dir_, sec);
+            std::filesystem::path spath;
+            int64_t unique = wall;
+            for (;;) {
+                spath = std::filesystem::path(resolved_snapshot_dir_) /
+                        (label + "_" + formatEvidenceTimestamp(unique) + ".jpg");
+                if (!std::filesystem::exists(spath, sec)) break;
+                ++unique;
+            }
+            // 面板在告警处理后 1-2 帧才入流（alert→overlay→merge→draw→encode），
+            // 立即截会截到面板前帧；挂起 delay_frames 个编码包后再截环尾帧。
+            for (auto* ev : triggered_events) {
+                if (!ev->extra_data.is_object()) ev->extra_data = nlohmann::json::object();
+                ev->extra_data["snapshot_path"] = spath.string();
+            }
+            pending_snapshot_path_ = spath.string();
+            snapshot_pending_ = snapshot_delay_frames_ + 1;
+        }
         // Append alert records for each triggered event
         const std::string pid = pipelineId();
         const int64_t trigger_time_ts = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
@@ -279,12 +358,10 @@ void EvidenceRecorderNode::onAlert(
         if (!recording_.load()) {
             startClip(event_ts, trigger_name);
         } else {
-            last_event_ms_ = std::max(last_event_ms_, event_ts);
-            last_event_wall_ms_ = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+            // 与旧 evidence 节点相同：录制中忽略新触发（不延长窗口）。
+            // 告警记录与 uid 关联已在上面完成，片段收尾时统一回填。
+            LOG_INFO("[EvidenceRecorder] Already recording, ignoring new trigger");
         }
-    } else if (extended) {
-        last_event_ms_ = std::max(last_event_ms_, event_ts);
-        last_event_wall_ms_ = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
     }
 }
 
@@ -374,14 +451,23 @@ void EvidenceRecorderNode::finishClip() {
     } else if (!clip_failed_ && !current_path_.empty() && !clip_uids_.empty()) {
         // Success path: backfill event_clip for each uid
         std::error_code ec;
-        std::string rel = std::filesystem::relative(current_path_,
-                              std::filesystem::current_path(), ec).generic_string();
-        if (!ec && !rel.empty()) {
+        const auto cwd = std::filesystem::current_path(ec);
+        std::string rel;
+        if (!ec) {
+            rel = std::filesystem::relative(current_path_, cwd, ec).generic_string();
+        }
+        if (ec || rel.empty()) {
+            LOG_WARN_FMT("[EvidenceRecorder] event_clip backfill skipped: relative path failed ({})",
+                         ec.message());
+        } else {
             for (const auto& [uid, trigger_ts] : clip_uids_) {
-                nlohmann::json patch = {{"uid", uid}, {"event_clip", rel}, {"ts", trigger_ts}};
-                core::AlertStore::instance().append(std::move(patch));
+                nlohmann::json patch = {{"event_clip", rel}, {"ts", trigger_ts}};
+                core::AlertStore::instance().patchExisting(uid, patch);
             }
         }
+    }
+    if (!clip_failed_ && !current_path_.empty() && ftp_enabled_) {
+        ftp_uploader_.enqueue(current_path_);
     }
     recording_ = false;
     clip_failed_ = false;

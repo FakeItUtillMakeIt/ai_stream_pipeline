@@ -58,14 +58,14 @@ private:
 int countMp4(const std::filesystem::path& dir) {
     int count = 0;
     if (!std::filesystem::exists(dir)) return 0;
-    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir)) {
         if (e.path().extension() == ".mp4") count++;
     }
     return count;
 }
 
 std::filesystem::path firstMp4(const std::filesystem::path& dir) {
-    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir)) {
         if (e.path().extension() == ".mp4") return e.path();
     }
     return {};
@@ -95,6 +95,14 @@ bool probeMp4(const std::filesystem::path& path) {
     return ok;
 }
 
+double mp4DurationSec(const std::filesystem::path& path) {
+    AVFormatContext* in = nullptr;
+    if (avformat_open_input(&in, path.c_str(), nullptr, nullptr) != 0) return -1;
+    double sec = in->duration > 0 ? static_cast<double>(in->duration) / AV_TIME_BASE : -1;
+    avformat_close_input(&in);
+    return sec;
+}
+
 bool waitUntil(const std::function<bool()>& pred, int timeout_ms = 3000) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
@@ -108,7 +116,8 @@ bool waitUntil(const std::function<bool()>& pred, int timeout_ms = 3000) {
 std::shared_ptr<EvidenceRecorderNode> makeRecorder(const std::filesystem::path& dir,
                                                    double post_seconds = 0.5,
                                                    int retention_hours = 0,
-                                                   int check_interval_min = 1) {
+                                                   int check_interval_min = 1,
+                                                   const nlohmann::json& extra = nlohmann::json::object()) {
     auto rec = std::make_shared<EvidenceRecorderNode>();
     nlohmann::json params = {
         {"output_dir", dir.string()},
@@ -120,8 +129,17 @@ std::shared_ptr<EvidenceRecorderNode> makeRecorder(const std::filesystem::path& 
         {"check_interval_min", check_interval_min},
         {"queue", {{"capacity", 256}}}
     };
+    for (auto it = extra.begin(); it != extra.end(); ++it) params[it.key()] = it.value();
     if (!rec->configure("rec", params)) return nullptr;
     return rec;
+}
+
+int countJpg(const std::filesystem::path& dir) {
+    int n = 0;
+    if (!std::filesystem::exists(dir)) return 0;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir))
+        if (e.path().extension() == ".jpg") n++;
+    return n;
 }
 
 } // namespace
@@ -162,10 +180,12 @@ TEST(EvidenceRecorder, StartsAtKeyframeAndWritesPreRoll) {
     avformat_close_input(&in);
 }
 
-TEST(EvidenceRecorder, ExtendsOverlappingAlert) {
+// 与旧 evidence 节点相同语义：片段只覆盖触发时刻前后 pre/post 窗口。
+// 录制中到达的新 OCCUR 被忽略（不延长）， LAST 持续告警也不延长。
+TEST(EvidenceRecorder, OverlappingOccurDoesNotExtendClip) {
     auto dir = std::filesystem::temp_directory_path() / "evid_rec_overlap";
     std::filesystem::remove_all(dir);
-    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 100);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 300);
     ASSERT_FALSE(packets.empty());
 
     auto rec = makeRecorder(dir, 2.0);
@@ -177,17 +197,60 @@ TEST(EvidenceRecorder, ExtendsOverlappingAlert) {
 
     size_t i = 0;
     pushUntil(rec, packets, i, 3000);
-    rec->pushData(makeTestAlert(3000));
+    rec->pushData(makeTestAlert(3000));          // 触发：post 窗口到 5000
     pushUntil(rec, packets, i, 4000);
-    rec->pushData(makeTestAlert(4000));
-    pushUntil(rec, packets, i, 5000);
+    rec->pushData(makeTestAlert(4000));          // 录制中的新 OCCUR：忽略，不延长
+    pushUntil(rec, packets, i, 5500);
+    rec->pushData(makeTestAlert(5500));          // 首段应已在 5000 关闭 → 开第二段
+    pushUntil(rec, packets, i, 7000);
     pushStreamEnd(rec);
     ASSERT_TRUE(collect->waitForEnd());
-
     rec->stop();
     collect->stop();
 
-    EXPECT_EQ(countMp4(dir), 1);
+    // 旧延长语义：4000 的 OCCUR 把窗口拖到 6000，5500 的触发被吞 → 只有 1 段。
+    // 新语义（与旧 evidence 节点一致）：5000 收尾，5500 开新段 → 2 段。
+    EXPECT_EQ(countMp4(dir), 2) << "重叠 OCCUR 延长了首段，吞掉了后续触发";
+}
+
+// 持续告警（LAST 流 + 持续供帧）不得把片段变成无限长录像：
+// 触发后 post 窗口一到就关闭；之后新的独立 OCCUR 开新片段。
+TEST(EvidenceRecorder, ContinuousAlertClosesAtPostWindow) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_continuous";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 300);
+    ASSERT_FALSE(packets.empty());
+
+    auto rec = makeRecorder(dir, 2.0);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 2000);
+    rec->pushData(makeTestAlert(2000));          // 触发：post 窗口到 4000
+    // 持续 LAST 告警 + 持续供帧到 ~13s（模拟全天入侵）
+    for (int64_t t = 2500; t <= 12000; t += 500) {
+        pushUntil(rec, packets, i, t);
+        rec->pushData(makeTestAlert(t, rules::AlertStatus::ALERT_STATUS_LAST));
+    }
+    ASSERT_TRUE(waitUntil([&] { auto f = firstMp4(dir); return !f.empty() && probeMp4(f); }))
+        << "持续告警下片段未关闭";
+    const double dur = mp4DurationSec(firstMp4(dir));
+    EXPECT_GT(dur, 0);
+    EXPECT_LE(dur, 3.0 + 0.6) << "首段应约 pre+post≈3s，持续告警把它拉长到 " << dur << "s";
+
+    // 关闭后新的独立 OCCUR → 新片段
+    pushUntil(rec, packets, i, 12500);
+    rec->pushData(makeTestAlert(12500));
+    pushUntil(rec, packets, i, 12960);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop();
+    collect->stop();
+    EXPECT_EQ(countMp4(dir), 2);
 }
 
 TEST(EvidenceRecorder, StreamEndClosesActiveRecording) {
@@ -381,18 +444,23 @@ TEST(EvidenceRecorder, FilenameMatchesEvidenceUiPattern) {
 
 TEST(EvidenceRecorder, RetentionDeletesExpiredClips) {
     auto dir = uniqueTestDir("evid_rec_retention");
-    const auto old_clip = dir / "old_clip.mp4";
-    {
-        std::ofstream out(old_clip, std::ios::binary);
+    std::filesystem::create_directories(dir / "video");
+    std::filesystem::create_directories(dir / "snapshots");
+    const auto old_clip = dir / "video" / "old_clip.mp4";
+    const auto old_snap = dir / "snapshots" / "old_snap.jpg";
+    for (const auto& f : {old_clip, old_snap}) {
+        std::ofstream out(f, std::ios::binary);
         out << "old";
+        out.close();
+        std::filesystem::last_write_time(
+            f, std::filesystem::file_time_type::clock::now() - std::chrono::hours(2));
     }
-    std::filesystem::last_write_time(
-        old_clip, std::filesystem::file_time_type::clock::now() - std::chrono::hours(2));
 
     auto rec = makeRecorder(dir, 0.5, 1, 1);
     ASSERT_NE(rec, nullptr);
     ASSERT_TRUE(rec->start());
     EXPECT_TRUE(waitUntil([&] { return !std::filesystem::exists(old_clip); }, 3000));
+    EXPECT_TRUE(waitUntil([&] { return !std::filesystem::exists(old_snap); }, 3000));
     rec->stop();
 }
 
@@ -758,3 +826,111 @@ TEST(EvidenceRecorder, DedupAlertReplaysNoDuplicateRecord) {
     EXPECT_EQ(count, 1) << "Expected exactly 1 record for uid " << expected_uid;
 }
 
+
+// 快照：告警触发 → JPEG 落盘 + 记录 pre_gate.snapshot（uid 公式不变）。
+TEST(EvidenceRecorder, SnapshotOnAlertLinksRecordAndPacket) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_snap";
+    std::filesystem::remove_all(dir);
+    core::AlertStore::instance().init((dir / "state").string());
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 80);
+    ASSERT_FALSE(packets.empty());
+
+    nlohmann::json extra = {{"snapshot", {{"enabled", true}, {"output_dir", (dir / "snaps").string()}}}};
+    auto rec = makeRecorder(dir, 0.5, 0, 1, extra);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(makeTestAlert(3000));
+    pushUntil(rec, packets, i, 4500);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop();
+    collect->stop();
+
+    EXPECT_GE(countJpg(dir / "snaps"), 1);
+    int total = 0;
+    auto q = core::AlertStore::instance().query("", "", "", "", 0, 0, "", 10, 0, total);
+    ASSERT_TRUE(q.contains("items"));
+    ASSERT_FALSE(q["items"].empty());
+    const auto& rec0 = q["items"][0];
+    EXPECT_TRUE(rec0.contains("pre_gate"));
+    EXPECT_FALSE(rec0["pre_gate"].value("snapshot", std::string()).empty());
+    std::filesystem::remove_all(dir);
+}
+
+TEST(EvidenceRecorder, SnapshotDisabledNoJpeg) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_snap_off";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 60);
+    ASSERT_FALSE(packets.empty());
+    auto rec = makeRecorder(dir);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(makeTestAlert(3000));
+    pushUntil(rec, packets, i, 4000);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop(); collect->stop();
+    EXPECT_EQ(countJpg(dir), 0);
+    EXPECT_GE(countMp4(dir), 1);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(EvidenceRecorder, SnapshotEmptyRingSkipsGracefully) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_snap_empty";
+    std::filesystem::remove_all(dir);
+    core::AlertStore::instance().init((dir / "state").string());
+    nlohmann::json extra = {{"snapshot", {{"enabled", true}, {"output_dir", (dir / "snaps").string()}}}};
+    auto rec = makeRecorder(dir, 0.5, 0, 1, extra);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+    rec->pushData(makeTestAlert(1000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop(); collect->stop();
+    EXPECT_EQ(countJpg(dir / "snaps"), 0);
+    std::filesystem::remove_all(dir);
+}
+
+// FTP 不可达：上传失败计数可见、本地证据保留、节点不阻塞不崩（失败隔离）。
+TEST(EvidenceRecorder, FtpUnreachableIsolatedFromRecording) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_ftp";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 60);
+    ASSERT_FALSE(packets.empty());
+    nlohmann::json extra = {{"ftp", {
+        {"enabled", true}, {"server", "127.0.0.1"}, {"port", 1},
+        {"username", "u"}, {"password", "p"}, {"remote_dir", "/evidence"},
+        {"delete_after_upload", false}, {"max_retry", 0}}}};
+    auto rec = makeRecorder(dir, 0.5, 0, 1, extra);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(makeTestAlert(3000));
+    pushUntil(rec, packets, i, 4000);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    EXPECT_GT(rec->ftpFailedCount(), 0u);   // 上传确实发生且失败（不可达）
+    EXPECT_GE(countMp4(dir), 1);            // 本地证据保留
+    rec->stop(); collect->stop();
+    std::filesystem::remove_all(dir);
+}

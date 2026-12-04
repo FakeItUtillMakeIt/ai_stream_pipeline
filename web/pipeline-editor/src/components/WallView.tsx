@@ -292,6 +292,7 @@ export default function WallView({ settings, onBack }: Props) {
                   <i key={i} className={'wall-enc-cell' + (i < encoder.hw_used ? ' on' : '')}
                      title={i < encoder.hw_used ? `已占用 ${i + 1}/${encoder.hw_limit}` : `空闲 ${i + 1}/${encoder.hw_limit}`} />
                 ))}
+                {encoder.hw_limit > 32 && <span className="wall-enc-note">+{encoder.hw_limit - 32}</span>}
               </div>
             )}
             <div className="wall-enc-foot">
@@ -305,7 +306,7 @@ export default function WallView({ settings, onBack }: Props) {
                 ) : (
                   <span className="wall-enc-note">无降级管线</span>
                 )
-              ) : <span className="wall-enc-note">后端未上报编码预算（旧版本）</span>}
+              ) : <span className="wall-enc-note">{runtime.error || '后端未上报编码预算（旧版本）'}</span>}
             </div>
           </section>
 
@@ -346,7 +347,7 @@ export default function WallView({ settings, onBack }: Props) {
                   <div className="wall-batch-row" key={w.label || w.model_path || i} title={w.model_path || ''}>
                     <span>{modelBasename(w.model_path)}</span>
                     <b>batch {Number(w.avg_batch || 0).toFixed(2)}</b>
-                    <i>{clients} 路 · wait {wait}ms · 推理 {Number(w.avg_infer_ms || 0).toFixed(1)} ms · 队列 {depth}</i>
+                    <i>{clients} 路 · wait {wait}ms · 推理 {Number(w.avg_infer_ms || 0).toFixed(1)} ms/批{Number(w.avg_batch || 0) > 0 ? ` (${(Number(w.avg_infer_ms || 0) / Number(w.avg_batch)).toFixed(1)} ms/帧)` : ''} · 队列 {depth}</i>
                     <div className="wall-progress"><i style={{ width: `${queueRatio}%` }} /></div>
                   </div>
                 );
@@ -394,16 +395,16 @@ export default function WallView({ settings, onBack }: Props) {
                   const media = rt?.mediaFps;
                   const n = inferByPipeline[p.id];
                   const aiTarget = n ? n.targetFps : 0;
-                  const aiActual = n ? n.actualFps : 0;
+                  const aiActual = rt?.aiFps ?? 0;   // 节点实际处理速率（调度器 actual 是合批吞吐，虚高）
                   const encBadge = wallEncoderBadge(p.running, rt);
                   return (
                     <div className="wall-cell-bottom">
                       <div className="wall-cell-enc">
                         <span>{p.state || (p.running ? 'running' : 'stopped')}</span>
-                        {encBadge === 'hw' && <em className="ok">硬编</em>}
-                        {encBadge === 'soft-fallback' && <em className="warn">软编·降级</em>}
-                        {encBadge === 'soft' && <em>软编</em>}
-                        {n && <span className="dim"> · 推理 {aiTarget > 0 ? aiTarget.toFixed(1) : '∞'}/{aiActual.toFixed(1)}</span>}
+                        {rt?.mediaFps !== undefined && encBadge === 'hw' && <em className="ok">硬编</em>}
+                        {rt?.mediaFps !== undefined && encBadge === 'soft-fallback' && <em className="warn">软编·降级</em>}
+                        {rt?.mediaFps !== undefined && encBadge === 'soft' && <em>软编</em>}
+                        {n && <span className="dim"> · AI {aiActual.toFixed(1)} fps{aiTarget > 0 ? ` / 目标${aiTarget.toFixed(1)}` : ''}</span>}
                       </div>
                       {p.running && (
                         <div className="wall-cell-fps">
@@ -412,10 +413,10 @@ export default function WallView({ settings, onBack }: Props) {
                             <div className="bar thin"><i className="blue" style={{ width: `${Math.min(100, (media ?? 0) / 30 * 100)}%` }} /></div>
                             <span>{media !== undefined ? media.toFixed(1) : '—'}</span>
                           </div>
-                          <div className="wall-fps-row" title="AI 面：调度目标/实际推理 FPS">
+                          <div className="wall-fps-row" title="AI 面：实际推理 FPS（节点处理速率）/ 调度目标">
                             <b>AI</b>
                             <div className="bar thin"><i style={{ width: `${aiTarget > 0 ? Math.min(100, aiActual / aiTarget * 100) : (aiActual > 0 ? 100 : 0)}%` }} /></div>
-                            <span>{n ? `${aiActual.toFixed(1)}/${aiTarget > 0 ? aiTarget.toFixed(1) : '∞'}` : '—'}</span>
+                            <span>{n ? `${aiActual.toFixed(1)}${aiTarget > 0 ? '/' + aiTarget.toFixed(1) : ''}` : '—'}</span>
                           </div>
                         </div>
                       )}

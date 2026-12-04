@@ -169,7 +169,7 @@
 .wall-cell.live { box-shadow: inset 0 0 18px rgba(39, 214, 255, .06); }
 .wall-cell::after { content: ''; position: absolute; inset: 0; pointer-events: none; border: 1px solid rgba(39, 214, 255, .08); }
 .wall-cell .pcv-live { position: absolute; inset: 0; }
-.wall-cell .pcv-video { width: 100%; height: 100%; object-fit: cover; }
+.wall-cell .pcv-video { width: 100%; height: 100%; object-fit: contain; }
 .wall-cell-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #45657f; font-size: 12px; background: repeating-linear-gradient(45deg, #050b13, #050b13 8px, #07111d 8px, #07111d 16px); }
 .wall-cell-top { position: absolute; top: 0; left: 0; right: 0; z-index: 4; display: flex; align-items: center; gap: 6px; padding: 4px 6px; background: linear-gradient(180deg, rgba(0, 8, 16, .82), transparent); font-size: 10px; }
 .wall-cell-top b { font-weight: 500; color: #d7efff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

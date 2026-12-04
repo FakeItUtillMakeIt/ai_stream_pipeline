@@ -34,7 +34,7 @@
                 "type": "detection_infer",
                 "params": {
                     "detector_config": {
-                        "model_path": "/home/sevnce/project/ai_stream_pipeline/models/yoloe/yoloe_v8s_child_wall_gate.engine",
+                        "model_path": "/home/sevnce/project/ai_stream_pipeline/models/yolo_detect/yoloe_v8s_child_wall_gate.engine",
                         "conf_threshold": 0.25,
                         "nms_threshold": 0.4,
                         "input_size": {
@@ -56,7 +56,7 @@
                 "type": "detection_infer",
                 "params": {
                     "detector_config": {
-                        "model_path": "/home/sevnce/project/ai_stream_pipeline/models/sevncevision/20260921_sevnce_9_cls_nms_trans_640.engine",
+                        "model_path": "/home/sevnce/project/ai_stream_pipeline/models/yolo_detect/20260921_sevnce_9_cls_nms_trans_640.engine",
                         "conf_threshold": 0.3,
                         "nms_threshold": 0.45,
                         "input_size": {
@@ -108,8 +108,8 @@
                 "id": "rel1",
                 "type": "relation_recognition",
                 "params": {
-                    "model_path": "/home/sevnce/project/ai_stream_pipeline/models/relateanything/relateanything.engine",
-                    "predicate_bank": "/home/sevnce/project/ai_stream_pipeline/models/relateanything/predicate_bank.json",
+                    "model_path": "/home/sevnce/project/ai_stream_pipeline/models/relation/relateanything.engine",
+                    "predicate_bank": "/home/sevnce/project/ai_stream_pipeline/models/relation/predicate_bank.json",
                     "img_size": 448,
                     "max_boxes": 32,
                     "predicates": [

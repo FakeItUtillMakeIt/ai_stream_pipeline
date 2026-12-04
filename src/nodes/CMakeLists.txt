@@ -23,6 +23,7 @@ set(NODES_SOURCES
     fusion/overlay_publish.cpp
     fusion/latest_overlay_merge.cpp
     fusion/frame_tee.cpp
+    ../../utils/snapshot_decode.cpp
 )
 
 # 预处理节点：根据 CUDA 支持选择 CPU 或 GPU 版本

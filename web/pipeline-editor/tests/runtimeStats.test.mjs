@@ -29,7 +29,7 @@ assert.strictEqual(deriveEncoderBadge('a', true, enc), 'hw');
 assert.strictEqual(deriveEncoderBadge('b', true, enc), 'soft-fallback');
 assert.strictEqual(deriveEncoderBadge('c', true, enc), 'soft');   // 主动配置 libx264 不误标 NVENC
 assert.strictEqual(deriveEncoderBadge('a', false, enc), 'unknown');
-assert.strictEqual(deriveEncoderBadge('a', true, undefined), 'soft'); // encoder 缺失（旧后端）不崩
+assert.strictEqual(deriveEncoderBadge('a', true, undefined), 'unknown'); // encoder 缺失（旧后端）不崩
 
 // --- mapMetrics：整链装配
 const mt = {
@@ -68,5 +68,28 @@ assert.strictEqual(wallEncoderBadge(true, rtHw), 'hw');
 assert.strictEqual(wallEncoderBadge(false, rtHw), undefined);   // stopped → 无徽标
 assert.strictEqual(wallEncoderBadge(true, undefined), 'unknown');
 assert.strictEqual(wallEncoderBadge(false, undefined), undefined);
+
+// --- aiFps：AI 实际推理速率 = 调度器 actual_fps 之和（后端采样透传修复后
+// shouldRun 放行即实际执行，不再双重计数）；不用节点处理速率（含跳帧缓存路径）
+const mt2 = {
+  inference: { nodes: [
+    { pipeline: 'p1', node: 'infer1', role: 'stream', target_fps: 0, actual_fps: 24, skip_fps: 0 },
+    { pipeline: 'p2', node: 'det', role: 'stream', target_fps: 6, actual_fps: 10, skip_fps: 0 },
+    { pipeline: 'p2', node: 'pose', role: 'stream', target_fps: 0, actual_fps: 5, skip_fps: 0 },
+  ] },
+  pipelines: {
+    p1: [
+      { node_name: 'infer1', type: 'detection_infer', fps: 99 },  // 节点处理速率≠推理速率
+      { node_name: 'sink1', type: 'rtmp_sink', fps: 25 },
+    ],
+    p2: [{ node_name: 'det', type: 'detection_infer', fps: 99 }],
+    p3: [{ node_name: 'sink1', type: 'rtmp_sink', fps: 25 }],
+  },
+};
+const st2 = mapMetrics(mt2);
+assert.strictEqual(st2.pipelines.p1.aiFps, 24);            // 调度器实际值，非节点 99
+assert.strictEqual(st2.pipelines.p2.aiFps, 15);            // 多节点求和
+assert.strictEqual(st2.pipelines.p3.aiFps, undefined);     // 无调度节点
+assert.strictEqual(st2.pipelines.p1.ai[0].targetFps, 0);   // 目标保留（0=自动）
 
 console.log('runtimeStats tests passed');

@@ -10,6 +10,8 @@ add_executable(test_core
     core/test_alert_catalog.cpp
     core/test_inference_scheduler.cpp
     core/test_encoder_budget.cpp
+    core/test_trt_engine_check.cpp
+    core/test_alert_store_patch.cpp
 )
 
 target_include_directories(test_core PRIVATE
@@ -19,6 +21,7 @@ target_include_directories(test_core PRIVATE
 
 target_link_libraries(test_core PRIVATE
     ai_stream_core
+    ai_stream_hal
     GTest::gtest
     GTest::gtest_main
 )
@@ -42,6 +45,8 @@ add_executable(test_nodes
     nodes/test_overlay_merge.cpp
     nodes/test_media_color.cpp
     nodes/test_rtmp_sink_budget.cpp
+    nodes/test_resize_normalize_sampling.cpp
+    nodes/test_snapshot_decode.cpp
     nodes/test_node_metrics.cpp
 )
 
@@ -67,6 +72,7 @@ target_link_libraries(test_nodes PRIVATE
     ai_stream_core
     opencv_core
     opencv_imgproc
+    opencv_imgcodecs
     FFmpeg::FFmpeg
     GTest::gtest
     GTest::gtest_main

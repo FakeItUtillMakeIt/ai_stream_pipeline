@@ -147,7 +147,7 @@
               "safety_belt",
               "sleeping"
             ],
-            "model_path": "/home/sevnce/project/ai_stream_pipeline/models/sevncevision/20260921_sevnce_9_cls_nms_trans_640.engine",
+            "model_path": "/home/sevnce/project/ai_stream_pipeline/models/yolo_detect/20260921_sevnce_9_cls_nms_trans_640.engine",
             "nms_threshold": 0.45,
             "share_model": true,
             "inference": {
@@ -331,7 +331,7 @@
         "id": "evid_rec",
         "type": "evidence_recorder",
         "params": {
-          "output_dir": "./evidence_event",
+          "output_dir": "./evidence",
           "ring_seconds": 8,
           "pre_seconds": 1,
           "post_seconds": 2,

@@ -132,15 +132,18 @@ function relTime(ts: number): string {
 function CardPreview({ url }: { url: string }) {
   const ref = useRef<HTMLDivElement>(null);
   const [vis, setVis] = useState(false);
+  const [ratio, setRatio] = useState('16 / 9');
   useEffect(() => {
     const el = ref.current; if (!el) return;
     const io = new IntersectionObserver(([e]) => setVis(e.isIntersecting), { threshold: 0.15 });
     io.observe(el); return () => io.disconnect();
   }, []);
   return (
-    <div className="pcv" ref={ref}>
+    <div className="pcv" ref={ref} style={{ aspectRatio: ratio }}>
       {vis && url
-        ? <LivePlayer url={url} compact />
+        ? <LivePlayer url={url} compact onMeta={(m) => {
+            if (m.width > 0 && m.height > 0) setRatio(`${m.width} / ${m.height}`);
+          }} />
         : <div className="pcv-ph"><span className="pcv-play">▶</span><span>预览</span></div>}
     </div>
   );
@@ -512,7 +515,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                   const rt = runtime.pipelines[i.id];
                   const roles = rt ? Array.from(new Set(rt.ai.map((n) => n.role || 'stream'))) : [];
                   const target = rt && rt.ai.length ? Math.max(...rt.ai.map((n) => n.targetFps)) : 0;
-                  const actual = rt ? rt.ai.reduce((s, n) => s + n.actualFps, 0) / Math.max(1, rt.ai.length) : 0;
+                  const aiFps = rt?.aiFps;
                   const badge: EncoderBadge = running ? (rt?.encoder ?? 'unknown') : 'unknown';
                   const encText = badge === 'hw' ? '硬编' : badge === 'soft-fallback' ? '软编·降级' : badge === 'soft' ? '软编' : '—';
                   const encCls = badge === 'hw' ? ' cyan' : badge === 'soft-fallback' ? ' warn' : '';
@@ -523,9 +526,9 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                     <div className="impl-kv"><span className="impl-k">运行态</span>
                       <div className="impl-runtime">
                         {roles.map((r) => <span key={r} className="impl-role" title="调度角色">{r}</span>)}
-                        <span title="AI 面：目标 / 实际推理 FPS">{target > 0 ? `AI ${target.toFixed(1)}→${actual.toFixed(1)}` : `AI ∞→${actual.toFixed(1)}`} fps</span>
+                        <span title="AI 面：实际推理 FPS（节点处理速率）；目标来自调度器，0=自动">AI {aiFps !== undefined ? aiFps.toFixed(1) : '—'} fps · {target > 0 ? `目标${target.toFixed(1)}` : '自动'}</span>
                         <span title="媒体面：rtmp_sink 输出 FPS（无 sink 节点显示 —）">{rt?.mediaFps !== undefined ? `流 ${rt.mediaFps.toFixed(1)} fps` : '流 —'}</span>
-                        <span className={'impl-enc' + encCls} title="硬件编码预算状态">{encText}</span>
+                        {rt?.mediaFps !== undefined && <span className={'impl-enc' + encCls} title="硬件编码预算状态">{encText}</span>}
                       </div>
                     </div>
                   );
