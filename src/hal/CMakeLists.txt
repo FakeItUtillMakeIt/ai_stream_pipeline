@@ -44,7 +44,7 @@ if(WITH_TENSORRT)
     find_package(TensorRT REQUIRED)
     list(APPEND HAL_SOURCES
         infer/nvidia/trt_core.cpp
-        infer/nvidia/trt_engine_check.cpp
+        ../../utils/trt_engine_check.cpp
         infer/nvidia/tensorrt_inference_engine.cpp
         infer/nvidia/tensorrt_detection_engine.cpp
         infer/nvidia/tensorrt_action_recognition.cpp
@@ -59,7 +59,7 @@ endif()
 
 # 非 TRT 构建提供校验 stub（上传 engine 时明确拒绝）
 if(NOT WITH_TENSORRT)
-    list(APPEND HAL_SOURCES infer/trt_engine_check_stub.cpp)
+    list(APPEND HAL_SOURCES ../../utils/trt_engine_check_stub.cpp)
 endif()
 
 if(WITH_CUDA)

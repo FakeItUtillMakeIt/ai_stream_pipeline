@@ -1,7 +1,7 @@
-#include "ai_stream/hal/trt_engine_check.h"
+#include "utils/trt_engine_check.h"
 
 namespace ai_stream {
-namespace hal {
+namespace utils {
 
 // 非 TensorRT 构建：无法校验 engine，恒拒绝（上传端点返回明确错误）。
 bool checkTrtEngineFile(const std::string& /*path*/, std::string& err) {
@@ -9,5 +9,5 @@ bool checkTrtEngineFile(const std::string& /*path*/, std::string& err) {
     return false;
 }
 
-} // namespace hal
+} // namespace utils
 } // namespace ai_stream

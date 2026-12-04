@@ -6,7 +6,7 @@
 #include "ai_stream/core/alert_catalog.h"
 #include "ai_stream/core/encoder_budget.h"
 #include "ai_stream/hal/backend_diagnostics.h"
-#include "ai_stream/hal/trt_engine_check.h"
+#include "utils/trt_engine_check.h"
 #include "src/nodes/infer/shared_batch_worker_pool.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 #include <nlohmann/json.hpp>
@@ -674,7 +674,7 @@ void ApiServer::handleModelsUpload(const httplib::Request& req, httplib::Respons
     // engine 真校验：本机 TensorRT 反序列化，失败拒收且无残留
     if (ext == ".engine") {
         std::string err;
-        if (!hal::checkTrtEngineFile(tmp.string(), err)) {
+        if (!utils::checkTrtEngineFile(tmp.string(), err)) {
             fs::remove(tmp, ec);
             fail(400, "engine validation failed: " + err);
             return;

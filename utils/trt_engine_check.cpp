@@ -1,11 +1,11 @@
-#include "ai_stream/hal/trt_engine_check.h"
-#include "trt_core.h"
+#include "utils/trt_engine_check.h"
+#include "src/hal/infer/nvidia/trt_core.h"
 
 namespace ai_stream {
-namespace hal {
+namespace utils {
 
 bool checkTrtEngineFile(const std::string& path, std::string& err) {
-    TrtCore core;
+    hal::TrtCore core;
     if (!core.loadEngine(path, "EngineCheck")) {
         err = "deserializeCudaEngine failed (文件损坏或与本机 TensorRT 版本/显卡架构不匹配)";
         return false;
@@ -14,5 +14,5 @@ bool checkTrtEngineFile(const std::string& path, std::string& err) {
     return true;
 }
 
-} // namespace hal
+} // namespace utils
 } // namespace ai_stream

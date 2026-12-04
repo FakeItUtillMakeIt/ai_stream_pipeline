@@ -1,5 +1,5 @@
 #include <gtest/gtest.h>
-#include "ai_stream/hal/trt_engine_check.h"
+#include "utils/trt_engine_check.h"
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -20,14 +20,14 @@ std::string writeTemp(const std::string& name, const std::string& bytes) {
 TEST(TrtEngineCheck, RejectsGarbageFile) {
     const std::string path = writeTemp("trt_check_garbage.engine", std::string(64, '\xAB'));
     std::string err;
-    EXPECT_FALSE(ai_stream::hal::checkTrtEngineFile(path, err));
+    EXPECT_FALSE(ai_stream::utils::checkTrtEngineFile(path, err));
     EXPECT_FALSE(err.empty());
     std::filesystem::remove(path);
 }
 
 TEST(TrtEngineCheck, RejectsMissingFile) {
     std::string err;
-    EXPECT_FALSE(ai_stream::hal::checkTrtEngineFile("/nonexistent/x.engine", err));
+    EXPECT_FALSE(ai_stream::utils::checkTrtEngineFile("/nonexistent/x.engine", err));
     EXPECT_FALSE(err.empty());
 }
 
@@ -35,7 +35,7 @@ TEST(TrtEngineCheck, RejectsMissingFile) {
 // CPU-only 构建：stub 恒拒绝并明示 TensorRT 未启用（上传端点据此拒收 engine）。
 TEST(TrtEngineCheck, StubReportsUnavailable) {
     std::string err;
-    EXPECT_FALSE(ai_stream::hal::checkTrtEngineFile("/nonexistent.engine", err));
+    EXPECT_FALSE(ai_stream::utils::checkTrtEngineFile("/nonexistent.engine", err));
     EXPECT_NE(err.find("TensorRT"), std::string::npos);
 }
 #endif

@@ -3,7 +3,7 @@
 #include <string>
 
 namespace ai_stream {
-namespace hal {
+namespace utils {
 
 /**
  * @brief 校验 TensorRT engine 文件能否在本机反序列化（上传准入用）。
@@ -14,5 +14,5 @@ namespace hal {
  */
 bool checkTrtEngineFile(const std::string& path, std::string& err);
 
-} // namespace hal
+} // namespace utils
 } // namespace ai_stream
