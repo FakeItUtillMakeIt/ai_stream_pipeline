@@ -18,7 +18,8 @@ bool snapshotFromEncodedRing(
         std::string& err) {
     if (ring.empty()) { err = "empty ring"; return false; }
 
-    // 起点：≤ target 的最近关键帧；终点：≤ target 的最后一个包
+    // 起点：≤ target 的最近关键帧；GOP 大于 ring 窗口时回退环内第一个
+    // 关键帧（与 startClip pre-roll 回退一致）；终点：≤ target 的最后包。
     int start = -1;
     int end = -1;
     for (int i = 0; i < static_cast<int>(ring.size()); ++i) {
@@ -26,7 +27,12 @@ bool snapshotFromEncodedRing(
         end = i;
         if (ring[i]->keyframe) start = i;
     }
-    if (start < 0) { err = "no keyframe at or before target"; return false; }
+    if (start < 0) {
+        for (int i = 0; i < static_cast<int>(ring.size()); ++i) {
+            if (ring[i]->keyframe) { start = i; break; }
+        }
+    }
+    if (start < 0) { err = "no keyframe in ring"; return false; }
     if (end < start) end = start;
 
     const auto& first = ring[static_cast<size_t>(start)];

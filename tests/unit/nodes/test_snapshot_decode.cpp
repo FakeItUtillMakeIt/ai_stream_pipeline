@@ -57,3 +57,18 @@ TEST(SnapshotDecode, NoKeyframeFails) {
     EXPECT_FALSE(err.empty());
     std::filesystem::remove_all(dir);
 }
+
+// GOP 大于 ring 窗口时（关键帧在事件之后），回退用环内第一个关键帧，
+// 与 startClip 的 pre-roll 回退语义一致。
+TEST(SnapshotDecode, KeyframeAfterTargetFallsBack) {
+    auto dir = std::filesystem::temp_directory_path() / "snap_decode_latekf";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto pkts = ::makeTestEncodedPackets((dir / "src.flv").string(), 60);
+    ASSERT_FALSE(pkts.empty());
+    auto ring = makeRing(pkts);   // 真关键帧在环首 ts=1000
+    std::string err;
+    // target 早于环内所有包（GOP>ring 的等效场景）→ 回退环首关键帧
+    EXPECT_TRUE(utils::snapshotFromEncodedRing(ring, 500, (dir / "late.jpg").string(), 90, err)) << err;
+    std::filesystem::remove_all(dir);
+}
