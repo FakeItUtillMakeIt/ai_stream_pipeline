@@ -85,6 +85,9 @@ private:
     std::string snapshot_dir_;  // 空=派生 <output_dir>/snapshots
     std::string resolved_snapshot_dir_;
     int snapshot_quality_ = 90;
+    int snapshot_delay_frames_ = 3;   // 告警→draw→encode 链路延迟，等面板入流再截
+    int snapshot_pending_ = 0;
+    std::string pending_snapshot_path_;
     std::string last_snapshot_path_;
 
     // FTP 上传（复用 FtpUploader：异步队列/重试/TLS/传后删除）

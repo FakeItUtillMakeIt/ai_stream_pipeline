@@ -88,6 +88,7 @@ bool EvidenceRecorderNode::configureImpl(const std::string& node_id,
             snapshot_enabled_ = sn.value("enabled", snapshot_enabled_);
             snapshot_dir_ = sn.value("output_dir", std::string());  // 缺省派生
             snapshot_quality_ = std::max(1, std::min(100, sn.value("quality", snapshot_quality_)));
+            snapshot_delay_frames_ = std::max(0, sn.value("delay_frames", snapshot_delay_frames_));
         }
 
         // ring 必须覆盖 pre-roll，否则关键帧会在事件前被裁掉。
@@ -239,6 +240,19 @@ void EvidenceRecorderNode::onEncoded(
     last_packet_wall_ms_ = now;
     trimRing(ts);
 
+    if (snapshot_pending_ > 0 && --snapshot_pending_ == 0 &&
+        !pending_snapshot_path_.empty()) {
+        std::string serr;
+        if (utils::snapshotFromEncodedRing(ring_, ring_.back()->timestamp_ms,
+                                           pending_snapshot_path_, snapshot_quality_, serr)) {
+            last_snapshot_path_ = pending_snapshot_path_;
+            if (ftp_enabled_) ftp_uploader_.enqueue(last_snapshot_path_);
+        } else {
+            LOG_WARN_FMT("[EvidenceRecorder] snapshot skipped: {}", serr);
+        }
+        pending_snapshot_path_.clear();
+    }
+
     if (!recording_.load() || !muxer_) return;
 
     if (!muxer_->write(*ring_.back())) {
@@ -315,17 +329,14 @@ void EvidenceRecorderNode::onAlert(
                 if (!std::filesystem::exists(spath, sec)) break;
                 ++unique;
             }
-            if (utils::snapshotFromEncodedRing(ring_, event_ts, spath.string(),
-                                               snapshot_quality_, serr)) {
-                for (auto* ev : triggered_events) {
-                    if (!ev->extra_data.is_object()) ev->extra_data = nlohmann::json::object();
-                    ev->extra_data["snapshot_path"] = spath.string();
-                }
-                last_snapshot_path_ = spath.string();
-                if (ftp_enabled_) ftp_uploader_.enqueue(last_snapshot_path_);
-            } else {
-                LOG_WARN_FMT("[EvidenceRecorder] snapshot skipped: {}", serr);
+            // 面板在告警处理后 1-2 帧才入流（alert→overlay→merge→draw→encode），
+            // 立即截会截到面板前帧；挂起 delay_frames 个编码包后再截环尾帧。
+            for (auto* ev : triggered_events) {
+                if (!ev->extra_data.is_object()) ev->extra_data = nlohmann::json::object();
+                ev->extra_data["snapshot_path"] = spath.string();
             }
+            pending_snapshot_path_ = spath.string();
+            snapshot_pending_ = snapshot_delay_frames_ + 1;
         }
         // Append alert records for each triggered event
         const std::string pid = pipelineId();
