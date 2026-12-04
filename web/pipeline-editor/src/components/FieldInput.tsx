@@ -1,14 +1,18 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { FieldDef } from '../schema/nodeSchema';
 import { mergeStructuredValue, unionObjectKeys, inferFieldDef } from '../graph/structuredFields';
+import { ApiSettings, api } from '../api/client';
+import EditableCombo from './EditableCombo';
 
 // 通用单字段渲染器：供节点属性面板与规则子表单共用。
-export default function FieldInput({ path, f, value, onChange, allNodeIds }: {
+export default function FieldInput({ path, f, value, onChange, allNodeIds, settings, role }: {
   path: string;
   f: FieldDef;
   value: unknown;
   onChange: (val: unknown) => void;
   allNodeIds?: string[];
+  settings?: ApiSettings;
+  role?: string;
 }) {
   const label = (
     <label className="flabel">
@@ -88,7 +92,7 @@ export default function FieldInput({ path, f, value, onChange, allNodeIds }: {
         {keys.map((k) => {
           const sub = f.fields?.[k] ?? inferFieldDef(obj[k]);
           return <FieldInput key={k} path={`${path}.${k}`} f={{ ...sub, label: sub.label || k }}
-            value={obj[k]} allNodeIds={allNodeIds}
+            value={obj[k]} allNodeIds={allNodeIds} settings={settings} role={role}
             onChange={(nv) => onChange(mergeStructuredValue(obj, { [k]: nv }))} />;
         })}
       </div></div>;
@@ -128,10 +132,7 @@ export default function FieldInput({ path, f, value, onChange, allNodeIds }: {
   }
 
   if (f.type === 'model') {
-    // T5 替换为类别下拉 + 上传；先保留手填能力
-    return <div className="field">{label}
-      <input type="text" value={value === undefined ? '' : String(value)} placeholder={f.hint || 'models/...'}
-        onChange={(e) => onChange(e.target.value)} /></div>;
+    return <ModelField path={path} f={f} value={value} onChange={onChange} settings={settings} role={role} />;
   }
 
   if (f.type === 'json') return <JsonField label={label} value={value} onChange={onChange} />;
@@ -148,4 +149,72 @@ function JsonField({ label, value, onChange }: { label: React.ReactNode; value: 
     <textarea className="jsonbox" value={text} rows={5}
       onChange={(e) => { setText(e.target.value); try { onChange(JSON.parse(e.target.value || 'null')); setErr(''); } catch (x: any) { setErr(x.message); } }} />
     {err && <div className="err">JSON: {err}</div>}</div>;
+}
+
+// 模型字段：类别目录下拉（可手填兼容 .om 等异构路径）+ dev 上传。
+function ModelField({ path, f, value, onChange, settings, role }: {
+  path: string; f: FieldDef; value: unknown; onChange: (v: unknown) => void;
+  settings?: ApiSettings; role?: string;
+}) {
+  const [options, setOptions] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const category = f.category || 'detect';
+  const onlyJson = path.endsWith('predicate_bank');
+
+  const refresh = () => {
+    if (!settings) return;
+    api.modelsList(settings, category).then((r) => {
+      if (!r.ok) return;
+      let files: any[] = Array.isArray(r.json?.files) ? r.json.files : [];
+      if (onlyJson) files = files.filter((x) => String(x.name).endsWith('.json'));
+      setOptions(files.map((x) => String(x.path)));
+    }).catch(() => {});
+  };
+  useEffect(refresh, [settings?.baseUrl, settings?.token, category]);
+
+  const upload = async (file: File) => {
+    if (!settings) return;
+    setBusy(true); setMsg('');
+    try {
+      const buf = await file.arrayBuffer();
+      const r = await api.modelsUpload(settings, category, file.name, buf);
+      if (r.ok && r.json?.path) {
+        onChange(r.json.path);
+        setMsg(`已上传 ${file.name}`);
+        refresh();
+      } else {
+        setMsg(r.json?.error || `上传失败 (${r.status})`);
+      }
+    } catch (e: any) {
+      setMsg('上传失败: ' + (e?.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="field">
+      <label className="flabel">
+        {f.label || path}{f.required && <span className="req">*</span>}
+        {f.hint && <span className="fhint" title={f.hint}> ⓘ</span>}
+      </label>
+      <div className="model-row">
+        <EditableCombo
+          value={value === undefined ? '' : String(value)}
+          options={options}
+          placeholder="models/...（可手填）"
+          onChange={(v) => onChange(v)}
+        />
+        {role === 'dev' && settings && (
+          <label className={'btn tiny' + (busy ? ' disabled' : '')} title="上传模型到该类别目录（engine 会做本机 TensorRT 校验）">
+            {busy ? '上传中…' : '上传'}
+            <input type="file" style={{ display: 'none' }} disabled={busy}
+              onChange={(e) => { const file = e.target.files?.[0]; if (file) upload(file); e.target.value = ''; }} />
+          </label>
+        )}
+      </div>
+      {msg && <div className={msg.startsWith('已上传') ? 'hint' : 'err'}>{msg}</div>}
+    </div>
+  );
 }

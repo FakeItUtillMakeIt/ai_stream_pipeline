@@ -639,6 +639,8 @@
 .map-row { display: flex; gap: 5px; align-items: center; }
 .map-row input { flex: 1; min-width: 0; padding: 4px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--text); font-size: 12px; }
 .map-row input:focus { outline: none; border-color: var(--cyan); }
+.model-row { display: flex; gap: 6px; align-items: flex-start; }
+.model-row .editable-combo { flex: 1; min-width: 0; }
 
 /* 运行态行（大屏语言：role 徽标 + 双平面 FPS + 编码三态） */
 .impl-runtime { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }

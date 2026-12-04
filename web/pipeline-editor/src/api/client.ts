@@ -65,6 +65,19 @@ export const api = {
     s.baseUrl + `/api/v1/evidence/file?pipeline=${encodeURIComponent(pipeline)}&dir=${dir}&name=${encodeURIComponent(name)}`,
   logs: (s: ApiSettings, params: Record<string, string | number>) =>
     req(s, 'GET', '/api/v1/logs?' + new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)]))),
+  modelsList: (s: ApiSettings, category: string) =>
+    req(s, 'GET', '/api/v1/models?category=' + encodeURIComponent(category)),
+  // 上传必须 octet-stream：form-urlencoded 会触发 httplib 8KB 表单上限
+  modelsUpload: async (s: ApiSettings, category: string, name: string, body: ArrayBuffer) => {
+    const url = s.baseUrl + `/api/v1/models/upload?category=${encodeURIComponent(category)}&name=${encodeURIComponent(name)}`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/octet-stream' };
+    if (s.token) headers['Authorization'] = 'Bearer ' + s.token;
+    const res = await fetch(url, { method: 'POST', headers, body });
+    const text = await res.text();
+    let json: any = null;
+    try { json = text ? JSON.parse(text) : null; } catch { /* 非 JSON */ }
+    return { ok: res.ok, status: res.status, json, text };
+  },
 };
 
 // 拉取并规范化管道列表（含 play_url / evidence 目录）

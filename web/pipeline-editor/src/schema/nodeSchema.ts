@@ -104,7 +104,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   detection_infer: {
     label: '目标检测', category: 'infer', color: '#b5b',
     fields: {
-      'detector_config.model_path': { type: 'path', label: '模型(.engine)', required: true },
+      'detector_config.model_path': { type: 'model', category: 'detect', label: '模型', required: true },
       'detector_config.conf_threshold': { type: 'number', label: '置信阈值', default: 0.25, min: 0, max: 1, step: 0.05 },
       'detector_config.nms_threshold': { type: 'number', label: 'NMS阈值', default: 0.4, min: 0, max: 1, step: 0.05 },
       'detector_config.input_size': { type: 'size', label: '输入尺寸', default: { width: 640, height: 640 } },
@@ -126,7 +126,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   pose_infer: {
     label: '姿态估计', category: 'infer', color: '#b5b',
     fields: {
-      'model_path': { type: 'path', label: '模型(.engine)', required: true },
+      'model_path': { type: 'model', category: 'pose', label: '模型', required: true },
       'max_persons': { type: 'int', label: '最大人数', default: 8 },
       'conf_threshold': { type: 'number', label: '置信阈值', default: 0.3 },
       model_role: { type: 'string', label: '模型角色', hint: 'pose' },
@@ -136,7 +136,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   action_recognition_videomae: {
     label: '动作识别(VideoMAE)', category: 'infer', color: '#b5b',
     fields: {
-      model_path: { type: 'path', label: '模型(.engine)', required: true },
+      model_path: { type: 'model', category: 'action', label: '模型', required: true },
       model_role: { type: 'string', label: '模型角色', default: 'action' },
       model_categories: { type: 'stringList', label: '支持场景类别', default: ['ITEM_ACTION_RECOGNITION'] },
       input_width: { type: 'int', label: '输入宽', default: 224 },
@@ -154,10 +154,10 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   relation_recognition: {
     label: '视觉关系', category: 'infer', color: '#b5b',
     fields: {
-      model_path: { type: 'path', label: '关系模型(.engine)', required: true },
+      model_path: { type: 'model', category: 'relation', label: '关系模型', required: true },
       model_role: { type: 'string', label: '模型角色', default: 'relation' },
       model_categories: { type: 'stringList', label: '支持场景类别', default: ['ITEM_RELATION_RECOGNITION'] },
-      predicate_bank: { type: 'path', label: '谓词表(.json)', required: true },
+      predicate_bank: { type: 'model', category: 'relation', label: '谓词表(.json)', required: true },
       img_size: { type: 'int', label: '输入边长', default: 448 },
       max_boxes: { type: 'int', label: '最大框数', default: 32 },
       predicates: { type: 'stringList', label: '激活谓词', default: ['beside', 'in front of', 'behind', 'on'] },
