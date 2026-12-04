@@ -10,6 +10,7 @@ add_executable(test_core
     core/test_alert_catalog.cpp
     core/test_inference_scheduler.cpp
     core/test_encoder_budget.cpp
+    core/test_trt_engine_check.cpp
 )
 
 target_include_directories(test_core PRIVATE
@@ -19,6 +20,7 @@ target_include_directories(test_core PRIVATE
 
 target_link_libraries(test_core PRIVATE
     ai_stream_core
+    ai_stream_hal
     GTest::gtest
     GTest::gtest_main
 )

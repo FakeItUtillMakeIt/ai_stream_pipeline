@@ -6,6 +6,7 @@
 #include "ai_stream/core/alert_catalog.h"
 #include "ai_stream/core/encoder_budget.h"
 #include "ai_stream/hal/backend_diagnostics.h"
+#include "ai_stream/hal/trt_engine_check.h"
 #include "src/nodes/infer/shared_batch_worker_pool.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 #include <nlohmann/json.hpp>
@@ -619,6 +620,84 @@ void ApiServer::handleModelsList(const httplib::Request& req, httplib::Response&
     res.set_content(out.dump(), "application/json");
 }
 
+void ApiServer::handleModelsUpload(const httplib::Request& req, httplib::Response& res) {
+    auto fail = [&](int code, const std::string& msg) {
+        res.status = code;
+        res.set_content(json{{"error", msg}}.dump(), "application/json");
+    };
+    if (roleOf(req) != "dev") { fail(403, "需要研发权限"); return; }
+
+    const std::string cat = req.get_param_value("category");
+    const std::string name = req.get_param_value("name");
+    const auto& dirs = modelCategoryDirs();
+    auto it = dirs.find(cat);
+    if (it == dirs.end()) { fail(400, "invalid category"); return; }
+
+    // 文件名消毒：仅 [A-Za-z0-9._-]，禁 ".."，防路径穿越
+    if (name.empty() || name.find("..") != std::string::npos) { fail(400, "bad name"); return; }
+    for (char c : name) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-')) {
+            fail(400, "bad name"); return;
+        }
+    }
+    static const std::vector<std::string> kExt = {
+        ".engine", ".onnx", ".pt", ".pth", ".json", ".npz", ".om"};
+    const auto dot = name.find_last_of('.');
+    const std::string ext = dot == std::string::npos ? "" : name.substr(dot);
+    if (std::find(kExt.begin(), kExt.end(), ext) == kExt.end()) {
+        fail(400, "extension not allowed"); return;
+    }
+    if (req.body.empty()) { fail(400, "empty body"); return; }
+    if (req.body.size() > 2ull * 1024 * 1024 * 1024) { fail(413, "too large (>2GB)"); return; }
+
+    std::error_code ec;
+    const fs::path dir = modelsRoot() / it->second;
+    fs::create_directories(dir, ec);
+    const fs::path target = dir / name;
+    if (fs::exists(target, ec)) { fail(409, "file exists"); return; }
+
+    // 上传串行化：engine 校验会占用 GPU，避免并发反序列化
+    static std::mutex upload_mutex;
+    std::lock_guard<std::mutex> lk(upload_mutex);
+
+    const fs::path tmp = dir / ("." + name + ".uploading");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) { fail(500, "cannot write temp file"); return; }
+        out.write(req.body.data(), static_cast<std::streamsize>(req.body.size()));
+        out.close();
+        if (!out) { fs::remove(tmp, ec); fail(500, "write failed"); return; }
+    }
+
+    // engine 真校验：本机 TensorRT 反序列化，失败拒收且无残留
+    if (ext == ".engine") {
+        std::string err;
+        if (!hal::checkTrtEngineFile(tmp.string(), err)) {
+            fs::remove(tmp, ec);
+            fail(400, "engine validation failed: " + err);
+            return;
+        }
+    }
+
+    fs::rename(tmp, target, ec);
+    if (ec) { fs::remove(tmp, ec); fail(500, "rename failed: " + ec.message()); return; }
+
+    json f;
+    f["name"] = name;
+    f["path"] = fs::absolute(target, ec).lexically_normal().generic_string();
+    f["size"] = static_cast<long long>(fs::file_size(target, ec));
+    const auto ft = fs::last_write_time(target, ec);
+    if (!ec) {
+        const auto sctp = std::chrono::time_point_cast<std::chrono::milliseconds>(
+            ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+        f["mtime_ms"] = sctp.time_since_epoch().count();
+    } else {
+        f["mtime_ms"] = 0;
+    }
+    LOG_INFO_FMT("[Models] Uploaded {} ({} bytes, category={})", name, req.body.size(), cat);
+    res.set_content(f.dump(), "application/json");
+}
+
 void ApiServer::handleEvidenceList(const httplib::Request& req, httplib::Response& res) {
     const std::string id = req.get_param_value("pipeline");
     PipelineMeta m;
@@ -833,7 +912,7 @@ void ApiServer::handleWhoami(const httplib::Request& req, httplib::Response& res
 
 void ApiServer::setupRoutes() {
     // 请求体上限与读写超时（防超大 body / 慢连接拖垮服务）
-    server_.set_payload_max_length(16 * 1024 * 1024);  // 16 MB
+    server_.set_payload_max_length(2ull * 1024 * 1024 * 1024);  // 2 GB（模型上传上限）
     server_.set_read_timeout(10, 0);
     server_.set_write_timeout(60, 0);
 
@@ -955,6 +1034,9 @@ void ApiServer::setupRoutes() {
     });
     server_.Get("/api/v1/models", [this](const auto& req, auto& res) {
         handleModelsList(req, res);
+    });
+    server_.Post("/api/v1/models/upload", [this](const auto& req, auto& res) {
+        handleModelsUpload(req, res);
     });
     server_.Get("/api/v1/evidence/file", [this](const auto& req, auto& res) {
         handleEvidenceFile(req, res);
