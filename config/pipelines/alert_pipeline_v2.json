@@ -39,7 +39,7 @@
         "params": {
           "detector_type": "yolov8",
           "detector_config": {
-            "model_path": "/home/sevnce/project/ai_stream_pipeline/models/sevncevision/20260624_sevnce_18cls_nms_1280.engine",
+            "model_path": "/home/sevnce/project/ai_stream_pipeline/models/yolo_detect/20260624_sevnce_18cls_nms_1280.engine",
             "conf_threshold": 0.5,
             "nms_threshold": 0.4,
             "input_size": { "width": 1280, "height": 1280 },
@@ -53,7 +53,7 @@
         "params": {
           "detector_type": "yolov8_pose",
           "detector_config": {
-            "model_path": "/home/sevnce/project/ai_stream_pipeline/models/yolov8n/yolov8n_pose.trans.engine",
+            "model_path": "/home/sevnce/project/ai_stream_pipeline/models/yolo_pose/yolov8n_pose.trans.engine",
             "conf_threshold": 0.5,
             "nms_threshold": 0.4,
             "input_size": { "width": 640, "height":640},
