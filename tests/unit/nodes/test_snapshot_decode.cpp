@@ -72,3 +72,16 @@ TEST(SnapshotDecode, KeyframeAfterTargetFallsBack) {
     EXPECT_TRUE(utils::snapshotFromEncodedRing(ring, 500, (dir / "late.jpg").string(), 90, err)) << err;
     std::filesystem::remove_all(dir);
 }
+
+// 回放告警的 detect_ms 早于 ring 窗口：夹取到环内当前帧，仍出快照。
+TEST(SnapshotDecode, TargetOlderThanRingClamps) {
+    auto dir = std::filesystem::temp_directory_path() / "snap_decode_clamp";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto pkts = ::makeTestEncodedPackets((dir / "src.flv").string(), 60);
+    ASSERT_FALSE(pkts.empty());
+    auto ring = makeRing(pkts);   // ts 1000..3360
+    std::string err;
+    EXPECT_TRUE(utils::snapshotFromEncodedRing(ring, 125, (dir / "c.jpg").string(), 90, err)) << err;
+    std::filesystem::remove_all(dir);
+}

@@ -1,5 +1,7 @@
 #include "utils/snapshot_decode.h"
 
+#include <algorithm>
+
 #include <opencv2/opencv.hpp>
 
 extern "C" {
@@ -18,12 +20,17 @@ bool snapshotFromEncodedRing(
         std::string& err) {
     if (ring.empty()) { err = "empty ring"; return false; }
 
+    // 回放/缓存告警的 detect_ms 可能早于 ring 窗口（ AlertNode 跳帧回放），
+    // 夹取到环内：旧事件取当前帧（告警被处理的时刻）。
+    const int64_t target = std::clamp(target_ts_ms,
+                                      ring.front()->timestamp_ms,
+                                      ring.back()->timestamp_ms);
     // 起点：≤ target 的最近关键帧；GOP 大于 ring 窗口时回退环内第一个
     // 关键帧（与 startClip pre-roll 回退一致）；终点：≤ target 的最后包。
     int start = -1;
     int end = -1;
     for (int i = 0; i < static_cast<int>(ring.size()); ++i) {
-        if (ring[i]->timestamp_ms > target_ts_ms) break;
+        if (ring[i]->timestamp_ms > target) break;
         end = i;
         if (ring[i]->keyframe) start = i;
     }
