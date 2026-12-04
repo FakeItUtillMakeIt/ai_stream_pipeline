@@ -649,7 +649,9 @@ void ApiServer::handleModelsUpload(const httplib::Request& req, httplib::Respons
     static const std::vector<std::string> kExt = {
         ".engine", ".onnx", ".pt", ".pth", ".json", ".npz", ".om"};
     const auto dot = name.find_last_of('.');
-    const std::string ext = dot == std::string::npos ? "" : name.substr(dot);
+    std::string ext = dot == std::string::npos ? "" : name.substr(dot);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (std::find(kExt.begin(), kExt.end(), ext) == kExt.end()) {
         fail(400, "extension not allowed"); return;
     }

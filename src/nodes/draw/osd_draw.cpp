@@ -386,6 +386,8 @@ void OSDDrawNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
 
     // 构造新的视频帧包（包含绘制后的图像）
     auto drawn_frame = std::make_shared<core::VideoFramePacket>();
+    drawn_frame->ai_sample_decided = frame->ai_sample_decided;
+    drawn_frame->ai_sample = frame->ai_sample;
     drawn_frame->stream_id = infer_result->stream_id;
     drawn_frame->timestamp_ms = infer_result->timestamp_ms;
     drawn_frame->mat = std::make_shared<cv::Mat>(std::move(draw_img));

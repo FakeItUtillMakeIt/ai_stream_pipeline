@@ -360,9 +360,8 @@
 .al-layer.post.PASSTHROUGH { color: var(--dim); }
 .al-layer.post.none { color: var(--muted); border-style: dashed; }
 .al-acts { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; max-width: 220px; }
-.al-detail { flex-basis: 100%; }
 .al-json { background: var(--log-bg); color: var(--log-fg); padding: 10px; border-radius: 6px; overflow: auto; font-size: 12px; max-height: 320px; }
-.al-foot { padding: 8px 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; background: var(--panel); }
+.al-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; background: var(--panel); }
 
 /* ===== 预览页增强：状态、页签、指标、证据、弹层 ===== */
 .pv-top .spacer, .pv-tabbar .spacer, .ev-toolbar .spacer, .pv-panel-head .spacer { flex: 1; }
@@ -529,7 +528,6 @@
 
 .ev-sk-media { height: auto; aspect-ratio: 16 / 9; }
 
-.al-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .al-foot-note { margin-left: auto; color: var(--muted); font-size: 11px; }
 
 /* ===== 告警中心 P1：批量、结构化详情、灯箱 ===== */
@@ -671,3 +669,5 @@
 @media (max-width: 640px) {
   .impl-card, .impl-add { flex-basis: 100%; }
 }
+
+.btn.disabled, .btn[disabled] { opacity: .55; cursor: not-allowed; }

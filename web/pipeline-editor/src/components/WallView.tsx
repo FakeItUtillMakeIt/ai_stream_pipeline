@@ -292,6 +292,7 @@ export default function WallView({ settings, onBack }: Props) {
                   <i key={i} className={'wall-enc-cell' + (i < encoder.hw_used ? ' on' : '')}
                      title={i < encoder.hw_used ? `已占用 ${i + 1}/${encoder.hw_limit}` : `空闲 ${i + 1}/${encoder.hw_limit}`} />
                 ))}
+                {encoder.hw_limit > 32 && <span className="wall-enc-note">+{encoder.hw_limit - 32}</span>}
               </div>
             )}
             <div className="wall-enc-foot">

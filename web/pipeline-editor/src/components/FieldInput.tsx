@@ -62,10 +62,10 @@ export default function FieldInput({ path, f, value, onChange, allNodeIds, setti
     return <div className="field">{label}
       <div className="size-row">
         <input type="number" min={1} value={v.width ?? 640} aria-label="宽"
-          onChange={(e) => set('width', Number(e.target.value) || 640)} />
+          onChange={(e) => { const n = Number(e.target.value); if (Number.isFinite(n) && n > 0) set('width', n); }} />
         <span className="size-x">×</span>
         <input type="number" min={1} value={v.height ?? 640} aria-label="高"
-          onChange={(e) => set('height', Number(e.target.value) || 640)} />
+          onChange={(e) => { const n = Number(e.target.value); if (Number.isFinite(n) && n > 0) set('height', n); }} />
       </div></div>;
   }
 
@@ -79,7 +79,7 @@ export default function FieldInput({ path, f, value, onChange, allNodeIds, setti
       <div className="size-row">
         {[0, 1, 2].map((i) => (
           <input key={i} type="number" step={f.step || 0.001} value={arr[i] ?? 0} aria-label={`分量${i + 1}`}
-            onChange={(e) => set(i, Number(e.target.value) || 0)} />
+            onChange={(e) => { const n = Number(e.target.value); if (Number.isFinite(n)) set(i, n); }} />
         ))}
       </div></div>;
   }
@@ -207,7 +207,7 @@ function MapField({ label, f, value, onChange }: {
 
   const commit = (next: [string, unknown][]) => {
     const obj: Record<string, unknown> = {};
-    for (const [k, v] of next) if (k) obj[k] = v;
+    for (const [k, v] of next) if (k && !(k in obj)) obj[k] = v;  // 重名保留先出现行
     committed.current = JSON.stringify(obj);
     onChange(obj);
   };

@@ -92,7 +92,7 @@ void VideoRollover::cleanupExpiredFiles() {
                 std::filesystem::remove(entry.path(), ec);
                 if (!ec) {
                     deleted++;
-                    LOG_DEBUG_FMT("[VideoRollover] Deleted expired file: {}", entry.path().string());
+                    LOG_INFO_FMT("[VideoRollover] Deleted expired file: {}", entry.path().string());
                 }
             }
         }
