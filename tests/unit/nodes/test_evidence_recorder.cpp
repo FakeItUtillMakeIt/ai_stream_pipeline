@@ -95,6 +95,14 @@ bool probeMp4(const std::filesystem::path& path) {
     return ok;
 }
 
+double mp4DurationSec(const std::filesystem::path& path) {
+    AVFormatContext* in = nullptr;
+    if (avformat_open_input(&in, path.c_str(), nullptr, nullptr) != 0) return -1;
+    double sec = in->duration > 0 ? static_cast<double>(in->duration) / AV_TIME_BASE : -1;
+    avformat_close_input(&in);
+    return sec;
+}
+
 bool waitUntil(const std::function<bool()>& pred, int timeout_ms = 3000) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
@@ -162,10 +170,12 @@ TEST(EvidenceRecorder, StartsAtKeyframeAndWritesPreRoll) {
     avformat_close_input(&in);
 }
 
-TEST(EvidenceRecorder, ExtendsOverlappingAlert) {
+// 与旧 evidence 节点相同语义：片段只覆盖触发时刻前后 pre/post 窗口。
+// 录制中到达的新 OCCUR 被忽略（不延长）， LAST 持续告警也不延长。
+TEST(EvidenceRecorder, OverlappingOccurDoesNotExtendClip) {
     auto dir = std::filesystem::temp_directory_path() / "evid_rec_overlap";
     std::filesystem::remove_all(dir);
-    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 100);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 300);
     ASSERT_FALSE(packets.empty());
 
     auto rec = makeRecorder(dir, 2.0);
@@ -177,17 +187,60 @@ TEST(EvidenceRecorder, ExtendsOverlappingAlert) {
 
     size_t i = 0;
     pushUntil(rec, packets, i, 3000);
-    rec->pushData(makeTestAlert(3000));
+    rec->pushData(makeTestAlert(3000));          // 触发：post 窗口到 5000
     pushUntil(rec, packets, i, 4000);
-    rec->pushData(makeTestAlert(4000));
-    pushUntil(rec, packets, i, 5000);
+    rec->pushData(makeTestAlert(4000));          // 录制中的新 OCCUR：忽略，不延长
+    pushUntil(rec, packets, i, 5500);
+    rec->pushData(makeTestAlert(5500));          // 首段应已在 5000 关闭 → 开第二段
+    pushUntil(rec, packets, i, 7000);
     pushStreamEnd(rec);
     ASSERT_TRUE(collect->waitForEnd());
-
     rec->stop();
     collect->stop();
 
-    EXPECT_EQ(countMp4(dir), 1);
+    // 旧延长语义：4000 的 OCCUR 把窗口拖到 6000，5500 的触发被吞 → 只有 1 段。
+    // 新语义（与旧 evidence 节点一致）：5000 收尾，5500 开新段 → 2 段。
+    EXPECT_EQ(countMp4(dir), 2) << "重叠 OCCUR 延长了首段，吞掉了后续触发";
+}
+
+// 持续告警（LAST 流 + 持续供帧）不得把片段变成无限长录像：
+// 触发后 post 窗口一到就关闭；之后新的独立 OCCUR 开新片段。
+TEST(EvidenceRecorder, ContinuousAlertClosesAtPostWindow) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_continuous";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 300);
+    ASSERT_FALSE(packets.empty());
+
+    auto rec = makeRecorder(dir, 2.0);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 2000);
+    rec->pushData(makeTestAlert(2000));          // 触发：post 窗口到 4000
+    // 持续 LAST 告警 + 持续供帧到 ~13s（模拟全天入侵）
+    for (int64_t t = 2500; t <= 12000; t += 500) {
+        pushUntil(rec, packets, i, t);
+        rec->pushData(makeTestAlert(t, rules::AlertStatus::ALERT_STATUS_LAST));
+    }
+    ASSERT_TRUE(waitUntil([&] { auto f = firstMp4(dir); return !f.empty() && probeMp4(f); }))
+        << "持续告警下片段未关闭";
+    const double dur = mp4DurationSec(firstMp4(dir));
+    EXPECT_GT(dur, 0);
+    EXPECT_LE(dur, 3.0 + 0.6) << "首段应约 pre+post≈3s，持续告警把它拉长到 " << dur << "s";
+
+    // 关闭后新的独立 OCCUR → 新片段
+    pushUntil(rec, packets, i, 12500);
+    rec->pushData(makeTestAlert(12500));
+    pushUntil(rec, packets, i, 12960);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop();
+    collect->stop();
+    EXPECT_EQ(countMp4(dir), 2);
 }
 
 TEST(EvidenceRecorder, StreamEndClosesActiveRecording) {

@@ -221,7 +221,6 @@ void EvidenceRecorderNode::onAlert(
         : last_packet_ts_;
 
     bool triggered = false;
-    bool extended = false;
     int64_t event_ts = fallback_ts;
     std::string trigger_name = filename_prefix_;
     std::vector<const rules::AlertEvent*> triggered_events;
@@ -250,11 +249,9 @@ void EvidenceRecorderNode::onAlert(
                     ? event.alert_name
                     : (!result.rule_name.empty() ? result.rule_name : filename_prefix_);
                 triggered_events.push_back(&event);
-            } else if (event.status == rules::AlertStatus::ALERT_STATUS_LAST &&
-                       recording_.load()) {
-                extended = true;
-                event_ts = std::max(event_ts, ts);
             }
+            // LAST（持续告警）不再延长片段：与旧 evidence 节点一致，
+            // 片段只覆盖触发时刻前后 pre/post 窗口，到点即收尾。
         }
     }
 
@@ -279,12 +276,10 @@ void EvidenceRecorderNode::onAlert(
         if (!recording_.load()) {
             startClip(event_ts, trigger_name);
         } else {
-            last_event_ms_ = std::max(last_event_ms_, event_ts);
-            last_event_wall_ms_ = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+            // 与旧 evidence 节点相同：录制中忽略新触发（不延长窗口）。
+            // 告警记录与 uid 关联已在上面完成，片段收尾时统一回填。
+            LOG_INFO("[EvidenceRecorder] Already recording, ignoring new trigger");
         }
-    } else if (extended) {
-        last_event_ms_ = std::max(last_event_ms_, event_ts);
-        last_event_wall_ms_ = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
     }
 }
 
