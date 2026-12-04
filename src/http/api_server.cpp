@@ -18,6 +18,7 @@
 #include <sstream>
 #include <deque>
 #include <iterator>
+#include <map>
 #include <cerrno>
 #include <sys/socket.h>
 #include <netdb.h>
@@ -562,6 +563,62 @@ static const char* evidenceMime(const std::string& name) {
     return "application/octet-stream";
 }
 
+// 模型类别 → 目录映射（列表/上传共用；目录归位见 2026-12-04 设计文档）
+static const std::map<std::string, std::string>& modelCategoryDirs() {
+    static const std::map<std::string, std::string> m = {
+        {"detect", "yolo_detect"}, {"pose", "yolo_pose"},
+        {"action", "action"},     {"relation", "relation"}};
+    return m;
+}
+
+// models 根目录：服务可能从 build/ 启动（CWD 无 models/），回退上一级。
+static fs::path modelsRoot() {
+    std::error_code ec;
+    if (fs::is_directory("models", ec)) return fs::path("models");
+    if (fs::is_directory("../models", ec)) return fs::path("../models");
+    return fs::path("models");
+}
+
+void ApiServer::handleModelsList(const httplib::Request& req, httplib::Response& res) {
+    const std::string cat = req.get_param_value("category");
+    const auto& dirs = modelCategoryDirs();
+    auto it = dirs.find(cat);
+    if (it == dirs.end()) {
+        res.status = 400;
+        res.set_content(R"json({"error":"invalid category (detect|pose|action|relation)"})json", "application/json");
+        return;
+    }
+    const fs::path dir = modelsRoot() / it->second;
+    json files = json::array();
+    std::error_code ec;
+    if (fs::is_directory(dir, ec)) {
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            const std::string name = e.path().filename().string();
+            if (!name.empty() && name[0] == '.') continue;  // 上传中的临时文件不列出
+            json f;
+            f["name"] = name;
+            // 绝对路径：管线配置在任意 CWD 下都可解析（与运行态配置一致）
+            f["path"] = fs::absolute(dir / name, ec).lexically_normal().generic_string();
+            f["size"] = static_cast<long long>(e.file_size(ec));
+            const auto ft = e.last_write_time(ec);
+            if (!ec) {
+                const auto sctp = std::chrono::time_point_cast<std::chrono::milliseconds>(
+                    ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+                f["mtime_ms"] = sctp.time_since_epoch().count();
+            } else {
+                f["mtime_ms"] = 0;
+            }
+            files.push_back(std::move(f));
+        }
+    }
+    std::sort(files.begin(), files.end(), [](const json& a, const json& b) {
+        return a.value("mtime_ms", (int64_t)0) > b.value("mtime_ms", (int64_t)0);
+    });
+    json out = {{"category", cat}, {"dir", fs::absolute(dir, ec).lexically_normal().generic_string()}, {"files", files}};
+    res.set_content(out.dump(), "application/json");
+}
+
 void ApiServer::handleEvidenceList(const httplib::Request& req, httplib::Response& res) {
     const std::string id = req.get_param_value("pipeline");
     PipelineMeta m;
@@ -895,6 +952,9 @@ void ApiServer::setupRoutes() {
     // 证据查看（预览页）
     server_.Get("/api/v1/evidence/list", [this](const auto& req, auto& res) {
         handleEvidenceList(req, res);
+    });
+    server_.Get("/api/v1/models", [this](const auto& req, auto& res) {
+        handleModelsList(req, res);
     });
     server_.Get("/api/v1/evidence/file", [this](const auto& req, auto& res) {
         handleEvidenceFile(req, res);
