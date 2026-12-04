@@ -310,6 +310,9 @@ bool ResizeNormalizeNode::processCpuFrame(const std::shared_ptr<core::VideoFrame
     new_packet->timestamp_ms = frame->timestamp_ms;
     new_packet->mat = processed_mat;
     new_packet->source_mat = frame->source_mat ? frame->source_mat : frame->mat;
+    // 透传 AI 采样决策：丢失会让 detection 重复 shouldRun（调度器双重计数）
+    new_packet->ai_sample_decided = frame->ai_sample_decided;
+    new_packet->ai_sample = frame->ai_sample;
     new_packet->width = dst_width;
     new_packet->height = dst_height;
     new_packet->channels = 3;
@@ -533,6 +536,9 @@ bool ResizeNormalizeNode::processGpuFrame(const std::shared_ptr<core::VideoFrame
     new_packet->d_width = dst_width;
     new_packet->d_height = dst_height;
     new_packet->source_mat = frame->source_mat ? frame->source_mat : frame->mat;
+    // 透传 AI 采样决策：丢失会让 detection 重复 shouldRun（调度器双重计数）
+    new_packet->ai_sample_decided = frame->ai_sample_decided;
+    new_packet->ai_sample = frame->ai_sample;
     new_packet->mat = frame->mat;
     if (bgr_uploaded) {
         // 暴露设备端全分辨率 BGR（与 source_mat 同尺寸、BGR24 packed），

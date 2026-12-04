@@ -44,6 +44,7 @@ add_executable(test_nodes
     nodes/test_overlay_merge.cpp
     nodes/test_media_color.cpp
     nodes/test_rtmp_sink_budget.cpp
+    nodes/test_resize_normalize_sampling.cpp
     nodes/test_node_metrics.cpp
 )
 
