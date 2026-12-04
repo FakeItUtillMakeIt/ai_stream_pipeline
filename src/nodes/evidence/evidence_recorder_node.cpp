@@ -71,6 +71,18 @@ bool EvidenceRecorderNode::configureImpl(const std::string& node_id,
         retention_hours_ = std::max(0, params.value("retention_hours", retention_hours_));
         check_interval_min_ = std::max(1, params.value("check_interval_min", check_interval_min_));
 
+        if (params.contains("ftp") && params["ftp"].is_object()) {
+            const auto& f = params["ftp"];
+            ftp_enabled_ = f.value("enabled", ftp_enabled_);
+            ftp_config_.server = f.value("server", ftp_config_.server);
+            ftp_config_.port = f.value("port", ftp_config_.port);
+            ftp_config_.username = f.value("username", ftp_config_.username);
+            ftp_config_.password = f.value("password", ftp_config_.password);
+            ftp_config_.remote_dir = f.value("remote_dir", ftp_config_.remote_dir);
+            ftp_config_.use_tls = f.value("use_tls", ftp_config_.use_tls);
+            ftp_config_.delete_after_upload = f.value("delete_after_upload", ftp_config_.delete_after_upload);
+            ftp_config_.max_retry = f.value("max_retry", ftp_config_.max_retry);
+        }
         if (params.contains("snapshot") && params["snapshot"].is_object()) {
             const auto& sn = params["snapshot"];
             snapshot_enabled_ = sn.value("enabled", snapshot_enabled_);
@@ -115,6 +127,14 @@ bool EvidenceRecorderNode::onStartup() {
     muxer_.reset();
     current_path_.clear();
 
+    if (ftp_enabled_) {
+        ftp_uploader_.setLogContext(pipelineId(), name_);
+        if (!ftp_uploader_.initialize(ftp_config_)) {
+            LOG_WARN("[EvidenceRecorder] FTP init failed; evidence stays local");
+            ftp_enabled_ = false;
+        }
+    }
+
     resolved_snapshot_dir_ = utils::evidenceSubdir(snapshot_dir_, pipelineId());
     if (snapshot_enabled_) {
         std::error_code sec;
@@ -139,6 +159,7 @@ bool EvidenceRecorderNode::onStartup() {
 }
 
 void EvidenceRecorderNode::onShutdown() {
+    ftp_uploader_.shutdown();
     rollover_.stop();
     finishClip();
     ring_.clear();
@@ -296,6 +317,7 @@ void EvidenceRecorderNode::onAlert(
                     ev->extra_data["snapshot_path"] = spath.string();
                 }
                 last_snapshot_path_ = spath.string();
+                if (ftp_enabled_) ftp_uploader_.enqueue(last_snapshot_path_);
             } else {
                 LOG_WARN_FMT("[EvidenceRecorder] snapshot skipped: {}", serr);
             }
@@ -421,6 +443,9 @@ void EvidenceRecorderNode::finishClip() {
                 core::AlertStore::instance().append(std::move(patch));
             }
         }
+    }
+    if (!clip_failed_ && !current_path_.empty() && ftp_enabled_) {
+        ftp_uploader_.enqueue(current_path_);
     }
     recording_ = false;
     clip_failed_ = false;

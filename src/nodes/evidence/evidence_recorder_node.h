@@ -5,6 +5,7 @@
 #include "ai_stream/core/alert_store.h"
 #include "sink/encoded_packet_muxer.h"
 #include "video_rollover.h"
+#include "ftp_uploader.h"
 #include "utils/snapshot_decode.h"
 
 #include <atomic>
@@ -36,6 +37,8 @@ public:
                        const nlohmann::json& params) override;
 
     bool isRecording() const { return recording_.load(); }
+    size_t ftpFailedCount() const { return ftp_uploader_.failedCount(); }
+    size_t ftpUploadedCount() const { return ftp_uploader_.uploadedCount(); }
 
 protected:
     bool onStartup() override;
@@ -83,6 +86,11 @@ private:
     std::string resolved_snapshot_dir_;
     int snapshot_quality_ = 90;
     std::string last_snapshot_path_;
+
+    // FTP 上传（复用 FtpUploader：异步队列/重试/TLS/传后删除）
+    bool ftp_enabled_ = false;
+    FtpConfig ftp_config_;
+    FtpUploader ftp_uploader_;
 };
 
 } // namespace nodes

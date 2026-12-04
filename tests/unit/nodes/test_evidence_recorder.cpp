@@ -900,3 +900,32 @@ TEST(EvidenceRecorder, SnapshotEmptyRingSkipsGracefully) {
     EXPECT_EQ(countJpg(dir / "snaps"), 0);
     std::filesystem::remove_all(dir);
 }
+
+// FTP 不可达：上传失败计数可见、本地证据保留、节点不阻塞不崩（失败隔离）。
+TEST(EvidenceRecorder, FtpUnreachableIsolatedFromRecording) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_ftp";
+    std::filesystem::remove_all(dir);
+    auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 60);
+    ASSERT_FALSE(packets.empty());
+    nlohmann::json extra = {{"ftp", {
+        {"enabled", true}, {"server", "127.0.0.1"}, {"port", 1},
+        {"username", "u"}, {"password", "p"}, {"remote_dir", "/evidence"},
+        {"delete_after_upload", false}, {"max_retry", 0}}}};
+    auto rec = makeRecorder(dir, 0.5, 0, 1, extra);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(makeTestAlert(3000));
+    pushUntil(rec, packets, i, 4000);
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    EXPECT_GT(rec->ftpFailedCount(), 0u);   // 上传确实发生且失败（不可达）
+    EXPECT_GE(countMp4(dir), 1);            // 本地证据保留
+    rec->stop(); collect->stop();
+    std::filesystem::remove_all(dir);
+}
