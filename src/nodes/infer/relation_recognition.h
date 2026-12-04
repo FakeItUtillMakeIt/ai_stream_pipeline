@@ -6,9 +6,12 @@
 #include "ai_stream/hal/relation_factory.h"
 #include "ai_stream/nodes/i_relation_node.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef WITH_CUDA
@@ -18,6 +21,10 @@
 
 namespace ai_stream {
 namespace nodes {
+
+namespace detail {
+struct SharedRelationEngine;
+}
 
 /**
  * @brief 视觉关系节点（RelateAnything 场景图模型）
@@ -72,7 +79,7 @@ public:
     void setBoxConfidence(float min_conf) override;
     void setMaxBoxes(int max_boxes) override;
     hal::RelationBackend getBackend() const override { return backend_; }
-    int64_t getLastInferMs() const override { return last_infer_ms_; }
+    int64_t getLastInferMs() const override { return last_infer_ms_.load(); }
 
 private:
     bool loadEngine();
@@ -81,21 +88,54 @@ private:
 #endif
     /** letterbox 到 image_size，返回 scale/pad 供框坐标换算 */
     cv::Mat letterbox(const cv::Mat& src, float& scale, int& pad_x, int& pad_y) const;
-    void fillTriplets(const core::InferenceResultPacket& in,
+    void fillTriplets(int64_t timestamp_ms,
                       const std::vector<hal::RelationTriplet>& triplets,
                       const std::vector<std::string>& all_classes,
                       const std::vector<int>& box_track_ids,
                       std::vector<core::InferenceResultPacket::RelationResult>& out);
+    int effectiveStride();
+
+    // 视频/AI 解耦：关系推理放到独立线程，packet 路径只提交最新任务并复用
+    // 最近结果，绝不等待推理，保证 sink 不被低 FPS 的关系模型拖慢。
+    struct RelationJob {
+        cv::Mat source_mat;
+        std::vector<core::InferenceResultPacket::BBox> detections;
+        int64_t timestamp_ms = 0;
+    };
+    bool computeRelations(const cv::Mat& source_mat,
+                          const std::vector<core::InferenceResultPacket::BBox>& detections,
+                          int64_t timestamp_ms,
+                          std::vector<core::InferenceResultPacket::RelationResult>& out);
+    void submitJob(RelationJob job);
+    void attachLatestRelations(core::InferenceResultPacket& packet);
+    void inferenceLoop();
+    void startInferenceWorker();
+    void stopInferenceWorker();
 
     Config cfg_;
     hal::RelationBackend backend_ = hal::RelationBackend::AUTO;
-    hal::RelationEnginePtr engine_;
+    // 关系模型显存占用大，多个 pipeline 共享同一模型实例（one model / one
+    // context），推理时用共享锁串行化；按活跃路数动态隔帧控制总吞吐。
+    std::shared_ptr<detail::SharedRelationEngine> shared_engine_;
+    hal::IRelationEngine* engine_ = nullptr;
     std::string node_id_;
     bool is_initialized_ = false;
     int image_size_ = 448;
-    int64_t last_infer_ms_ = 0;
+    std::atomic<int64_t> last_infer_ms_{0};
     int64_t frame_counter_ = 0;   // 用于 run_every_n_frames 隔帧
-    std::mutex engine_mutex_;
+    int dynamic_stride_ = 1;      // 按活跃路数动态隔帧
+    int64_t stride_checked_ms_ = 0;
+
+    // 异步关系推理：pending_job_ 只保留最新一帧，避免积压。
+    std::thread infer_thread_;
+    std::mutex job_mutex_;
+    std::condition_variable job_cv_;
+    std::unique_ptr<RelationJob> pending_job_;
+    bool job_stop_ = false;
+
+    std::mutex result_mutex_;
+    std::vector<core::InferenceResultPacket::RelationResult> latest_relations_;
+    int64_t latest_result_ms_ = 0;
 
 #ifdef WITH_CUDA
     // GPU 关系图输入：上游 preprocess 的 d_bgr_ptr -> NPP letterbox/normalize

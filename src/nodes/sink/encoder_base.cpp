@@ -26,6 +26,19 @@ bool cudaDriverAvailable() {
     dlclose(handle);
     return true;
 }
+
+// auto 在 x86 + NVIDIA 上应优先 NVENC；Jetson 仍走 nvv4l2。
+// 找不到 nvenc 或打开失败时，调用方会继续回退 libx264。
+const AVCodec* defaultH264Encoder() {
+#if !defined(__aarch64__)
+    if (cudaDriverAvailable()) {
+        if (const AVCodec* nvenc = avcodec_find_encoder_by_name("h264_nvenc")) {
+            return nvenc;
+        }
+    }
+#endif
+    return avcodec_find_encoder(AV_CODEC_ID_H264);
+}
 } // namespace
 
 // ============================================================
@@ -215,7 +228,7 @@ bool EncoderBase::createCodecContext(int width, int height, int bitrate,
     } else {
         // HAL 后端（auto 或具体硬件名）：context 仅作封装载体，选默认 H264。
         // 同时记录 video_codec_，供 HAL 不可用时的 legacy 软编回退使用。
-        const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+        const AVCodec* codec = defaultH264Encoder();
         if (!codec) {
             LOG_ERROR("[EncoderBase] No default H264 encoder available for HAL fallback");
             return false;
@@ -223,7 +236,8 @@ bool EncoderBase::createCodecContext(int width, int height, int bitrate,
         video_codec_ = codec;
         codec_ctx_ = avcodec_alloc_context3(codec);
         codec_ctx_->codec_id = AV_CODEC_ID_H264;
-        LOG_INFO_FMT("[EncoderBase] HAL backend '{}' (muxer codec ctx = H264)", encoder_name);
+        LOG_INFO_FMT("[EncoderBase] HAL backend '{}' (muxer codec ctx = {})",
+                     encoder_name, codec->name);
     }
     if (!codec_ctx_) {
         LOG_ERROR("[EncoderBase] Failed to allocate codec context");
@@ -369,6 +383,17 @@ bool EncoderBase::openVideoCodec() {
         codec_ctx_->pix_fmt = AV_PIX_FMT_YUV420P;
         codec_ctx_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
+        // NVENC 会话耗尽时会回退到 libx264。多路同时软编时默认 preset
+        // （medium）会吃满 CPU，反过来拖垮其余硬编通道；直播兜底用
+        // ultrafast + zerolatency，并限制每路线程数。
+        if (strcmp(codec_name, "libx264") == 0) {
+            av_opt_set(codec_ctx_->priv_data, "preset", "ultrafast", 0);
+            av_opt_set(codec_ctx_->priv_data, "tune", "zerolatency", 0);
+            codec_ctx_->max_b_frames = 0;
+            codec_ctx_->gop_size = 25;
+            codec_ctx_->thread_count = 2;
+        }
+
         int ret = avcodec_open2(codec_ctx_, codec, nullptr);
         if (ret < 0) {
             char errbuf[256] = {0};
@@ -439,7 +464,8 @@ bool EncoderBase::writeHeader() {
 }
 
 bool EncoderBase::encodeFrame(const uint8_t* data, int width, int height,
-                              int step, int64_t pts) {
+                              int step, int64_t pts, int64_t timestamp_ms) {
+    encode_timestamp_ms_ = timestamp_ms;
     if (!data) {
         LOG_ERROR("[EncoderBase] Invalid input data");
         return false;
@@ -456,6 +482,35 @@ bool EncoderBase::encodeFrame(const uint8_t* data, int width, int height,
         return encodeViaHal(data, width, height, step, pts);
     }
     return encodeLegacy(data, width, height, step, pts);
+}
+
+void EncoderBase::emitEncodedTap(const uint8_t* data, size_t size,
+                                 int64_t pts, int64_t dts, bool keyframe,
+                                 int tb_num, int tb_den) {
+    if (!encoded_packet_callback_ || !data || size == 0) return;
+
+    core::EncodedFramePacket tapped;
+    tapped.data.assign(data, data + size);
+    tapped.pts = pts;
+    tapped.dts = dts;
+    tapped.keyframe = keyframe;
+    tapped.codec_id = codec_ctx_ ? static_cast<int>(codec_ctx_->codec_id) : 0;
+    tapped.width = width_;
+    tapped.height = height_;
+    tapped.time_base_num = tb_num > 0 ? tb_num : 1;
+    tapped.time_base_den = tb_den > 0 ? tb_den : 25;
+    tapped.timestamp_ms = encode_timestamp_ms_;
+
+    size_t ed_size = 0;
+    const uint8_t* ed = hal_encoder_ ? hal_encoder_->getExtradata(ed_size) : nullptr;
+    if (ed && ed_size > 0) {
+        tapped.extradata.assign(ed, ed + ed_size);
+    } else if (codec_ctx_ && codec_ctx_->extradata && codec_ctx_->extradata_size > 0) {
+        tapped.extradata.assign(codec_ctx_->extradata,
+                                codec_ctx_->extradata + codec_ctx_->extradata_size);
+    }
+
+    encoded_packet_callback_(tapped);
 }
 
 SwsContext* EncoderBase::swsForInput(int width, int height) {
@@ -573,6 +628,10 @@ bool EncoderBase::encodeLegacy(const uint8_t* data, int width, int height,
             av_packet_free(&pkt);
             return false;
         }
+        emitEncodedTap(pkt->data, static_cast<size_t>(pkt->size),
+                       pkt->pts, pkt->dts,
+                       (pkt->flags & AV_PKT_FLAG_KEY) != 0,
+                       codec_ctx_->time_base.num, codec_ctx_->time_base.den);
         // 复用编码器时输入 PTS 持续递增；封装层按文件归零，避免片段 start_time 很大
         if (file_pts_base_ < 0) {
             file_pts_base_ = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
@@ -608,6 +667,8 @@ bool EncoderBase::muxPackets(const std::vector<hal::EncodedPacket>& packets, int
         pkt->pts = p.pts;
         pkt->dts = p.dts;
         if (p.keyframe) pkt->flags |= AV_PKT_FLAG_KEY;
+        emitEncodedTap(p.data, p.size, p.pts, p.dts, p.keyframe,
+                       codec_ctx_->time_base.num, codec_ctx_->time_base.den);
         // 文件内时间戳归零（编码器本身仍使用全局递增 PTS）
         if (file_pts_base_ < 0) {
             file_pts_base_ = (p.dts != AV_NOPTS_VALUE) ? p.dts : p.pts;
@@ -645,6 +706,10 @@ void EncoderBase::flush() {
             while (true) {
                 ret = avcodec_receive_packet(codec_ctx_, pkt);
                 if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF || ret < 0) break;
+                emitEncodedTap(pkt->data, static_cast<size_t>(pkt->size),
+                               pkt->pts, pkt->dts,
+                               (pkt->flags & AV_PKT_FLAG_KEY) != 0,
+                               codec_ctx_->time_base.num, codec_ctx_->time_base.den);
                 if (file_pts_base_ < 0) {
                     file_pts_base_ = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
                 }

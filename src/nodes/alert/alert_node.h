@@ -48,6 +48,8 @@ private:
     AlertCallback callback_;
     mutable std::mutex mutex_;
     std::string snapshot_dir_ = "./alerts";
+    // 推理降频的跳过帧复用上一帧告警面板，避免大屏/SDK 画面告警条闪烁。
+    std::vector<rules::AlertResult> last_alert_results_;
 
     std::unique_ptr<ThreadPool> pool_;
 };

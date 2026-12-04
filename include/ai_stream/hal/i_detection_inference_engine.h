@@ -122,6 +122,14 @@ public:
     virtual int getMaxBatchSize() const = 0;
 
     /**
+     * @brief 获取后端实际支持的最大 batch 数
+     *
+     * 默认 1 表示后端不支持合批；TensorRT 等动态 batch 后端按
+     * optimization profile 覆盖本方法。
+     */
+    virtual int getMaxSupportedBatchSize() const { return 1; }
+
+    /**
      * @brief 获取后端名称
      */
     virtual std::string getBackendName() const = 0;

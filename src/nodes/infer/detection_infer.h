@@ -8,6 +8,8 @@
 #include "ai_stream/hal/i_detection_inference_engine.h"
 #include "ai_stream/hal/i_detection_capabilities.h"
 #include "ai_stream/hal/detection_inference_engine_factory.h"
+#include "detection_engine_pool.h"
+#include "shared_batch_worker.h"
 
 #ifdef WITH_CUDA
 #include <cuda_runtime_api.h>
@@ -54,6 +56,7 @@ cudaError_t cudaMallocHost(T** ptr, size_t size) {
 }
 #endif
 
+#include <algorithm>
 #include <thread>
 #include <atomic>
 #include <vector>
@@ -61,6 +64,8 @@ cudaError_t cudaMallocHost(T** ptr, size_t size) {
 #include <memory>
 #include <deque>
 #include <chrono>
+#include <mutex>
+#include <unordered_map>
 
 namespace ai_stream {
 namespace nodes {
@@ -87,6 +92,18 @@ public:
     void setClassNames(const std::vector<std::string>& names) override { class_names_ = names; }
     std::vector<std::string> getClassNames() const override;
 
+    // 跨流水线共享批量推理接口（由 SharedBatchWorkerPool 使用）。
+    void setBatchInferenceEnabled(bool enabled);
+    int getMaxSupportedBatchSize() const;
+    std::vector<std::shared_ptr<core::InferenceResultPacket>> processBatchForShared(
+        const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames);
+
+    // 测试注入：跳过 pool.acquire，直接使用给定 worker。
+    void setBatchWorkerForTest(std::shared_ptr<SharedBatchWorker> worker);
+    // 测试注入：让下一次批推理走显式失败路径，验证共享路径向上抛异常、
+    // 本地路径仍返回空结果。
+    void setBatchProcessFailureForTest(bool fail);
+
     void setDetectorType(DetectorType type) override { detector_type_ = type; }
     DetectorType getDetectorType() const override { return detector_type_; }
 
@@ -102,11 +119,30 @@ public:
             cuda_graph_enabled_ = value.get<bool>();
         } else if (key == "input_nv12" && value.is_boolean()) {
             input_nv12_ = value.get<bool>();
+        } else if (key == "share_model" && value.is_boolean()) {
+            share_model_ = value.get<bool>();
+        } else if (key == "batch_inference" && value.is_boolean()) {
+            setBatchInferenceEnabled(value.get<bool>());
+        }
+    }
+
+    void setInferenceBudget(bool enabled, int min_fps, int max_fps, int priority) override {
+        inference_scheduling_enabled_ = enabled;
+        min_inference_fps_ = std::max(1, min_fps);
+        max_inference_fps_ = std::max(0, max_fps);
+        inference_priority_ = std::max(0, std::min(2, priority));
+    }
+
+    void setInferenceRole(const std::string& role) override {
+        if (role == "analyze" || role == "record" || role == "stream") {
+            inference_role_ = role;
+        } else {
+            inference_role_ = "stream";
         }
     }
 
     // 设置置信度阈值
-    void setConfidenceThreshold(float thresh) { confidence_threshold_ = thresh; }
+    void setConfidenceThreshold(float thresh) override { confidence_threshold_ = thresh; }
 
     // 设置推理后端类型
     void setInferenceBackend(hal::DetectionBackend backend) { backend_type_ = backend; }
@@ -138,8 +174,11 @@ private:
     void flushBatch();
     bool initEngine(const std::string& engine_path);
 
+    // propagate_failure=true 时（shared worker 路径）把内部推理异常/显式失败
+    // 转成异常抛给 SharedBatchWorker；false 时保持本地路径“记录并返回空结果”。
     std::vector<std::shared_ptr<core::InferenceResultPacket>> processBatch(
-        const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames);
+        const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames,
+        bool propagate_failure = false);
 
     // GPU 预处理
     void preprocessBatchGpu(const std::vector<void*>& d_ptrs, const std::vector<size_t>& pitches,
@@ -176,6 +215,11 @@ private:
     hal::IGraphCapturable* graph_engine_ = nullptr;
     hal::INv12Input* nv12_engine_ = nullptr;
     hal::DetectionBackend backend_type_ = hal::DetectionBackend::AUTO;
+
+    // P3 共享模型池：同模型多路复用一个引擎，调用侧用共享 mutex 串行化。
+    bool share_model_ = false;
+    std::shared_ptr<SharedDetectionEngine> shared_engine_;
+    std::shared_ptr<std::mutex> engine_mutex_;
 
     // 双流架构：compute_stream 用于推理，transfer_stream 用于内存传输
     cudaStream_t compute_stream_ = nullptr;
@@ -223,6 +267,15 @@ private:
     std::atomic<bool> cuda_graph_enabled_{false};
     bool cuda_graph_ready_ = false;
     bool input_nv12_ = false;   // NV12 直通：直接把帧 NV12 喂给 NV12 输入模型
+    std::atomic<bool> batch_inference_enabled_{false};
+
+    // batched 模式：模型延迟到共享 worker 中加载，本节点只持有 worker lease。
+    std::string model_path_;
+    std::shared_ptr<SharedBatchWorker> batch_worker_;
+    bool worker_client_registered_ = false;
+    std::atomic<bool> force_batch_process_failure_for_test_{false};
+    // worker 的 batch 上限由 AI_STREAM_BATCH_MAX 覆盖；节点本地 batch 固定 1。
+    static constexpr int kDefaultSharedBatchSize = 8;
 
     // 常量
     static constexpr int MAX_DETS = 200;
@@ -260,6 +313,21 @@ private:
 
     std::chrono::milliseconds batch_timeout_ms_{20};
     std::atomic<int> max_batch_size_{1};
+
+    // 全局推理预算：按目标 FPS 做时间门控，跳过的帧复用最近一次检测结果。
+    bool inference_scheduling_enabled_ = true;
+    int min_inference_fps_ = 2;
+    int max_inference_fps_ = 0;   // 0 = 单路低负载不限制，多路/高负载自动降频
+    int inference_priority_ = 1;
+    std::string inference_role_ = "stream";
+    bool scheduler_registered_ = false;
+    std::string scheduled_pipeline_id_;
+    std::string scheduled_node_id_;
+    std::unordered_map<std::string, std::vector<core::InferenceResultPacket::BBox>>
+        last_detections_;
+    // 调度使用帧到达本节点的墙钟时间（与 GPU 负载的时间口径一致），
+    // 不直接使用媒体 PTS：B 帧解码顺序或文件循环会让 PTS 回退。
+    std::vector<int64_t> batch_decision_ts_;
 
     // 置信度阈值
     float confidence_threshold_ = 0.25f;

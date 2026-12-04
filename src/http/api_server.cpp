@@ -1,9 +1,12 @@
 // src/http/api_server.cpp
 #include "api_server.h"
 #include "ai_stream/core/metrics.h"
+#include "ai_stream/core/inference_scheduler.h"
 #include "ai_stream/core/alert_store.h"
 #include "ai_stream/core/alert_catalog.h"
+#include "ai_stream/core/encoder_budget.h"
 #include "ai_stream/hal/backend_diagnostics.h"
+#include "src/nodes/infer/shared_batch_worker_pool.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 #include <nlohmann/json.hpp>
 #include <chrono>
@@ -24,6 +27,7 @@
 #include <poll.h>
 #include "utils/http_util.h"
 #include "utils/evidence_path.h"
+#include "utils/time_util.h"
 
 #ifdef WITH_CUDA
 #include <cuda_runtime.h>
@@ -492,14 +496,17 @@ void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
                     m.play_url = params["play_url"].get<std::string>();
                 // 证据目录：evidence 节点 video/snapshot 的 output_dir
                 if (type == "evidence") {
-                    auto addDir = [&](const json& sub) {
+                    auto addDir = [&](const json& sub, const char* kind) {
                         if (sub.is_object() && sub.contains("output_dir") && sub["output_dir"].is_string()) {
                             std::string d = sub["output_dir"].get<std::string>();
-                            if (!d.empty()) m.evidence_dirs.push_back(utils::evidenceSubdir(d, pipeline_id));
+                            if (!d.empty()) {
+                                m.evidence_dirs.push_back(utils::evidenceSubdir(d, pipeline_id));
+                                m.evidence_dir_kinds.push_back(kind);
+                            }
                         }
                     };
-                    if (params.contains("video")) addDir(params["video"]);
-                    if (params.contains("snapshot")) addDir(params["snapshot"]);
+                    if (params.contains("video")) addDir(params["video"], "video");
+                    if (params.contains("snapshot")) addDir(params["snapshot"], "snapshot");
                     // rollover 未配置时 evidence 节点默认 24h；显式 enabled=false 表示不清理
                     int retention = 24;
                     if (params.contains("rollover") && params["rollover"].is_object()) {
@@ -509,6 +516,21 @@ void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
                         } else if (r.contains("retention_hours") && r["retention_hours"].is_number_integer()) {
                             retention = std::max(0, r["retention_hours"].get<int>());
                         }
+                    }
+                    m.retention_hours = std::max(m.retention_hours, retention);
+                }
+                // 编码包复用的新证据节点：目录同样按实例隔离并登记到 meta。
+                if (type == "evidence_recorder" &&
+                    params.contains("output_dir") && params["output_dir"].is_string()) {
+                    const std::string d = params["output_dir"].get<std::string>();
+                    if (!d.empty()) {
+                        m.evidence_dirs.push_back(utils::evidenceSubdir(d, pipeline_id));
+                        m.evidence_dir_kinds.push_back("event");
+                    }
+                    int retention = 24;
+                    if (params.contains("retention_hours") &&
+                        params["retention_hours"].is_number_integer()) {
+                        retention = std::max(0, params["retention_hours"].get<int>());
                     }
                     m.retention_hours = std::max(m.retention_hours, retention);
                 }
@@ -560,6 +582,9 @@ void ApiServer::handleEvidenceList(const httplib::Request& req, httplib::Respons
             f["dir_index"] = static_cast<int>(i);
             f["name"] = name;
             f["kind"] = evidenceKind(name);
+            // 目录用途分类（服务端登记，前端分组不依赖目录名）；缺登记时为空串。
+            f["category"] = i < m.evidence_dir_kinds.size()
+                ? m.evidence_dir_kinds[i] : std::string();
             f["size"] = static_cast<long long>(entry.file_size(ec));
             const auto ft = entry.last_write_time(ec);
             if (!ec) {
@@ -616,6 +641,8 @@ void ApiServer::handleEvidenceList(const httplib::Request& req, httplib::Respons
         {"total", total},
         {"has_more", has_more},
         {"retention_hours", m.retention_hours},
+        // 与 evidence/list 文件 dir_index 对齐的目录用途（前端分组标签用）。
+        {"evidence_dir_kinds", m.evidence_dir_kinds},
     };
     res.set_content(resp.dump(), "application/json");
 }
@@ -982,15 +1009,22 @@ void ApiServer::monitorSystemResources() {
         // GPU 专用内存：优先本进程 NvMap（Jetson，与 jtop 口径一致）；
         // x86 没有 /run/nvmap 时退回 CUDA 全局显存，保持原有指标可用。
         int gpu_mb = core::processGpuMemoryMb();
+        int gpu_total_mb = 0;
 #ifdef WITH_CUDA
-        if (gpu_mb < 0) {
+        {
             size_t free_mem = 0, total_mem = 0;
             if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && total_mem > 0) {
-                gpu_mb = static_cast<int>((total_mem - free_mem) / (1024 * 1024));
+                gpu_total_mb = static_cast<int>(total_mem / (1024 * 1024));
+                if (gpu_mb < 0) {
+                    gpu_mb = static_cast<int>((total_mem - free_mem) / (1024 * 1024));
+                }
             }
         }
 #endif
+        const int gpu_util = core::gpuUtilizationPercent();
         mc.setGpuMemoryMb(gpu_mb);
+        mc.setGpuMemoryTotalMb(gpu_total_mb);
+        mc.setGpuUtilPercent(gpu_util);
         mc.setMemoryMb(core::processRssMb());
 
         const auto now = std::chrono::steady_clock::now();
@@ -1005,6 +1039,8 @@ void ApiServer::monitorSystemResources() {
             }
             last_trim = now;
         }
+        const int process_cpu = core::processCpuPercentSample();
+        mc.setProcessCpuPercent(process_cpu);
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             now - last_time).count();
         if (elapsed >= 1000) {
@@ -1028,7 +1064,6 @@ void ApiServer::monitorSystemResources() {
                             const int usage = static_cast<int>(
                                 100.0 * static_cast<double>(total_diff - idle_diff) / total_diff);
                             mc.setCpuUsagePercent(std::clamp(usage, 0, 100));
-                            mc.setProcessCpuPercent(core::processCpuPercentSample());
                         }
                         last_idle = current_idle;
                         last_total = current_total;
@@ -1038,6 +1073,11 @@ void ApiServer::monitorSystemResources() {
 #endif
             last_time = now;
         }
+
+        const int cores = static_cast<int>(std::thread::hardware_concurrency());
+        core::InferenceScheduler::instance().tick(
+            static_cast<int64_t>(utils::TimeUtil::currentTimeMs()),
+            gpu_mb, gpu_total_mb, gpu_util, process_cpu, cores > 0 ? cores : 1);
 
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
@@ -1227,6 +1267,35 @@ void ApiServer::handlePipelineStartSync(const httplib::Request& req, httplib::Re
             pipeline = it->second;
         }
 
+        if (pipeline->isRunning()) {
+            res.set_content(json{{"status", "ok"}, {"id", pipeline_id}, {"running", true}}.dump(),
+                            "application/json");
+            return;
+        }
+
+        int running = 0;
+        {
+            std::lock_guard<std::mutex> lock(pipelines_mutex_);
+            for (const auto& [_, p] : pipelines_) {
+                if (p && p->isRunning()) running++;
+            }
+        }
+        int gpu_free_mb = -1;
+#ifdef WITH_CUDA
+        {
+            size_t free_mem = 0, total_mem = 0;
+            if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
+                gpu_free_mb = static_cast<int>(free_mem / (1024 * 1024));
+            }
+        }
+#endif
+        auto admission = core::InferenceScheduler::instance().canAdmit(running, gpu_free_mb);
+        if (!admission.ok) {
+            res.status = 503;
+            res.set_content(json{{"error", admission.reason}}.dump(), "application/json");
+            return;
+        }
+
         // 启动（可能涉及线程/资源）放在锁外
         if (!pipeline->start()) {
             res.status = 500;
@@ -1321,6 +1390,7 @@ void ApiServer::handlePipelineListSync(const httplib::Request& /*req*/, httplib:
                 if (mit != meta_.end()) {
                     item["play_url"] = mit->second.play_url;
                     item["evidence_dirs"] = mit->second.evidence_dirs;
+                    item["evidence_dir_kinds"] = mit->second.evidence_dir_kinds;
                 }
             }
             list.push_back(item);
@@ -1489,12 +1559,15 @@ void ApiServer::handlePipelineListAsync(const httplib::Request& /*req*/, httplib
                 {"state", core::AsyncPipelineManager::stateToString(state)},
                 {"running", manager_->getPipelineState(id)}
             };
+            const auto last_error = manager_->getLastError(id);
+            if (!last_error.empty()) item["last_error"] = last_error;
             {
                 std::lock_guard<std::mutex> mlk(meta_mutex_);
                 auto mit = meta_.find(id);
                 if (mit != meta_.end()) {
                     item["play_url"] = mit->second.play_url;
                     item["evidence_dirs"] = mit->second.evidence_dirs;
+                    item["evidence_dir_kinds"] = mit->second.evidence_dir_kinds;
                 }
             }
             list.push_back(item);
@@ -1527,6 +1600,8 @@ void ApiServer::handlePipelineStatusAsync(const httplib::Request& req, httplib::
             {"state", core::AsyncPipelineManager::stateToString(state)},
             {"running", manager_->getPipelineState(pipeline_id)}
         };
+        const auto last_error = manager_->getLastError(pipeline_id);
+        if (!last_error.empty()) response["last_error"] = last_error;
         res.set_content(response.dump(), "application/json");
     }
     catch (const std::exception& e) {
@@ -1748,7 +1823,9 @@ void ApiServer::handleMetricsPrometheus(const httplib::Request& /*req*/, httplib
         mc.setTotalPipelines(static_cast<int>(pipelines_.size()));
     }
 
-    res.set_content(mc.formatPrometheus(), "text/plain; charset=utf-8");
+    std::string body = mc.formatPrometheus();
+    body += nodes::SharedBatchWorkerPool::instance().formatPrometheus();
+    res.set_content(body, "text/plain; charset=utf-8");
 }
 
 void ApiServer::handleMetricsJson(const httplib::Request& /*req*/, httplib::Response& res) {
@@ -1764,7 +1841,18 @@ void ApiServer::handleMetricsJson(const httplib::Request& /*req*/, httplib::Resp
         mc.setTotalPipelines(static_cast<int>(pipelines_.size()));
     }
 
-    res.set_content(mc.formatJson(), "application/json");
+    const std::string payload = mc.formatJson();
+    try {
+        json j = json::parse(payload);
+        j["inference"]["batch_workers"] =
+            nodes::SharedBatchWorkerPool::instance().snapshot();
+        j["encoder"] = core::EncoderBudget::instance().snapshotJson();
+        res.set_content(j.dump(2), "application/json");
+    } catch (const std::exception& e) {
+        // 理论上 formatJson 始终合法；解析失败时退回原始指标，避免接口整体 500。
+        LOG_ERROR_FMT("[Metrics] attach batch workers failed: {}", e.what());
+        res.set_content(payload, "application/json");
+    }
 }
 
 void ApiServer::handleMetricsPipeline(const httplib::Request& req, httplib::Response& res) {
@@ -1791,6 +1879,7 @@ void ApiServer::handleMetricsPipeline(const httplib::Request& req, httplib::Resp
             uint64_t minv = m.total_packets > 0 ? m.min_latency_ms : 0;
             nodes_json.push_back({
                 {"node_name", m.node_name},
+                {"type", m.node_type},
                 {"total_packets", m.total_packets},
                 {"dropped_packets", m.dropped_packets},
                 {"latency_ms", {

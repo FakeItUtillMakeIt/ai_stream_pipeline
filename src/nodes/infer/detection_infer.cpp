@@ -2,17 +2,22 @@
 // 检测推理节点——使用 HAL 抽象接口
 // 【加速优化】Pinned Memory + CUDA Graph + 双流异步传输
 #include "detection_infer.h"
+#include "shared_batch_worker_pool.h"
 #include "ai_stream/core/packet.h"
+#include "ai_stream/core/inference_scheduler.h"
 #include "registry/node_factory.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 #ifdef WITH_CUDA
 #include "utils/cuda_check.h"
 #endif
 #include <opencv2/opencv.hpp>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
+#include <stdexcept>
 
 #ifdef WITH_TENSORRT
 #include <NvInfer.h>
@@ -26,7 +31,17 @@ namespace nodes {
 // ============================================================
 
 DetectionInferNode::DetectionInferNode() : core::QueuedNode<IInferNode>("DetectionInfer") {
-    LOG_DEBUG_FMT("[DetectionInfer] Constructor");
+    const char* share = std::getenv("AI_STREAM_SHARE_MODELS");
+    if (share && *share && std::string(share) != "0") {
+        share_model_ = true;
+    }
+    // 环境变量全局开启合批；节点显式 batch_inference 配置会覆盖该默认值。
+    const char* batch = std::getenv("AI_STREAM_BATCH_INFERENCE");
+    if (batch && *batch && std::string(batch) != "0") {
+        batch_inference_enabled_ = true;
+    }
+    LOG_DEBUG_FMT("[DetectionInfer] Constructor (share_model={}, batch_inference={})",
+                  share_model_, batch_inference_enabled_.load());
 }
 
 DetectionInferNode::~DetectionInferNode() {
@@ -61,6 +76,13 @@ DetectionInferNode::~DetectionInferNode() {
 }
 
 bool DetectionInferNode::loadModel(const std::string& model_path) {
+    model_path_ = model_path;
+    if (batch_inference_enabled_.load()) {
+        // batched 客户端不本地加载模型；onStartup 时由共享 worker 统一加载。
+        LOG_INFO_FMT("[DetectionInfer] Deferring model load to shared batch worker: {}",
+                     model_path);
+        return true;
+    }
     LOG_INFO_FMT("[DetectionInfer] Loading model from: {}", model_path);
     std::ifstream file(model_path, std::ios::binary);
     if (!file.good()) {
@@ -76,10 +98,21 @@ void DetectionInferNode::setPrecision(const std::string& precision) {
 }
 
 void DetectionInferNode::setBatchSize(int batch_size) {
+    if (batch_inference_enabled_.load()) {
+        // batched 客户端固定单帧提交，避免单个请求占满共享 worker 的 batch；
+        // 合批上限由 worker 的 AI_STREAM_BATCH_MAX / 后端能力决定。
+        batch_size = 1;
+    }
     batch_size_ = batch_size;
     max_batch_size_ = batch_size;
-    setQueueCapacity(static_cast<size_t>(batch_size > 0 ? batch_size * 4 : 64));
-    LOG_INFO_FMT("[DetectionInfer] Set batch size: {}", batch_size);
+    // batched 客户端每帧同步 submit，队列需要吸收 worker 的合批等待。
+    // 队列里的每个包都持有 GPU 预处理帧（约 5MB），16 路时 32 深队列
+    // 会额外占 2GB+ 显存并反过来拖慢推理；8 帧已足够覆盖 25ms 合批窗口。
+    const size_t queue_capacity = batch_inference_enabled_.load()
+        ? 8
+        : static_cast<size_t>(batch_size > 0 ? batch_size * 4 : 64);
+    setQueueCapacity(queue_capacity);
+    LOG_INFO_FMT("[DetectionInfer] Set batch size: {} (queue={})", batch_size, queue_capacity);
 }
 
 std::pair<int, int> DetectionInferNode::getInputSize() const {
@@ -93,21 +126,129 @@ std::vector<std::string> DetectionInferNode::getClassNames() const {
     return class_names_;
 }
 
-bool DetectionInferNode::onStartup() {
+void DetectionInferNode::setBatchInferenceEnabled(bool enabled) {
+    batch_inference_enabled_ = enabled;
+}
+
+void DetectionInferNode::setBatchWorkerForTest(std::shared_ptr<SharedBatchWorker> worker) {
+    batch_worker_ = std::move(worker);
+}
+
+void DetectionInferNode::setBatchProcessFailureForTest(bool fail) {
+    force_batch_process_failure_for_test_ = fail;
+}
+
+int DetectionInferNode::getMaxSupportedBatchSize() const {
     if (!engine_) {
+        return 1;
+    }
+    return engine_->getMaxSupportedBatchSize();
+}
+
+std::vector<std::shared_ptr<core::InferenceResultPacket>>
+DetectionInferNode::processBatchForShared(
+    const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+    // 共享 worker 路径必须把推理失败抛出去，否则 worker 会把空 detections
+    // 当成功返回，客户端用空结果覆盖 last_detections_，缓存复用不可达。
+    return processBatch(frames, /*propagate_failure=*/true);
+}
+
+bool DetectionInferNode::onStartup() {
+    // stop/start 场景复用已有 worker lease，避免重复加载模型。
+    if (!batch_worker_ && batch_inference_enabled_.load()) {
+        SharedBatchWorkerSpec spec;
+        spec.model_path = model_path_;
+        spec.precision = precision_;
+        spec.input_width = input_width_;
+        spec.input_height = input_height_;
+        spec.device_id = device_id_;
+        spec.max_batch = kDefaultSharedBatchSize;
+        spec.backend = static_cast<int>(backend_type_);
+        spec.input_nv12 = input_nv12_;
+        spec.class_names = class_names_;
+        spec.confidence = confidence_threshold_;
+
+        batch_worker_ = SharedBatchWorkerPool::instance().acquire(spec);
+        if (batch_worker_) {
+            LOG_INFO_FMT("[DetectionInfer] Acquired shared batch worker for model: {}",
+                         model_path_);
+        } else {
+            // 后端不支持合批/worker 创建失败：回退本地单节点引擎。
+            // 必须走 loadModel 重新做文件存在性检查；直接 initEngine 会让
+            // 缺失模型在 AUTO 后端下静默进入 mock，管道看似启动成功。
+            LOG_ERROR_FMT("[DetectionInfer] Failed to acquire shared batch worker for {}, "
+                          "falling back to local engine", model_path_);
+            batch_inference_enabled_ = false;
+            if (!loadModel(model_path_)) {
+                LOG_ERROR_FMT("[DetectionInfer] Local fallback failed for model: {}",
+                              model_path_);
+                return false;
+            }
+        }
+    }
+
+    if (!engine_ && !batch_worker_) {
         LOG_WARN_FMT("[DetectionInfer] No model loaded, will use mock inference");
     }
+    if (batch_worker_) {
+        // worker 用活跃客户端数动态选择 batch 上限和等待窗口。
+        // 队列随路数放大，避免 30 FPS 源在 worker 合批期间被 drop。
+        if (!worker_client_registered_) {
+            batch_worker_->addClient();
+            worker_client_registered_ = true;
+        }
+        const size_t queue_capacity = std::max<size_t>(
+            32, static_cast<size_t>(batch_worker_->activeClients()) * 8);
+        setQueueCapacity(queue_capacity);
+        LOG_INFO_FMT("[DetectionInfer] Shared batch clients={} queue={}",
+                     batch_worker_->activeClients(), queue_capacity);
+    }
+    // 防御性清理：上一轮 stop 可能留下未满批次。
+    batch_frames_.clear();
+    batch_decision_ts_.clear();
+    batch_active_ = false;
+    batch_start_ms_ = 0;
     // 批次超时 flush 依赖 onIdle，把空闲轮询间隔设为批次窗口
     setPollTimeout(batch_timeout_ms_);
-    LOG_INFO_FMT("[DetectionInfer] Started with max_batch={}, backend={}, cuda_graph={}, pinned_memory={}",
+    if (inference_scheduling_enabled_) {
+        scheduled_pipeline_id_ = pipelineId();
+        scheduled_node_id_ = name_;
+        core::InferenceScheduler::instance().registerNode(
+            scheduled_pipeline_id_, scheduled_node_id_,
+            min_inference_fps_, max_inference_fps_, inference_priority_,
+            batch_worker_ != nullptr,
+            batch_worker_ ? batch_worker_->label() : std::string(),
+            inference_role_);
+        scheduler_registered_ = true;
+    }
+    LOG_INFO_FMT("[DetectionInfer] Started with max_batch={}, backend={}, cuda_graph={}, pinned_memory={}, batch_inference={}, schedule={}",
                  max_batch_size_.load(),
                  engine_ ? engine_->getBackendName() : "none",
                  cuda_graph_enabled_.load() ? "ON" : "OFF",
-                 h_pinned_input_ ? "ON" : "OFF");
+                 h_pinned_input_ ? "ON" : "OFF",
+                 batch_worker_ ? "SHARED" : "OFF",
+                 inference_scheduling_enabled_ ? "ON" : "OFF");
     return true;
 }
 
 void DetectionInferNode::onShutdown() {
+    if (worker_client_registered_ && batch_worker_) {
+        batch_worker_->removeClient();
+        worker_client_registered_ = false;
+    }
+    if (scheduler_registered_) {
+        core::InferenceScheduler::instance().unregisterNode(
+            scheduled_pipeline_id_, scheduled_node_id_);
+        scheduler_registered_ = false;
+    }
+    scheduled_pipeline_id_.clear();
+    scheduled_node_id_.clear();
+    last_detections_.clear();
+    // stop 不会 flush 未满批次；丢弃半批，避免重启后旧帧混入新批次。
+    batch_frames_.clear();
+    batch_decision_ts_.clear();
+    batch_active_ = false;
+    batch_start_ms_ = 0;
     LOG_INFO_FMT("[DetectionInfer] Stopped");
 }
 
@@ -131,6 +272,11 @@ void DetectionInferNode::processPacket(std::shared_ptr<core::BasePacket> packet)
         batch_start_tp_ = std::chrono::steady_clock::now();
         batch_start_ms_ = utils::TimeUtil::currentTimeMs();
     }
+    int64_t decision_ts = utils::TimeUtil::currentTimeMs();
+    if (!batch_decision_ts_.empty() && decision_ts <= batch_decision_ts_.back()) {
+        decision_ts = batch_decision_ts_.back() + 1;
+    }
+    batch_decision_ts_.push_back(decision_ts);
     batch_frames_.push_back(std::move(frame));
     if (static_cast<int>(batch_frames_.size()) >= max_batch_size_.load()) {
         flushBatch();
@@ -155,29 +301,129 @@ void DetectionInferNode::flushBatch() {
         return;
     }
     auto batch_frames = std::move(batch_frames_);
+    auto batch_ts = std::move(batch_decision_ts_);
     batch_frames_.clear();
+    batch_decision_ts_.clear();
     batch_active_ = false;
 
-    int actual_batch = static_cast<int>(batch_frames.size());
+    const int actual_batch = static_cast<int>(batch_frames.size());
     LOG_DEBUG_FMT("[DetectionInfer] Batch collected: {}/{}", actual_batch, max_batch_size_.load());
 
-    auto t0 = std::chrono::high_resolution_clock::now();
-    auto results = processBatch(batch_frames);
-    auto t1 = std::chrono::high_resolution_clock::now();
+    const auto makeResult = [](const std::shared_ptr<core::VideoFramePacket>& frame) {
+        auto result = std::make_shared<core::InferenceResultPacket>();
+        result->stream_id = frame->stream_id;
+        result->source_id = frame->source_id;
+        result->timestamp_ms = frame->timestamp_ms;
+        result->source_frame = frame;
+        result->frame_id = frame->frame_id;
+        return result;
+    };
+    const auto streamKey = [](const core::VideoFramePacket& frame) {
+        return !frame.source_id.empty() ? frame.source_id
+                                        : std::to_string(frame.stream_id);
+    };
 
-    float batch_infer_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
-    LOG_DEBUG_FMT("[DetectionInfer] Batch inference: {} frames, total={:.2f}ms, avg={:.2f}ms/frame",
-                 actual_batch, batch_infer_ms, batch_infer_ms / actual_batch);
-
-    const auto& frame_cost_map = batch_frames.front()->cost_time_map;
-    uint64_t now_ms = utils::TimeUtil::currentTimeMs();
-    for (auto& result : results) {
-        if (result) {
-            result->cost_ms = now_ms - batch_start_ms_;
-            result->cost_time_map = frame_cost_map;
-            result->cost_time_map.insert({name_, result->cost_ms});
-            broadcast(result);
+    // 先按帧到达时间决定哪些帧真正推理；跳过的帧仍保留在输出序列中。
+    // ai_sampler 已决策的帧直接使用标志；未决策的帧保留旧 scheduler 门控。
+    std::vector<size_t> run_indices;
+    std::vector<bool> should_infer(actual_batch, true);
+    const std::string pid = pipelineId();
+    const bool scheduler_gate = scheduler_registered_ && inference_scheduling_enabled_;
+    run_indices.reserve(actual_batch);
+    for (int b = 0; b < actual_batch; ++b) {
+        bool infer = true;
+        if (batch_frames[b]->ai_sample_decided) {
+            infer = batch_frames[b]->ai_sample;
+        } else if (scheduler_gate) {
+            // 使用帧到达时间而不是媒体 PTS：目标 FPS 是墙钟口径的 GPU 预算。
+            const int64_t ts_ms = b < static_cast<int>(batch_ts.size())
+                ? batch_ts[b]
+                : static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+            infer = core::InferenceScheduler::instance().shouldRun(pid, name_, ts_ms);
         }
+        should_infer[b] = infer;
+        if (infer) run_indices.push_back(static_cast<size_t>(b));
+    }
+
+    std::vector<std::shared_ptr<core::InferenceResultPacket>> ordered(
+        static_cast<size_t>(actual_batch));
+
+    float batch_infer_ms = 0.0f;
+    bool run_failed = false;
+    if (!run_indices.empty()) {
+        std::vector<std::shared_ptr<core::VideoFramePacket>> run_frames;
+        run_frames.reserve(run_indices.size());
+        for (size_t idx : run_indices) run_frames.push_back(batch_frames[idx]);
+
+        std::vector<std::shared_ptr<core::InferenceResultPacket>> run_results;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        try {
+            if (batch_worker_) {
+                run_results = batch_worker_->submit(std::move(run_frames));
+            } else {
+                run_results = processBatch(run_frames);
+            }
+        } catch (const std::exception& e) {
+            // submit 超时或 worker 内推理异常：本轮结果不可用，保留上一轮缓存。
+            run_failed = true;
+            LOG_ERROR_FMT("[DetectionInfer] Shared batch inference failed: {}", e.what());
+        }
+        auto t1 = std::chrono::high_resolution_clock::now();
+        batch_infer_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+
+        if (!run_failed) {
+            const size_t mapped = std::min(run_indices.size(), run_results.size());
+            for (size_t i = 0; i < mapped; ++i) {
+                auto& result = run_results[i];
+                const size_t batch_idx = run_indices[i];
+                if (!result) continue;
+                ordered[batch_idx] = result;
+                last_detections_[streamKey(*batch_frames[batch_idx])] = result->detections;
+            }
+        }
+        core::InferenceScheduler::instance().reportInference(
+            pid, name_,
+            static_cast<double>(batch_infer_ms) / static_cast<double>(run_indices.size()));
+    }
+
+    if (batch_worker_ && scheduler_registered_) {
+        // 让 scheduler 用 worker 的实际推理上限和活跃路数，给每路分配
+        // target FPS；容量充足时 target 高于输入帧率，不会跳帧。
+        core::InferenceScheduler::instance().setBatchedCapacity(
+            batch_worker_->label(), batch_worker_->capacityFps(),
+            batch_worker_->activeClients());
+    }
+
+    // 跳过的帧（以及本轮推理失败的帧）复用对应流最近一次检测结果，
+    // 保证画框连续、输出帧数不减；失败时绝不能清空缓存。
+    for (int b = 0; b < actual_batch; ++b) {
+        if (!run_failed && should_infer[b]) continue;
+        auto& result = ordered[b];
+        if (!result) result = makeResult(batch_frames[b]);
+        result->inference_skipped = true;
+        auto it = last_detections_.find(streamKey(*batch_frames[b]));
+        if (it != last_detections_.end()) {
+            result->detections = it->second;
+            for (auto& det : result->detections) det.stale = true;
+        }
+    }
+    // 推理异常时也补齐结果，避免下游因单帧失败丢帧。
+    for (int b = 0; b < actual_batch; ++b) {
+        if (!ordered[b]) ordered[b] = makeResult(batch_frames[b]);
+    }
+
+    LOG_DEBUG_FMT("[DetectionInfer] Batch done: total={} infer={} skip={} infer_total={:.2f}ms",
+                 actual_batch, run_indices.size(),
+                 actual_batch - static_cast<int>(run_indices.size()), batch_infer_ms);
+
+    const auto frame_cost_map = batch_frames.front()->cost_time_map;
+    const uint64_t now_ms = utils::TimeUtil::currentTimeMs();
+    for (auto& result : ordered) {
+        if (!result) continue;
+        result->cost_ms = now_ms - batch_start_ms_;
+        result->cost_time_map = frame_cost_map;
+        result->cost_time_map.insert({name_, result->cost_ms});
+        broadcast(result);
     }
 }
 
@@ -185,7 +431,8 @@ void DetectionInferNode::flushBatch() {
 // 多 batch 推理核心 - 双流 + Pinned Memory
 // ============================================================
 std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::processBatch(
-    const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames) {
+    const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames,
+    bool propagate_failure) {
 
     int actual_batch = static_cast<int>(frames.size());
     std::vector<std::shared_ptr<core::InferenceResultPacket>> results;
@@ -199,6 +446,20 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
         result->source_frame = frames[b];
         result->frame_id = frames[b]->frame_id;
         results.push_back(result);
+    }
+
+    // 本地路径保持“记录并返回空结果”；共享路径抛给 worker，让整批失败。
+    const auto batchFailure = [&](const std::string& message)
+        -> std::vector<std::shared_ptr<core::InferenceResultPacket>> {
+        if (propagate_failure) {
+            throw std::runtime_error(message);
+        }
+        return results;
+    };
+
+    if (force_batch_process_failure_for_test_.exchange(false)) {
+        LOG_ERROR_FMT("[DetectionInfer] Forced batch inference failure (test)");
+        return batchFailure("forced batch inference failure (test)");
     }
 
     if (!engine_) {
@@ -221,6 +482,12 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
     }
 
     try {
+        // 共享模型时同一引擎的 context/tensor 地址是全局状态，必须串行调用。
+        std::unique_lock<std::mutex> engine_lock;
+        if (engine_mutex_) {
+            engine_lock = std::unique_lock<std::mutex>(*engine_mutex_);
+        }
+
         // 分类：GPU 路径 vs CPU 路径
         std::vector<int> gpu_indices;
         std::vector<int> cpu_indices;
@@ -271,7 +538,7 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
 
         if (valid_batch == 0) {
             LOG_WARN_FMT("[DetectionInfer] No valid frames in batch");
-            return results;
+            return batchFailure("no valid frames in batch");
         }
 
 
@@ -282,7 +549,8 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
             nvinfer1::Dims4 input_dims(valid_batch, 3, input_height_, input_width_);
             if (!raw_context->setInputShape(input_name_.c_str(), input_dims)) {
                 LOG_ERROR_FMT("[DetectionInfer] setInputShape failed for batch={}", valid_batch);
-                return results;
+                return batchFailure("setInputShape failed for batch=" +
+                                    std::to_string(valid_batch));
             }
         }
 #endif
@@ -371,14 +639,16 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
                 LOG_WARN_FMT("[DetectionInfer] CUDA Graph execution failed, fallback to normal");
                 if (!engine_->inferAsync(compute_stream_)) {
                     LOG_ERROR_FMT("[DetectionInfer] inferAsync failed for batch={}", valid_batch);
-                    return results;
+                    return batchFailure("inferAsync failed for batch=" +
+                                        std::to_string(valid_batch));
                 }
                 engine_->synchronize(compute_stream_);
             }
         } else {
             if (!engine_->inferAsync(compute_stream_)) {
                 LOG_ERROR_FMT("[DetectionInfer] inferAsync failed for batch={}", valid_batch);
-                return results;
+                return batchFailure("inferAsync failed for batch=" +
+                                    std::to_string(valid_batch));
             }
             engine_->synchronize(compute_stream_);
         }
@@ -535,6 +805,10 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
                         continue;
                     }
                     LOG_WARN_FMT("[DetectionInfer] NV12 infer failed for frame {}", b);
+                    if (propagate_failure) {
+                        return batchFailure("NV12 infer failed for frame " +
+                                            std::to_string(b));
+                    }
                     continue;
                 }
             }
@@ -565,7 +839,8 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
             engine_->setInputTensor(input_name_, dst);
             if (!engine_->infer()) {
                 LOG_ERROR_FMT("[DetectionInfer] Host engine infer failed for frame {}", b);
-                return results;
+                return batchFailure("host engine infer failed for frame " +
+                                    std::to_string(b));
             }
 
             const int64_t n = *static_cast<const int64_t*>(engine_->getOutputTensor(num_dets_name_));
@@ -594,7 +869,7 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
 
         if (slot == 0) {
             LOG_WARN_FMT("[DetectionInfer] No valid frames in batch (host path)");
-            return results;
+            return batchFailure("no valid frames in batch (host path)");
         }
 
         // 复用成员 h_* 缓冲供 postprocessBatch 消费
@@ -622,6 +897,10 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
 #endif // 主机引擎路径结束
 
     } catch (const std::exception& e) {
+        if (propagate_failure) {
+            // 保留原始异常类型/消息，让 SharedBatchWorker 失败整批请求。
+            throw;
+        }
         LOG_ERROR_FMT("[DetectionInfer] Batch inference exception: {}", e.what());
     }
 
@@ -969,19 +1248,6 @@ bool DetectionInferNode::initEngine(const std::string& engine_path) {
             }
         }
 
-        // 通过 HAL 工厂创建推理引擎
-        engine_ = factory.create(selected);
-        if (!engine_) {
-            // 平台无推理后端（如纯 CPU / RKNN 构建未启用）：以 mock 模式
-            // 运行（processBatch 生成假检测框），保证流水线可构建可验证
-            LOG_WARN("[DetectionInfer] No inference backend available on this "
-                     "platform, running in mock mode");
-            return true;
-        }
-        // 探测可选能力接口（CUDA Graph/NV12 直通），不支持则为 nullptr
-        graph_engine_ = dynamic_cast<hal::IGraphCapturable*>(engine_.get());
-        nv12_engine_ = dynamic_cast<hal::INv12Input*>(engine_.get());
-
         hal::DetectionInferenceConfig config;
         config.model_path = engine_path;
         config.input_width = input_width_;
@@ -990,27 +1256,80 @@ bool DetectionInferNode::initEngine(const std::string& engine_path) {
         config.max_detections = MAX_DETS;
         config.precision = precision_;
         config.device_id = device_id_;
+
+        if (share_model_ && cuda_graph_enabled_.load()) {
+            LOG_WARN("[DetectionInfer] share_model=ON: CUDA Graph disabled because "
+                     "the captured graph binds per-node input/output addresses");
+            cuda_graph_enabled_ = false;
+        }
         config.enable_cuda_graph = cuda_graph_enabled_.load();
 
-        if (!engine_->loadModel(config)) {
-            LOG_ERROR_FMT("[DetectionInfer] Failed to load model: {}", engine_path);
-            // AUTO 模式下允许回退到 mock：异构部署时 .engine（TensorRT）
-            // 与 .onnx（OpenVINO/OpenCV DNN）并不通用，不能让管道直接起不来。
-            // 显式指定 backend 时仍视为配置错误。
-            if (backend_type_ == hal::DetectionBackend::AUTO) {
-                LOG_WARN("[DetectionInfer] Auto backend failed to load model, running in mock mode");
+        if (share_model_) {
+            // 同模型/精度/尺寸/批大小的多路复用同一引擎；池内加载只执行一次。
+            const std::string key =
+                engine_path + "|b" + std::to_string(static_cast<int>(selected)) +
+                "|" + std::to_string(input_width_) + "x" + std::to_string(input_height_) +
+                "|batch" + std::to_string(max_batch_size_.load()) +
+                "|" + precision_ + "|dev" + std::to_string(device_id_) +
+                "|" + (input_nv12_ ? "nv12" : "bgr");
+            auto shared = DetectionEnginePool::instance().acquire(
+                key,
+                [&] { return factory.create(selected); },
+                [&](hal::IDetectionInferenceEngine& engine) {
+                    if (!engine.loadModel(config)) return false;
+#ifndef WITH_CUDA
+                    // host 后端（RKNN/Ascend 等）的输出缓冲是引擎全局状态，
+                    // 必须在池锁内只分配一次，不能由第二路并发重分配。
+                    if (!engine.allocateOutputBuffers()) return false;
+#endif
+                    return true;
+                });
+            if (!shared) {
+                LOG_ERROR_FMT("[DetectionInfer] Failed to load shared model: {}", engine_path);
+                if (backend_type_ == hal::DetectionBackend::AUTO) {
+                    LOG_WARN("[DetectionInfer] Auto backend failed to load model, running in mock mode");
+                    return true;
+                }
+                return false;
+            }
+            shared_engine_ = std::move(shared);
+            engine_ = shared_engine_->engine;
+            engine_mutex_ = shared_engine_->mutex;
+        } else {
+            // 通过 HAL 工厂创建推理引擎
+            engine_ = factory.create(selected);
+            if (!engine_) {
+                // 平台无推理后端（如纯 CPU / RKNN 构建未启用）：以 mock 模式
+                // 运行（processBatch 生成假检测框），保证流水线可构建可验证
+                LOG_WARN("[DetectionInfer] No inference backend available on this "
+                         "platform, running in mock mode");
+                return true;
+            }
+            if (!engine_->loadModel(config)) {
+                LOG_ERROR_FMT("[DetectionInfer] Failed to load model: {}", engine_path);
+                // AUTO 模式下允许回退到 mock：异构部署时 .engine（TensorRT）
+                // 与 .onnx（OpenVINO/OpenCV DNN）并不通用，不能让管道直接起不来。
+                // 显式指定 backend 时仍视为配置错误。
+                if (backend_type_ == hal::DetectionBackend::AUTO) {
+                    LOG_WARN("[DetectionInfer] Auto backend failed to load model, running in mock mode");
+                    engine_.reset();
+                    graph_engine_ = nullptr;
+                    nv12_engine_ = nullptr;
+                    return true;
+                }
                 engine_.reset();
                 graph_engine_ = nullptr;
                 nv12_engine_ = nullptr;
-                return true;
+                return false;
             }
-            engine_.reset();
-            graph_engine_ = nullptr;
-            nv12_engine_ = nullptr;
-            return false;
         }
 
-        LOG_INFO_FMT("[DetectionInfer] Engine loaded via backend: {}", engine_->getBackendName());
+        // 探测可选能力接口（CUDA Graph/NV12 直通），不支持则为 nullptr
+        graph_engine_ = dynamic_cast<hal::IGraphCapturable*>(engine_.get());
+        nv12_engine_ = dynamic_cast<hal::INv12Input*>(engine_.get());
+
+        LOG_INFO_FMT("[DetectionInfer] Engine loaded via backend: {} (shared={})",
+                     engine_->getBackendName(), shared_engine_ ? "yes" : "no");
 
         int max_batch = max_batch_size_.load();
         out_boxes_size_ = static_cast<size_t>(max_batch) * MAX_DETS * 4 * sizeof(float);
@@ -1053,7 +1372,10 @@ bool DetectionInferNode::initEngine(const std::string& engine_path) {
         // 主机引擎路径（RKNN / Ascend 等）：引擎自管输出内存，
         // 节点侧仅准备 host NCHW 输入缓冲
         h_input_host_.resize(static_cast<size_t>(max_batch) * 3 * input_height_ * input_width_);
-        engine_->allocateOutputBuffers();
+        // 共享引擎已在池内首次加载时分配过输出缓冲，第二路不能再重分配。
+        if (!shared_engine_) {
+            engine_->allocateOutputBuffers();
+        }
         LOG_INFO_FMT("[DetectionInfer] Engine initialized (host path): {} (max_batch={}, max_dets={})",
                      engine_path, max_batch, MAX_DETS);
 #endif

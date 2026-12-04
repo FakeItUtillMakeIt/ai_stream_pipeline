@@ -1,9 +1,12 @@
 // tests/unit/core/test_pipeline.cpp
 #include <gtest/gtest.h>
 #include "ai_stream/core/pipeline.h"
+#include "ai_stream/core/multi_input_queued_node.h"
 #include "nodes/registry/node_factory.h"
 #include <algorithm>
+#include <chrono>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 using namespace ai_stream;
@@ -62,6 +65,49 @@ private:
     std::string id_;
 };
 
+class PortRecorder {
+public:
+    static PortRecorder& instance() {
+        static PortRecorder r;
+        return r;
+    }
+    void record(const std::string& port) {
+        std::lock_guard<std::mutex> lock(m_);
+        ports_.push_back(port);
+    }
+    std::vector<std::string> ports() {
+        std::lock_guard<std::mutex> lock(m_);
+        return ports_;
+    }
+    void reset() {
+        std::lock_guard<std::mutex> lock(m_);
+        ports_.clear();
+    }
+private:
+    std::mutex m_;
+    std::vector<std::string> ports_;
+};
+
+class PortDummyNode : public Node {
+public:
+    PortDummyNode() : Node("PortDummyNode") {}
+    bool configure(const std::string& node_id, const nlohmann::json&) override {
+        id_ = node_id;
+        return true;
+    }
+    bool start() override { running_ = true; return true; }
+    void stop() override { running_ = false; }
+    void pushData(std::shared_ptr<BasePacket> packet) override {
+        broadcast(std::move(packet));
+    }
+    void pushData(const std::string& port, std::shared_ptr<BasePacket> packet) override {
+        PortRecorder::instance().record(port);
+        broadcast(std::move(packet));
+    }
+private:
+    std::string id_;
+};
+
 class FailingStartNode : public Node {
 public:
     FailingStartNode() : Node("FailingStartNode") {}
@@ -84,6 +130,7 @@ private:
 } // namespace
 
 REGISTER_NODE("test_dummy", DummyNode)
+REGISTER_NODE("test_port_node", PortDummyNode)
 REGISTER_NODE("test_failing_start", FailingStartNode)
 
 namespace {
@@ -103,6 +150,37 @@ protected:
 };
 
 } // namespace
+
+TEST_F(PipelineTest, RoutesEdgesToDeclaredInputPorts) {
+    PortRecorder::instance().reset();
+    nlohmann::json config = {
+        {"nodes", {
+            makeNode("src", "test_port_node"),
+            makeNode("dst", "test_port_node"),
+            makeNode("dst2", "test_port_node")
+        }},
+        {"edges", {
+            {{"from", "src"}, {"to", "dst"}, {"to_port", "overlay"}},
+            makeEdge("src", "dst2")
+        }}
+    };
+    auto pipeline = std::make_shared<Pipeline>("port_test");
+    ASSERT_TRUE(pipeline->buildFromJson(config));
+    ASSERT_TRUE(pipeline->start());
+
+    pipeline->getNode("src")->pushData(std::make_shared<BasePacket>());
+    ASSERT_TRUE([&] {
+        for (int i = 0; i < 100; ++i) {
+            if (PortRecorder::instance().ports().size() >= 2) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    }());
+    auto ports = PortRecorder::instance().ports();
+    EXPECT_NE(std::find(ports.begin(), ports.end(), "overlay"), ports.end());
+    EXPECT_NE(std::find(ports.begin(), ports.end(), "in"), ports.end());
+    pipeline->stop();
+}
 
 TEST_F(PipelineTest, BuildLinearChainAndVerifyTopologicalOrder) {
     // 拓扑：a -> b -> c

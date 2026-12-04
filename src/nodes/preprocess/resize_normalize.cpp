@@ -216,6 +216,20 @@ void ResizeNormalizeNode::processPacket(std::shared_ptr<core::BasePacket> packet
     }
 
     auto frame = std::static_pointer_cast<core::VideoFramePacket>(packet);
+
+    // AI 采样器已决定本帧不推理：只要帧本身已有媒体可用的 BGR/NV12，
+    // 就跳过 resize/normalize，直接把原帧交给 detection（detection 会复用
+    // 上一轮检测结果）。GPU NV12-only 帧仍需走下面的转换，供 draw/sink 使用。
+    if (frame->ai_sample_decided && !frame->ai_sample) {
+        const bool media_usable =
+            (frame->mat && !frame->mat->empty()) ||
+            (frame->source_mat && !frame->source_mat->empty()) ||
+            frame->d_bgr_ptr != nullptr;
+        if (media_usable) {
+            broadcast(packet);
+            return;
+        }
+    }
 #ifdef WITH_CUDA
     // NPP accepts device buffers only. CPU-decoded frames are copied to the
     // node-owned GPU input buffer so AUTO preserves the accelerated CUDA path.
@@ -403,7 +417,16 @@ bool ResizeNormalizeNode::processGpuFrame(const std::shared_ptr<core::VideoFrame
     } else if (frame->is_gpu && frame->d_ptr) {
         src_width = frame->d_width;
         src_height = frame->d_height;
-        if (frame->d_data_uv && frame->d_pitch_uv > 0) {
+        if (frame->d_bgr_ptr && frame->d_bgr_width > 0 && frame->d_bgr_height > 0) {
+            // media_color 已在 GPU 内做过一次 NV12→BGR：直接复用设备端
+            // BGR 作为缩放源，全链路只转换一次，不再重复 cvtColor。
+            src_width = frame->d_bgr_width;
+            src_height = frame->d_bgr_height;
+            src_ptr = static_cast<const uint8_t*>(frame->d_bgr_ptr);
+            src_pitch = frame->d_bgr_pitch > 0
+                ? static_cast<size_t>(frame->d_bgr_pitch)
+                : static_cast<size_t>(src_width) * kChannels;
+        } else if (frame->d_data_uv && frame->d_pitch_uv > 0) {
             // 硬件解码 NV12 帧：显存内 NV12→BGR（NPP kernel），免 H2D 整帧
             // 上传；转换结果同时作为下游 GPU OSD 的 d_bgr_ptr。
             const size_t bgr_pitch = static_cast<size_t>(src_width) * kChannels;

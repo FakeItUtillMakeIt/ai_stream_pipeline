@@ -14,6 +14,7 @@ import GlobalNav from './components/GlobalNav';
 import type { NavView } from './components/GlobalNav';
 import ImplConsole from './components/ImplConsole';
 import AlertsView from './components/AlertsView';
+import WallView from './components/WallView';
 import LoginView from './components/LoginView';
 import { defaultParams } from './schema/nodeSchema';
 import { toFlow, fromFlow } from './graph/flow';
@@ -32,7 +33,7 @@ interface SrvInfo { running: boolean; state: string; }
 const sig = (d: unknown) => JSON.stringify(d);
 
 // URL(hash) 入口：#/impl=实施台，#/preview=预览，#/alerts=告警记录，其余=研发编辑器
-type ViewName = 'editor' | 'preview' | 'impl' | 'alerts';
+type ViewName = 'editor' | 'preview' | 'impl' | 'wall' | 'alerts';
 function hashPath(): string {
   const raw = (location.hash || '').replace(/^#\/?/, '');
   return raw.split('?')[0].toLowerCase();
@@ -44,6 +45,7 @@ function hashParams(): URLSearchParams {
 function viewFromHash(): ViewName {
   const h = hashPath();
   if (h.includes('impl')) return 'impl';
+  if (h.includes('wall')) return 'wall';
   if (h.includes('preview')) return 'preview';
   if (h.includes('alert')) return 'alerts';
   return 'editor';
@@ -69,6 +71,7 @@ function Editor() {
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [paramsById, setParamsById] = useState<Record<string, NodeDef['params']>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [issues, setIssues] = useState<Issue[]>([]);
 
   // 多管道 store（持久化到 localStorage）
@@ -84,7 +87,6 @@ function Editor() {
   const [logOpen, setLogOpen] = useState(true);
   const logRef = useRef<HTMLDivElement>(null);
 
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => load('editorTheme', 'dark'));
   const [status, setStatus] = useState<Status>('waiting');
   const [view, setView] = useState<ViewName>(viewFromHash);
   const [previewId, setPreviewId] = useState('');
@@ -103,7 +105,6 @@ function Editor() {
   const rf = useReactFlow();
 
   useEffect(() => { localStorage.setItem('apiSettings', JSON.stringify(settings)); }, [settings]);
-  useEffect(() => { localStorage.setItem('editorTheme', JSON.stringify(theme)); }, [theme]);
   useEffect(() => { localStorage.setItem('editorStore', JSON.stringify(store)); }, [store]);
   useEffect(() => { localStorage.setItem('editorSavedSig', JSON.stringify(savedSig)); }, [savedSig]);
   useEffect(() => { localStorage.setItem('editorOverwrite', JSON.stringify(overwrite)); }, [overwrite]);
@@ -190,6 +191,8 @@ function Editor() {
       setPreviewFrom(view === 'impl' ? 'impl' : 'editor');
     } else if (next === 'impl' && view === 'editor') {
       commitActive();
+    } else if (next === 'wall' && view === 'editor') {
+      commitActive();
     }
     setView(next);
   };
@@ -230,7 +233,11 @@ function Editor() {
     setEdges((es) => es.map((e) => {
       const source = e.source === oldId ? newId : e.source;
       const target = e.target === oldId ? newId : e.target;
-      return { ...e, source, target, id: `${source}->${target}` };
+      const port = String((e.data as any)?.to_port || 'in');
+      return {
+        ...e, source, target,
+        id: `${source}->${target}` + (port !== 'in' ? `:${port}` : ''),
+      };
     }));
     setParamsById((p) => {
       const next: Record<string, NodeDef['params']> = {};
@@ -264,14 +271,50 @@ function Editor() {
   const onDragOver = useCallback((e: React.DragEvent) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }, []);
   const onConnect = useCallback((c: Connection) => {
     if (!c.source || !c.target || c.source === c.target) return;
-    setEdges((es) => addEdge({ ...c, id: `${c.source}->${c.target}`, markerEnd: { type: MarkerType.ArrowClosed }, style: { strokeWidth: 2 } }, es));
-  }, [setEdges]);
+    const targetType = String((nodes.find((n) => n.id === c.target)?.data as any)?.nodeType || '');
+    const toPort = targetType === 'latest_overlay_merge' ? 'frame' : 'in';
+    setEdges((es) => addEdge({
+      ...c,
+      id: `${c.source}->${c.target}` + (toPort !== 'in' ? `:${toPort}` : ''),
+      data: { to_port: toPort },
+      label: toPort !== 'in' ? toPort : undefined,
+      markerEnd: { type: MarkerType.ArrowClosed },
+      style: { strokeWidth: 2 },
+    }, es));
+  }, [nodes, setEdges]);
   const onNodesDelete = useCallback((del: Node[]) => {
     const ids = new Set(del.map((d) => d.id));
     setParamsById((p) => { const n = { ...p }; ids.forEach((i) => delete n[i]); return n; });
     setEdges((es) => es.filter((e) => !ids.has(e.source) && !ids.has(e.target)));
     setSelectedId((s) => (s && ids.has(s) ? null : s));
+    setSelectedEdgeId(null);
   }, [setEdges]);
+
+  const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
+  const selectedEdgeTargetType = selectedEdge
+    ? String((nodes.find((n) => n.id === selectedEdge.target)?.data as any)?.nodeType || '')
+    : '';
+  const selectedEdgePorts = selectedEdgeTargetType === 'latest_overlay_merge'
+    ? ['frame', 'overlay']
+    : ['in'];
+  const selectedEdgePort = String((selectedEdge?.data as any)?.to_port || 'in');
+  const setSelectedEdgePort = (port: string) => {
+    if (!selectedEdgeId) return;
+    setEdges((es) => es.map((e) => {
+      if (e.id !== selectedEdgeId) return e;
+      return {
+        ...e,
+        data: { ...(e.data || {}), to_port: port },
+        label: port === 'in' ? undefined : port,
+        id: `${e.source}->${e.target}` + (port !== 'in' ? `:${port}` : ''),
+      };
+    }));
+    setSelectedEdgeId((id) => {
+      if (!id) return id;
+      const e = edges.find((x) => x.id === id);
+      return e ? `${e.source}->${e.target}` + (port !== 'in' ? `:${port}` : '') : id;
+    });
+  };
 
   const doValidate = () => {
     const iss = validate(currentDoc()); setIssues(iss);
@@ -467,13 +510,17 @@ function Editor() {
   const shownLog = log.filter((l) => levels[l.level]);
 
   // 登录 gate：未校验完不渲染任何业务界面；服务启用鉴权且未登录 → 登录页
-  if (!checked) return <div className={`app theme-${theme}`}><div className="login-splash">正在校验登录状态…</div></div>;
+  if (!checked) return <div className="app"><div className="login-splash">正在校验登录状态…</div></div>;
   if (authEnabled && role !== 'dev' && role !== 'impl')
-    return <div className={`app theme-${theme}`}><LoginView settings={settings} setSettings={setSettings} /></div>;
+    return <div className="app"><LoginView settings={settings} setSettings={setSettings} /></div>;
+
+  if (view === 'wall') {
+    return <WallView settings={settings} onBack={() => { setView('impl'); refreshStatus(); }} />;
+  }
 
   if (view === 'impl') {
     return (
-      <div className={`app theme-${theme}`}>
+      <div className="app">
         <GlobalNav settings={settings} view="impl" role={role} onNavigate={navigate} />
         <ImplConsole settings={settings} setSettings={setSettings} role={role}
           onOpenPreview={(id, tab) => { setPreviewId(id); setPreviewTab(tab || 'preview'); setPreviewFrom('impl'); setView('preview'); }}
@@ -485,7 +532,7 @@ function Editor() {
 
   if (view === 'alerts') {
     return (
-      <div className={`app theme-${theme}`}>
+      <div className="app">
         <GlobalNav settings={settings} view="alerts" role={role} onNavigate={navigate} />
         <AlertsView settings={settings} initialPipeline={previewId}
           backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
@@ -496,7 +543,7 @@ function Editor() {
 
   if (view === 'preview') {
     return (
-      <div className={`app theme-${theme}`}>
+      <div className="app">
         <GlobalNav settings={settings} view="preview" role={role} onNavigate={navigate} />
         <PreviewView settings={settings} initialId={previewId} initialTab={previewTab}
           backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
@@ -506,7 +553,7 @@ function Editor() {
   }
 
   return (
-    <div className={`app theme-${theme}`}>
+    <div className="app">
       <GlobalNav settings={settings} view="editor" role={role} onNavigate={navigate} />
       <div className="topbar">
         <div className="brand"><span className="logo" />Pipeline Editor</div>
@@ -547,7 +594,6 @@ function Editor() {
         <div className="spacer" />
         <label className={'switch' + (overwrite ? ' on' : '')} onClick={() => setOverwrite(!overwrite)} title="已存在同 id 时先停止销毁再重建"><span className="track" />覆盖重建</label>
         <button className="btn ghost icon" onClick={() => syncFromServer()} title="同步服务器（拉运行态并导入外部新建管道）">⟳</button>
-        <button className="btn ghost icon" onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))} title="主题">{theme === 'dark' ? '☀' : '🌙'}</button>
         {authEnabled && <button className="btn ghost icon" onClick={() => setSettings({ ...settings, token: '' })} title="退出登录">⏻</button>}
       </div>
 
@@ -558,12 +604,14 @@ function Editor() {
             nodes={nodes} edges={edges}
             onNodesChange={onNodesChange} onEdgesChange={onEdgesChange}
             onConnect={onConnect} onNodesDelete={onNodesDelete}
-            onNodeClick={(_, n) => setSelectedId(n.id)}
-            nodeTypes={nodeTypes} colorMode={theme}
+            onNodeClick={(_, n) => { setSelectedId(n.id); setSelectedEdgeId(null); }}
+            onEdgeClick={(_, e) => { setSelectedEdgeId(e.id); setSelectedId(null); }}
+            onPaneClick={() => { setSelectedEdgeId(null); setSelectedId(null); }}
+            nodeTypes={nodeTypes} colorMode="dark"
             proOptions={{ hideAttribution: true }}
             deleteKeyCode={['Delete', 'Backspace']} fitView
           >
-            <Background /><Controls />
+            <Background gap={26} size={1} color="rgba(24,120,210,0.22)" /><Controls />
           </ReactFlow>
           {issues.length > 0 && (
             <div className="issues">
@@ -576,6 +624,20 @@ function Editor() {
         </div>
 
         <div className="right">
+          {selectedEdge && (
+            <div className="edge-port-panel" style={{ padding: 10, borderBottom: '1px solid var(--line)' }}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>连线端口</div>
+              <div style={{ fontSize: 12, opacity: 0.75, marginBottom: 6 }}>
+                {selectedEdge.source} → {selectedEdge.target}
+              </div>
+              <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12 }}>
+                目标端口
+                <select value={selectedEdgePort} onChange={(e) => setSelectedEdgePort(e.target.value)}>
+                  {selectedEdgePorts.map((p) => <option key={p} value={p}>{p}</option>)}
+                </select>
+              </label>
+            </div>
+          )}
           <PropertyPanel node={selectedNode} allNodeIds={nodes.map((n) => n.id)} graphNodes={graphNodes} onChange={onParamChange} onDelete={onDeleteNode} onRename={renameNode} />
           <div className="logdrawer">
             <div className="log-head">

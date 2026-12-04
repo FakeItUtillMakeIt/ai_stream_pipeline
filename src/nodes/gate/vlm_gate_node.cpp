@@ -291,6 +291,7 @@ void VlmGateNode::appendAudit(const core::InferenceResultPacket& pkt, const rule
         json rec;
         rec["uid"] = core::AlertStore::makeUid(pid, ev.alert_id, static_cast<int>(ev.alert_type), ev.detect_ms);
         rec["pipeline"] = pid;
+        rec["ts"] = utils::TimeUtil::currentTimeMs();
         rec["post_gate"] = std::move(pg);
         core::AlertStore::instance().append(std::move(rec));
     }

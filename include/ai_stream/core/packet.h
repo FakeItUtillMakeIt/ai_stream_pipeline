@@ -292,6 +292,7 @@ enum class PacketType : uint8_t {
     META_DATA,      // 推理结果等元数据
     TENSOR,          // 推理输入/输出 Tensor
     STREAM_END,
+    ENCODED_FRAME,   // 编码后的视频包（AnnexB payload + extradata）
 };
 
 /**
@@ -392,6 +393,11 @@ struct VideoFramePacket : public BasePacket {
     int letter_pad_x = 0;         // 水平 padding
     int letter_pad_y = 0;          // 垂直 padding
 
+    // AI 采样决策：由 ai_sampler 在 preprocess 之前写入。decided=false 时
+    // detection 继续使用原有 scheduler 门控，保证旧图行为不变。
+    bool ai_sample_decided = false;
+    bool ai_sample = true;
+
     // 共享 mat/nv12/GPU owner（不拷贝图像），仅复制元数据与标量
     std::shared_ptr<BasePacket> cloneForBranch() const override {
         return std::make_shared<VideoFramePacket>(*this);
@@ -433,6 +439,10 @@ struct InferenceResultPacket : public BasePacket {
         float smooth_y;
         float smooth_w;
         float smooth_h;
+
+        // 该框来自上一轮推理缓存（当前帧未真正观测到），下游跟踪/告警
+        // 不应把它当作新观测推进状态；绘制仍可使用。
+        bool stale = false;
         
         BBox() = default;
         BBox(float x_, float y_, float w_, float h_, float conf, int cls_id, const std::string& cls_name = "")
@@ -476,6 +486,13 @@ struct InferenceResultPacket : public BasePacket {
         int64_t timestamp_ms = 0;
     };
 
+    // 本帧未执行推理，detections 复用上一轮结果。下游可据此避免把
+    // 重复框当作新的观测（例如不做轨迹状态推进），同时继续输出当前帧。
+    bool inference_skipped = false;
+    // 多模型分支标识：overlay_publish 写入，latest_overlay_merge 按
+    // (stream_id, branch_id) 保存各自最新结果。
+    std::string branch_id;
+
     std::vector<BBox> detections;                       // 检测结果列表
     std::vector<PoseResult> pose_results;
     std::vector<ActionResult> action_results;           // 动作识别结果
@@ -486,6 +503,31 @@ struct InferenceResultPacket : public BasePacket {
     // 深拷贝结果容器，source_frame 共享（不拷贝图像）
     std::shared_ptr<BasePacket> cloneForBranch() const override {
         return std::make_shared<InferenceResultPacket>(*this);
+    }
+};
+
+/**
+ * @brief 编码后的视频包（不经过 muxer）
+ *
+ * 用于把 encode 和 publish 拆开：encode 节点输出本包，RTMP/evidence
+ * 等下游只做封装，不再重复编码。
+ */
+struct EncodedFramePacket : public BasePacket {
+    EncodedFramePacket() { type = PacketType::ENCODED_FRAME; }
+
+    std::vector<uint8_t> data;        // AnnexB payload
+    std::vector<uint8_t> extradata;   // SPS/PPS/VPS
+    int codec_id = 0;                 // AV_CODEC_ID_H264
+    int width = 0;
+    int height = 0;
+    int time_base_num = 1;
+    int time_base_den = 25;
+    int64_t pts = 0;
+    int64_t dts = 0;
+    bool keyframe = false;
+
+    std::shared_ptr<BasePacket> cloneForBranch() const override {
+        return std::make_shared<EncodedFramePacket>(*this);
     }
 };
 

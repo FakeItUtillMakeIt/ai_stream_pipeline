@@ -1,5 +1,6 @@
 // src/nodes/infer/action_recognition_videomae.cpp
 #include "action_recognition_videomae.h"
+#include "ai_stream/core/metrics.h"
 #include "ai_stream/core/packet.h"
 #include "registry/node_factory.h"
 #include "utils/time_util.h"
@@ -145,14 +146,25 @@ void ActionRecognitionVideoMAENode::processPacket(std::shared_ptr<core::BasePack
         broadcast(packet);
 }
 
+int ActionRecognitionVideoMAENode::effectiveStride() {
+    const int64_t now = utils::TimeUtil::currentTimeMs();
+    if (stride_checked_ms_ == 0 || now - stride_checked_ms_ >= 1000) {
+        dynamic_stride_ = core::inferenceStrideForActivePipelines(
+            core::MetricsCollector::instance().activePipelineCount());
+        stride_checked_ms_ = now;
+    }
+    return std::max(1, cfg_.stride * std::max(1, dynamic_stride_));
+}
+
 bool ActionRecognitionVideoMAENode::shouldRunInference(uint32_t stream_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     auto& state = window_states_[stream_id];
     state.frame_counter++;
     
-    // 检查是否达到滑动步长
-    if (state.frame_counter >= cfg_.stride) {
+    // 检查是否达到滑动步长；高路数时按动态 stride 进一步降频。
+    const int stride = effectiveStride();
+    if (state.frame_counter >= stride) {
         state.frame_counter = 0;
         // 根据使用的缓冲区获取最后帧ID
         if (!gpu_frame_buffers_[stream_id].frames.empty()) {

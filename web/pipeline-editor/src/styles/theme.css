@@ -1,0 +1,171 @@
+/* ============================================================
+ * 全站设计 token —— 大屏（wall）视觉语言，唯一主题（暗色）
+ * 所有视图只允许引用这里的变量；新增变量在此收敛，不散落各处。
+ * ============================================================ */
+:root {
+  color-scheme: dark;
+
+  /* 底色与面板 */
+  --bg: #040d19;
+  --bg-2: #071426;
+  --panel: rgba(7, 22, 42, .9);
+  --panel-2: rgba(11, 31, 56, .82);
+
+  /* 线框（弱/强） */
+  --border: rgba(42, 154, 255, .28);
+  --line: rgba(42, 154, 255, .28);
+  --line-strong: rgba(42, 154, 255, .55);
+
+  /* 文字 */
+  --text: #dceeff;
+  --text-dim: #a9c6de;
+  --dim: var(--text-dim);
+  --muted: #7d9fbe;
+  --off: #526477;
+
+  /* 主题色 */
+  --cyan: #27d6ff;
+  --blue: #3b8cff;
+  --primary: #3b8cff;
+  --topbar: rgba(6, 18, 34, .92);
+  --topbar-fg: #e8f6ff;
+
+  /* 状态色 */
+  --ok: #2ee58a;
+  --warn: #ffc857;
+  --danger: #ff5364;
+  --err: var(--danger);
+  --error: var(--danger);
+  --info: #9bcdf0;
+
+  /* 日志与节点态 */
+  --log-bg: #040f1c;
+  --log-fg: #cfe3ff;
+  --node-wait: #526477;
+  --node-run: #2ee58a;
+  --node-err: #ff5364;
+
+  /* 按钮（沿用旧变量名，值走大屏色系） */
+  --btn-bg: rgba(11, 40, 70, .75);
+  --btn-fg: #b9dcff;
+  --btn-border: rgba(42, 154, 255, .28);
+
+  /* 辉光 */
+  --glow: 0 0 14px rgba(39, 214, 255, .35);
+
+  /* 强调色的柔和变体（面板文字/描边高频复用，禁视图 css 再写字面量） */
+  --blue-soft: #9cc2ff;
+  --danger-soft: #ff9daa;
+  --ok-line: rgba(46, 229, 138, .4);
+  --warn-line: rgba(255, 200, 87, .4);
+  --danger-line: rgba(255, 83, 100, .45);
+  --blue-line: rgba(59, 140, 255, .5);
+
+  font-family: system-ui, "Segoe UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { margin: 0; height: 100%; color: var(--text); }
+body {
+  background:
+    radial-gradient(ellipse at 50% -20%, rgba(21, 88, 150, .38), transparent 55%),
+    linear-gradient(rgba(24, 120, 210, .04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(24, 120, 210, .04) 1px, transparent 1px),
+    var(--bg);
+  background-size: auto, 32px 32px, 32px 32px, auto;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 全站滚动条 */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(42, 154, 255, .28); border-radius: 5px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(39, 214, 255, .5); }
+* { scrollbar-color: rgba(42, 154, 255, .35) transparent; scrollbar-width: thin; }
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: transparent;
+  color: var(--text);
+}
+
+/* ============================================================
+ * 通用组件语言：面板 / 大数字 / 进度条 / 胶囊 / 徽标
+ * ============================================================ */
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  box-shadow: inset 0 1px 0 rgba(91, 187, 255, .12), 0 6px 20px rgba(0, 0, 0, .2);
+  min-height: 0;
+}
+.panel-head {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid rgba(42, 154, 255, .2);
+  background: linear-gradient(90deg, rgba(25, 91, 150, .42), transparent);
+  font-size: 13px;
+  color: #a9d8ff;
+}
+.panel-head > :first-child::before {
+  content: '◢';
+  color: var(--cyan);
+  margin-right: 6px;
+  font-size: 10px;
+}
+.panel-head em { font-style: normal; font-size: 10px; color: var(--muted); letter-spacing: 1px; }
+
+.stat { padding: 8px; border: 1px solid rgba(42, 154, 255, .14); border-radius: 3px; background: var(--panel-2); }
+.stat label { display: block; color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+.stat b { font-size: 24px; font-weight: 500; color: #eaf8ff; }
+.stat.main b { font-size: 34px; color: var(--cyan); }
+.stat b.ok { color: var(--ok); }
+.stat b.warn { color: var(--warn); }
+.stat b.err { color: var(--danger); }
+
+.bar { height: 5px; border-radius: 4px; background: rgba(255, 255, 255, .07); overflow: hidden; }
+.bar > i { display: block; height: 100%; border-radius: 4px; background: linear-gradient(90deg, var(--blue), var(--cyan)); }
+.bar.thin { height: 3px; }
+.bar > i.ok { background: linear-gradient(90deg, #149a56, var(--ok)); }
+.bar > i.warn { background: linear-gradient(90deg, #a97b1c, var(--warn)); }
+.bar > i.err { background: linear-gradient(90deg, #a92d3a, var(--danger)); }
+.bar > i.blue { background: linear-gradient(90deg, rgba(31, 96, 199, .8), var(--blue)); }
+
+.chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 20px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.chip.on, .badge.ok { color: var(--ok); border-color: rgba(46, 229, 138, .4); background: rgba(46, 229, 138, .1); }
+.chip.off { color: var(--muted); }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  padding: 1px 7px;
+  border-radius: 20px;
+  border: 1px solid var(--line);
+  color: var(--text-dim);
+  background: var(--panel-2);
+  white-space: nowrap;
+}
+.badge.warn { color: var(--warn); border-color: rgba(255, 200, 87, .4); background: rgba(255, 200, 87, .1); }
+.badge.err { color: var(--danger); border-color: rgba(255, 83, 100, .45); background: rgba(255, 83, 100, .12); }
+.badge.blue { color: #9cc2ff; border-color: rgba(59, 140, 255, .5); background: rgba(59, 140, 255, .12); }
+.badge.cyan { color: var(--cyan); border-color: rgba(39, 214, 255, .5); background: rgba(39, 214, 255, .1); }
+
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--off); flex: none; }
+.dot.ok { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.err { background: var(--danger); box-shadow: 0 0 6px var(--danger); }

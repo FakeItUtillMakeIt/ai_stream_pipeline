@@ -56,6 +56,7 @@
 | `file_source` | FileSourceNode | 文件源（loop/realtime 可选） |
 | `ffmpeg_decode` | FFmpegDecodeNode | FFmpeg 解码 |
 | `resize_normalize` | 预处理 | 通过 HAL 图像加速器选择 CPU/RGA/DVPP/NPP 路径 |
+| `ai_sampler` | AI 采样器 | 在 preprocess 之前标记本帧是否推理；不丢视频帧 |
 | `detection_infer` | DetectionInferNode | 目标检测（HAL：TensorRT/RKNN/BPU；动态 batch） |
 | `pose_infer` | 姿态估计 | 推理走 HAL `IPoseEstimationEngine`（CPU/CUDA/RKNN） |
 | `action_recognition_videomae` | ActionRecognitionVideoMAENode | VideoMAE 动作识别 |
@@ -63,15 +64,116 @@
 | `tracker` | TrackerNode | OCSort/ByteTrack 跟踪（类别跃迁 + ID 缝合） |
 | `alert` | AlertNode | 告警规则容器 |
 | `fusion` | FusionNodeImpl | 多推理源融合 |
+| `frame_tee` | FrameTeeNode | 媒体/AI 显式分叉，所有帧原样广播 |
+| `overlay_publish` | OverlayPublishNode | 给 AI 结果打 branch_id，发布到 overlay 端口 |
+| `latest_overlay_merge` | LatestOverlayMergeNode | 双输入：媒体帧 + 最新 overlay；按 (stream, branch) 合并后给 draw |
 | `osd_draw` | OSD 绘制（CPU/GPU 自适应，框绘制走 HAL） | 中文绘制需 OpenCV freetype |
 | `evidence` | EvidenceNode | 证据链录制/上传；落告警快照后转发事件给下游（见下） |
+| `evidence_recorder` | EvidenceRecorderNode | 消费 `ENCODED_FRAME` + `META_DATA`，复用编码包写事件片段 MP4，不再二次编码 |
 | `relation_recognition` | RelationRecognitionNode | 视觉关系三元组检测（YOLOE+RelateAnything，见 `relation_chain.md`） |
 | `vlm_gate` | VlmGateNode | VLM 告警核验闸门：判真才放行（需 `WITH_VLM`，见 `vlm_alert_gate.md`） |
 | `report` | ReportSinkNode | 告警上报 webhook，附带 base64 报警图（需 `WITH_VLM`） |
 | `rtmp_sink` / `mp4_save` | 推流/存盘 | 编码输出 |
+| `video_encode` | 规划中（Phase 1b） | 只编码、输出 `ENCODED_FRAME`，与 `rtmp_publish` 拆分 |
 
 > 具体节点参数请参考各节点的 `configure()` 实现及
 > `config/pipelines/` 下的示例管道 JSON。
+
+### AI 采样前移（`ai_sampler`）
+
+新图可以把采样决策放在预处理之前：
+
+```text
+decode → ai_sampler → resize_normalize → detection_infer
+```
+
+```json
+{
+  "id": "ai_sample",
+  "type": "ai_sampler",
+  "params": {
+    "detector_node": "infer_yolov8",
+    "enabled": true,
+    "queue": {"capacity": 64, "drop_policy": "drop_oldest"}
+  }
+}
+```
+
+- `ai_sampler` 调用 detection 节点的 scheduler 目标，写入
+  `VideoFramePacket.ai_sample_decided/ai_sample`；
+- **不丢帧**：每个视频帧仍会继续传给 draw/sink，只把“是否推理”前移；
+- detection 对已决策帧直接使用标志，不再重复调用 scheduler；旧图没有
+  sampler 时仍走原有门控；
+- CPU BGR 帧在 `ai_sample=false` 时直接跳过 resize/normalize；
+- GPU NV12-only 帧仍需要 preprocess 生成媒体 BGR，供 draw/sink 使用；
+  真正的 preprocess 旁路要等 Phase 3 双平面/overlay 接入后再做。
+
+### 多输入端口与最新 Overlay 合并（Phase 3）
+
+边可以指定下游输入端口：
+
+```json
+{"from": "frame_tee", "to": "latest_overlay_merge", "to_port": "frame"}
+{"from": "overlay_publish", "to": "latest_overlay_merge", "to_port": "overlay"}
+```
+
+- 编辑器选中连线后可在右侧“目标端口”选择 `in` / `frame` / `overlay`；
+- `overlay_publish`：把 `InferenceResultPacket` 打上 `branch_id` 后发布；
+- `latest_overlay_merge`：按 `(stream_id, branch_id)` 保存最新 AI 结果；
+  媒体帧到达时，把未超过 `overlay_ttl_ms` 的各分支 detections/pose/action/
+  relations/alert_result 合并成一个结果，供 draw 使用；
+- overlay 端口容量足够吸收多模型分支的同一轮结果；frame 端口保持低延迟；
+- 所有端口都收到 `STREAM_END` 后节点才停止。
+- 完整双平面示例见 `config/pipelines/media_ai_plane_demo.json`：
+  `decode → frame_tee` 分媒体/分析两路，分析路经 `ai_sampler` 后推理，
+  媒体路经 `latest_overlay_merge → draw → sink`，证据由 sink 编码包复用。
+- 该 demo 使用 CPU BGR 解码（`hw_decoder=false, output_bgr=true`），因为当前
+  draw 需要 CPU/GPU BGR；GPU NV12-only 媒体帧还需要一个 GPU 色彩转换/OSD
+  节点，暂不在本阶段。demo 只使用 `evidence_recorder`，不挂旧 evidence 节点。
+
+### 编码包复用证据（`evidence_recorder`）
+
+`rtmp_sink` 在编码后会把 `EncodedFramePacket` 广播给下游。新增的
+`evidence_recorder` 直接消费这些编码包，按关键帧对齐保存事件片段，
+不再为证据单独打开第二个编码器/NVENC 会话。
+
+```json
+{
+  "id": "evid_rec",
+  "type": "evidence_recorder",
+  "params": {
+    "output_dir": "./evidence_event",
+    "ring_seconds": 8,
+    "pre_seconds": 1,
+    "post_seconds": 2,
+    "filename_prefix": "event",
+    "max_ring_packets": 1024,
+    "retention_hours": 24,
+    "check_interval_min": 10,
+    "queue": {"capacity": 256}
+  }
+}
+```
+
+- 输入：`ENCODED_FRAME`（来自 `rtmp_sink` 的编码包 tap）和 `META_DATA`
+  （含 `alert_result` 的告警事件）。
+- **事件契约**：只有 `alert_events` 里出现 `ALERT_STATUS_OCCUR` 才开新片段；
+  录制中收到 `ALERT_STATUS_LAST` 会延长 post-roll。`alert_result` 非空但
+  `alert_events` 为空是每帧都有的规则容器，不能触发录制；`inference_skipped`
+  帧上的缓存告警也会被忽略。
+- `ring_seconds`：编码包 ring 长度，必须 ≥ `pre_seconds`；配置小于时会自动
+  抬到 `pre_seconds`。`max_ring_packets` 默认 1024，防止时间戳异常导致内存增长。
+- `retention_hours`：证据保留小时数，默认 24；`0` 表示不清理。
+  `check_interval_min` 控制清理周期，复用 `VideoRollover`。
+- 事件触发后从最近的 IDR 开始写 pre-roll + post-roll，输出 MP4。文件名使用
+  `<alert_name>_YYYYMMDD_HHMMSS_mmm.mp4`（无告警名时用 `filename_prefix`），
+  与既有证据 UI 解析一致；同毫秒冲突时时间戳递增 1ms，避免覆盖历史证据。
+- 编码包时间戳会按片段首包归零，MP4 `start_time` 不会继承编码器运行时长。
+- 证据分辨率/码率/OSD 与推流完全一致，因为用的是同一份编码包。
+- 图连接：`alert → evidence_recorder`（`META_DATA`）和
+  `rtmp_sink → evidence_recorder`（`ENCODED_FRAME`）。
+- 新图中旧 `evidence` 节点建议设置 `video.enabled=false`，只保留快照、
+  VLM 和上报；视频片段交给 `evidence_recorder`。
 
 `tracker` 可选配置（轨迹 ID 缝合，抑制跌倒等框形剧变导致的 ID 跳变）：
 
@@ -174,9 +276,16 @@
 
 ## GET /metrics — Prometheus 指标
 
-返回 `text/plain` Prometheus 格式：各节点处理量/丢包/延迟/FPS + 系统 GPU 显存/进程内存/CPU/管道数。
+返回 `text/plain` Prometheus 格式：各节点处理量/丢包/延迟/FPS + 系统 GPU 显存/GPU 利用率/进程内存/CPU/管道数 + 推理调度目标/实际 FPS + 共享批量推理 worker 指标（`ai_stream_batch_worker_frames_total`、`ai_stream_batch_worker_batches_total`、`ai_stream_batch_worker_avg_batch`、`ai_stream_batch_worker_avg_wait_ms`、`ai_stream_batch_worker_avg_infer_ms`）。worker 指标只在同一组 `HELP/TYPE` 下输出一次，多个 worker 以 `model` 标签区分；未启用合批时只保留空指标元数据。
 
 ## GET /api/v1/metrics — 全量 JSON 指标
+
+节点 `total_packets` / `fps` 统计的是该节点的**主数据流**，不是所有输入旁路：
+
+- `latest_overlay_merge`：只统计输出的媒体帧，不重复统计 overlay 输入；
+- `rtmp_sink`：只统计输入视频帧，不把编码包 tap 再算一次；
+- `evidence_recorder`：只统计 `ENCODED_FRAME`，不把同一视频周期的告警事件再算一次；
+- 辅助事件仍可继续广播给下游，但使用不记 FPS 的广播接口。
 
 ```json
 {
@@ -186,9 +295,156 @@
        "min_latency_ms": 0, "max_latency_ms": 0, "fps": 310.7}
     ]
   },
-  "system": {"gpu_memory_mb": 0, "cpu_percent": 0, "memory_mb": 0, "active_pipelines": 1, "total_pipelines": 1}
+  "system": {
+    "gpu_memory_mb": 0, "gpu_memory_total_mb": 0, "gpu_util_percent": 0,
+    "cpu_percent": 0, "process_cpu_percent": 0,
+    "memory_mb": 0, "memory_total_mb": 0, "memory_used_mb": 0,
+    "disk_total_gb": 0, "disk_used_gb": 0, "cpu_cores": 0,
+    "uptime_s": 0, "device_model": "",
+    "active_pipelines": 1, "total_pipelines": 1
+  },
+  "inference": {
+    "active_nodes": 1,
+    "gpu_util_percent": 0,
+    "load": 0.12,
+    "constrained": false,
+    "nodes": [
+      {
+        "pipeline": "my_pipeline", "node": "infer_yolov8",
+        "min_fps": 2, "max_fps": 0, "priority": 1,
+        "target_fps": 0, "actual_fps": 24.8, "skip_fps": 0,
+        "latency_ms": 12.4, "infer_count": 100, "skip_count": 0
+      }
+    ],
+    "batch_workers": [
+      {
+        "label": "models/yolov8n/yolov8n.engine#1a2b3c4d5e6f7788",
+        "model_path": "models/yolov8n/yolov8n.engine",
+        "max_batch": 8, "wait_ms": 25, "queue_depth": 0,
+        "active_clients": 4, "effective_wait_ms": 20,
+        "effective_max_batch": 4, "capacity_fps": 83.7,
+        "max_throughput_fps": 181.8,
+        "batches": 12, "frames": 34,
+        "avg_batch": 2.83, "avg_wait_ms": 3.2, "avg_infer_ms": 11.7
+      }
+    ]
+  }
 }
 ```
+
+`target_fps=0` 表示不限制（单路低负载保持原行为）；多路或 GPU/内存压力升高时，
+调度器会按优先级和运行路数下发目标 FPS，检测节点按帧时间戳门控推理，
+跳过的帧复用最近一次检测结果并继续输出，因此 draw/sink 帧率不下降。
+
+`inference.batch_workers` 为共享批量推理 worker 快照，未启用合批时为空数组。
+`label` 由模型路径和配置哈希组成，用于 Prometheus series 区分；`avg_batch`
+为每批平均帧数，`avg_wait_ms` 为请求平均排队等待（按请求统计），`avg_infer_ms`
+为每批平均推理耗时，`queue_depth` 为当前排队请求数。
+
+合批节点的每路预算：
+- 活跃路数 `<= 4`：`target_fps=0`，不主动跳帧，少路优先满帧推理；
+- 活跃路数 `> 4`：`target_fps = min(显式 max_fps, capacity_fps / 活跃路数 * 0.9)`；
+- `capacity_fps` 是 worker 最近活跃期的实际吞吐，`max_throughput_fps` 是不含
+  合批等待的推理上限；
+- 跳过的帧仍会输出当前视频帧并复用上一轮检测/跟踪结果，因此降的是推理 FPS，
+  不是 sink 视频 FPS。
+
+非 detection 重模型（relation/action/pose）也会按活跃路数动态隔帧：
+
+| 活跃路数 | 动态 stride |
+|---|---|
+| `1~4` | `1`（按配置原速率） |
+| `5~8` | `2` |
+| `9~16` | `4` |
+| `>16` | `6` |
+
+relation 节点额外做了两项保护：
+- **共享模型实例**：同模型路径/精度/阈值配置的多路复用同一个关系引擎，避免每路
+  加载一份大模型把显存打满；推理在共享锁内串行执行。
+- **异步推理**：packet 路径只提交最新一帧任务（旧任务被替换），并复用最近
+  1.5s 内的关系结果；关系推理在独立线程执行，sink 不再等待关系模型。
+  因此关系 FPS 降低不会再拖慢视频输出。
+
+### 16 路容量实测（RTX 5060 8GB + i5-14400）
+
+仅保留 YOLO 检测、关闭 relation/action/pose、关闭 evidence 视频录制、所有节点
+`queue.capacity=8` 时，16 路 1280x720 可稳定在约 **22~28 FPS**：
+
+- 进程 RSS 约 `4.0GB`，GPU 显存约 `6.1~6.4GB`，进程 CPU 约 `260~470%`；
+- YOLO 每路 `detector_config.inference.min_fps=6` 时，实测每路约
+  `4.2~5.3 FPS`（合计 `68~86 FPS`），视频 sink 仍保持约 `24 FPS`；
+  `min_fps=7` 可到每路约 `4.5~6.0 FPS`，但 sink 偶发掉到 `20 FPS`；
+  `min_fps=8` 开始出现队列积压，sink 会掉到 `16~20 FPS`，不建议；
+- 关键限制不是显存，而是 **GeForce NVENC 并发会话数**：本机最多 12 路
+  `h264_nvenc`，第 13 路开始出现 `OpenEncodeSessionEx failed: incompatible
+  client key (21)`，自动回退 `libx264`；
+- 软编回退必须使用 `preset=ultrafast`、`tune=zerolatency`、`threads=2`
+  （`encoder_base.cpp` 已内置）；默认 `medium` 会吃满 CPU，把全部通道拖到
+  `1~4 FPS`；
+- evidence 视频录制会为每路再开一个编码器，等于翻倍消耗 NVENC 会话；16 路
+  部署建议关闭 evidence 视频或只在事件触发时启动；
+- 若要 16 路全部硬编，需要 Quadro/数据中心卡或解除 NVENC 会话限制的驱动。
+
+部署 16 路时还应结合 `AI_STREAM_MAX_PIPELINES`、`AI_STREAM_MIN_FREE_GPU_MB`
+做准入。
+
+`gpu_util_percent=-1` 表示当前平台不可读。Jetson 走 sysfs，x86 优先动态加载 NVML，不依赖硬链接。
+
+### 角色化推理调度
+
+`detector_config.inference` 增加 `role`：
+
+```json
+{
+  "detector_config": {
+    "inference": {
+      "enabled": true,
+      "role": "stream",
+      "min_fps": 4,
+      "priority": 1
+    }
+  }
+}
+```
+
+- `stream` / `record`：视频/证据关键路，AI 先拿 `min_fps` 保底；
+- `analyze`：只做分析的纯 AI 路，使用视频路保底后的剩余容量；
+- 缺省 `role="stream"`，旧图行为不变；
+- 所有角色仍共享同一个模型/worker，不额外加载模型。
+
+混合角色时，scheduler 按 worker 计算：
+
+```text
+budget = capacity * 0.9
+video_floor = Σ(stream/record.min_fps)
+analyze_target = (budget - video_floor) / analyze_clients
+video_target = min_fps
+```
+
+容量连 `video_floor` 都不够时，`analyze` 降到 `0.01 FPS`（近似暂停，不能用
+`0`，因为 `0` 在 scheduler 表示“不限制”），视频路按 `budget/video_clients`
+比例降。sink 视频 FPS 不受 AI 降级影响，因为双平面已经解耦。
+
+### 推理调度相关环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `AI_STREAM_MAX_PIPELINES` | `16` | 容量准入的最大并行路数；`<=0` 关闭路数限制 |
+| `AI_STREAM_MAX_NVENC_SESSIONS` | `12` | sink 硬件编码会话预算；`<=0` 不限制。超出后 sink 自动降级 libx264，不抢占已启动路 |
+| `AI_STREAM_MIN_FREE_GPU_MB` | `0` | 启动新管道要求的最小 GPU 空闲显存；`0` 默认关闭，GPU 部署建议设为 `512` |
+| `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，覆盖 detection_infer）；会串行推理并关闭 CUDA Graph。relation 模型不依赖该开关，始终按模型配置进程内共享 |
+| `AI_STREAM_BATCH_INFERENCE` | `0` | 设为 `1` 时所有检测节点默认开启跨路合批推理；节点 `detector_config.batch_inference` 配置优先 |
+| `AI_STREAM_BATCH_MAX` | `8` | 合批最大帧数，限制在 `1..32`；节点默认 `max_batch=8` |
+| `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批等待的上限；实际值按活跃路数动态收敛（≤2 路 5ms、3~4 路 20ms、5~8 路 25ms），限制在 `0..200` |
+| `AI_STREAM_BATCH_WARMUP_MS` | `10000` | 合批节点冷启动窗口；>4 路时窗口内先按 2 FPS 推理，等解码/编码器初始化完成后再升到 `min_fps`，避免瞬时打满显存 |
+| `AI_STREAM_GPU_LOAD_PATH` | 空 | 覆盖 Jetson GPU 负载 sysfs 路径 |
+
+单节点也可在 `detector_config.inference` 中配置：
+`{"enabled":true,"min_fps":2,"max_fps":0,"priority":1}`，其中 `max_fps=0`
+表示单路低负载不限制、多路/高负载时按 15 FPS 自动上限。`detector_config.share_model`
+可对单个节点开启共享模型池。`detector_config.batch_inference`（默认 `false`）
+开启跨路合批：同模型多路共享一个引擎并按 batch 推理，默认最大 batch 为 `8`、
+凑批等待 `25ms`，可通过上述环境变量覆盖。
 
 ## POST /api/v1/metrics — 单管道节点指标
 

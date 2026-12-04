@@ -125,6 +125,41 @@ TEST_F(TrackerFixture, SameClassKeepsTrackId) {
     EXPECT_EQ(f3->detections[0].track_id, f2->detections[0].track_id);
 }
 
+// 推理降频时跳过的帧不得推进跟踪器，也不得把旧框清空：
+// 应复用上一帧已绑定 track_id 的检测框，保证画面连续。
+TEST_F(TrackerFixture, SkippedFrameReusesTrackedDetections) {
+    auto f1 = pushFrame(1, {makeBox(10, 10, 0, "person")});
+    ASSERT_GE(f1->detections[0].track_id, 0);
+    const int track_id = f1->detections[0].track_id;
+
+    auto skipped = makeFrame(2, {makeBox(500, 500, 0, "person")});
+    skipped->inference_skipped = true;
+    const size_t before = sink->count();
+    tracker->pushData(skipped);
+    ASSERT_TRUE(waitUntil([&] { return sink->count() > before; }));
+
+    ASSERT_EQ(skipped->detections.size(), 1u);
+    EXPECT_EQ(skipped->detections[0].track_id, track_id);
+    EXPECT_LT(skipped->detections[0].x, 100);  // 仍为上一帧位置，未消费 500,500 的新框
+}
+
+// 融合包中的缓存框（stale=true）不能推进跟踪器，即使 inference_skipped=false。
+TEST_F(TrackerFixture, AllStaleFrameDoesNotAdvanceTracker) {
+    auto f1 = pushFrame(1, {makeBox(10, 10, 0, "person")});
+    ASSERT_GE(f1->detections[0].track_id, 0);
+    const int track_id = f1->detections[0].track_id;
+
+    auto stale = makeFrame(2, {makeBox(500, 500, 0, "person")});
+    stale->detections[0].stale = true;
+    const size_t before = sink->count();
+    tracker->pushData(stale);
+    ASSERT_TRUE(waitUntil([&] { return sink->count() > before; }));
+
+    ASSERT_EQ(stale->detections.size(), 1u);
+    EXPECT_EQ(stale->detections[0].track_id, track_id);
+    EXPECT_LT(stale->detections[0].x, 100);
+}
+
 // class_id 冲突场景：person 与 crystal 共用 id 0。
 // person 消失后在 crystal 轨迹位置重现时，不得继承 crystal 的 track_id
 TEST_F(TrackerFixture, ClassNamePreventsCrossClassTrackInheritance) {

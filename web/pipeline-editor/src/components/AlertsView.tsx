@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
-import { MediaImg } from './Media';
+import { MediaImg, StreamVideo } from './Media';
 
 interface PreGate { triggered?: boolean; alert_name?: string; snapshot?: string; }
 interface PostGate { decision?: string; verdict?: boolean; confidence?: number; reason?: string; error?: string; pushed?: boolean; latency_ms?: number; model?: string; snapshot?: string; }
@@ -8,6 +8,37 @@ interface AlertRec {
   uid: string; pipeline: string; ts: number; type?: string; level?: string;
   description?: string; proc?: string; snapshot?: string; vlm?: unknown; alert?: Record<string, unknown>;
   pre_gate?: PreGate; post_gate?: PostGate;
+  event_clip?: string;   // evidence_recorder 回填的事件片段相对路径（旧记录可能没有）
+}
+
+// 片段不可播的文案：CWD 之外的目录（../ 相对路径）会被 alerts/file 403 拒绝，
+// 文件其实存在——指引去证据浏览器，而不是谎称“已清理”。
+export function clipMissingMessage(path: string): string {
+  return path.startsWith('..')
+    ? '片段目录不在服务运行目录内，请到证据浏览器查看'
+    : '片段已清理或不可达';
+}
+
+// 事件片段播放：告警详情内嵌；文件已被 retention 清理/不可达时显示占位，不报错弹窗。
+function EventClip({ settings, path }: { settings: ApiSettings; path: string }) {
+  const [failed, setFailed] = useState(false);
+  const url = api.alertFileUrl(settings, path);
+  if (failed) return <div className="al-clip-missing">{clipMissingMessage(path)}：{path.split('/').pop()}</div>;
+  return (
+    <div className="al-clip">
+      <div className="al-clip-head">
+        <span>事件片段</span>
+        <em title={path}>{path.split('/').pop()}</em>
+        <button className="btn tiny" onClick={() => window.open(`${url}${url.includes('?') ? '&' : '?'}t=${encodeURIComponent(settings.token)}`, '_blank')}>新窗口</button>
+      </div>
+      <video
+        className="al-clip-video"
+        src={`${url}${url.includes('?') ? '&' : '?'}t=${encodeURIComponent(settings.token)}`}
+        controls muted playsInline preload="metadata"
+        onError={() => setFailed(true)}
+      />
+    </div>
+  );
 }
 
 interface AlertStats {
@@ -345,7 +376,8 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
                             alt={snap || 'snapshot'}
                             onClick={() => setLightbox({ url: snapUrl, name: snap || 'snapshot' })}
                           />
-                        )}
+                         )}
+                        {a.event_clip && <EventClip settings={settings} path={a.event_clip} />}
                       </div>
                       <div className="al-detail-card">
                         <div className="al-detail-title">VLM 闸门</div>

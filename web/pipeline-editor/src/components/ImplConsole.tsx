@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo, waitState } from '../api/client';
+import { useRuntimeStats, EncoderBadge } from '../hooks/useRuntimeStats';
 import { PipelineDoc, getPath, setPath, Overrides, TemplateDef, detectOverrides } from '../types';
+import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
 import { RULE_SCHEMA } from '../schema/ruleSchema';
 import {
   ALERT_CATEGORIES, RULE_META, categoryLabel,
@@ -103,14 +105,17 @@ function applyOverrides(base: PipelineDoc, ov: Overrides, e: { url: string; push
 // 用新 id 克隆：替换 id + 各 URL 里出现的旧 id
 function reId(doc: PipelineDoc, newId: string, oldId: string): PipelineDoc {
   const d = clone(doc); d.id = newId;
-  if (!oldId) return d;
-  const rep = (s: string) => s.split(oldId).join(newId);
-  for (const n of d.graph.nodes) {
-    for (const k of ['url', 'output_url', 'play_url']) {
-      if (typeof (n.params as any)[k] === 'string') (n.params as any)[k] = rep((n.params as any)[k]);
+  if (oldId) {
+    const rep = (s: string) => s.split(oldId).join(newId);
+    for (const n of d.graph.nodes) {
+      for (const k of ['url', 'output_url', 'play_url']) {
+        if (typeof (n.params as any)[k] === 'string') (n.params as any)[k] = rep((n.params as any)[k]);
+      }
     }
   }
-  return d;
+  // 模板里的推流地址不一定含旧 id；必须按新实例名生成独立 stream key，
+  // 否则所有实例都会推到同一个 RTMP/HLS 地址，预览只剩最后一路。
+  return ensureInstanceSinkUrls(d, newId);
 }
 
 // 相对时间
@@ -146,6 +151,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   onOpenPreview: (id: string, tab?: 'preview' | 'evidence' | 'metrics') => void; onOpenAlerts: (id?: string) => void; onBackToDev: () => void;
 }) {
   const [insts, setInsts] = useState<Inst[]>([]);
+  const runtime = useRuntimeStats(settings);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState<Record<string, string>>({});
   const [edit, setEdit] = useState<null | EditState>(null);
@@ -282,7 +288,13 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
       return;
     }
     let doc = applyOverrides(edit.draft, edit.ov, { ...edit, url: finalUrl });
-    if (edit.mode === 'new') doc = reId(doc, edit.name.trim(), edit.origId);
+    if (edit.mode === 'new') {
+      doc = reId(doc, edit.name.trim(), edit.origId);
+    } else {
+      // 已有多路实例可能是旧版本创建的，共用同一 stream key；
+      // 重新保存时按当前实例名修正，保存一次即可迁移。
+      doc = ensureInstanceSinkUrls(doc, edit.name.trim());
+    }
     const r = await api.build(settings, doc, edit.mode === 'edit');
     if (r.ok) { await api.saveConfig(settings, doc); await api.start(settings, doc.id); setEdit(null); applyList(true); }
     else setErr('保存/重建失败: ' + JSON.stringify(r.json));
@@ -478,8 +490,12 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                   onChange={(e) => setSel((current) => ({ ...current, [i.id]: e.target.checked }))}
                   aria-label={`选择 ${i.id}`}
                 />
-                <div><div className="impl-name">{i.id}</div><div className="impl-tpl">child_intrusion_fighting_fusion</div></div>
-                <span className={'impl-st ' + i.info.state}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span>
+                <div>
+                  <div className="impl-name">{i.id}</div>
+                  <div className="impl-tpl">child_intrusion_fighting_fusion</div>
+                  {i.info.last_error && <div style={{ color: 'var(--danger-soft)', fontSize: 10, marginTop: 2 }} title={i.info.last_error}>{i.info.last_error}</div>}
+                </div>
+                <span className={'impl-st ' + i.info.state} title={i.info.last_error || ''}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span>
               </div>
               {i.info.state === 'running' && i.push && i.info.play_url && <CardPreview url={i.info.play_url} />}
               <div className={'impl-alert' + (i.last ? ' hot' : '')} onClick={() => onOpenAlerts(i.id)} title="查看该管道告警记录">
@@ -491,6 +507,29 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                   {i.rules.length ? i.rules.map((r) => <span key={r.type} className="impl-chip on">{ruleLabel(r.type)}</span>) : <span className="impl-chip">—</span>}
                 </div></div>
                 <div className="impl-kv"><span className="impl-k">推流</span><span className={'impl-sw' + (i.push ? ' on' : '')}>{i.push ? '开' : '关'}</span></div>
+                {(() => {
+                  const running = i.info.state === 'running';
+                  const rt = runtime.pipelines[i.id];
+                  const roles = rt ? Array.from(new Set(rt.ai.map((n) => n.role || 'stream'))) : [];
+                  const target = rt && rt.ai.length ? Math.max(...rt.ai.map((n) => n.targetFps)) : 0;
+                  const actual = rt ? rt.ai.reduce((s, n) => s + n.actualFps, 0) / Math.max(1, rt.ai.length) : 0;
+                  const badge: EncoderBadge = running ? (rt?.encoder ?? 'unknown') : 'unknown';
+                  const encText = badge === 'hw' ? '硬编' : badge === 'soft-fallback' ? '软编·降级' : badge === 'soft' ? '软编' : '—';
+                  const encCls = badge === 'hw' ? ' cyan' : badge === 'soft-fallback' ? ' warn' : '';
+                  if (!running) {
+                    return <div className="impl-kv"><span className="impl-k">运行态</span><span className="impl-rt-off">未运行</span></div>;
+                  }
+                  return (
+                    <div className="impl-kv"><span className="impl-k">运行态</span>
+                      <div className="impl-runtime">
+                        {roles.map((r) => <span key={r} className="impl-role" title="调度角色">{r}</span>)}
+                        <span title="AI 面：目标 / 实际推理 FPS">{target > 0 ? `AI ${target.toFixed(1)}→${actual.toFixed(1)}` : `AI ∞→${actual.toFixed(1)}`} fps</span>
+                        <span title="媒体面：rtmp_sink 输出 FPS（无 sink 节点显示 —）">{rt?.mediaFps !== undefined ? `流 ${rt.mediaFps.toFixed(1)} fps` : '流 —'}</span>
+                        <span className={'impl-enc' + encCls} title="硬件编码预算状态">{encText}</span>
+                      </div>
+                    </div>
+                  );
+                })()}
                 <div className="impl-kv"><span className="impl-k">自检</span>
                   <div className="impl-dots">{i.scBusy ? <span className="impl-sub">探测中…</span> : sc.map((x, k) => <span key={k} className={'impl-m ' + x.level} title={x.label + '：' + x.detail} />)}</div>
                   <span className="impl-diag" onClick={() => setOpenDiag((o) => ({ ...o, [i.id]: !o[i.id] }))}>{openDiag[i.id] ? '详情 ▴' : '详情 ▾'}</span>
@@ -545,8 +584,11 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                 return (
                   <tr key={i.id} className={bad ? 'bad' : ''}>
                     <td className="ilc-chk"><input type="checkbox" checked={!!sel[i.id]} onChange={(e) => setSel((s) => ({ ...s, [i.id]: e.target.checked }))} /></td>
-                    <td><span className={'impl-st ' + i.info.state}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span></td>
-                    <td><div className="impl-name">{i.id}</div></td>
+                    <td><span className={'impl-st ' + i.info.state} title={i.info.last_error || ''}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span></td>
+                    <td>
+                      <div className="impl-name">{i.id}</div>
+                      {i.info.last_error && <div style={{ color: 'var(--danger-soft)', fontSize: 10, marginTop: 2 }} title={i.info.last_error}>{i.info.last_error}</div>}
+                    </td>
                     <td><span className="impl-url">{i.loading ? '载入中…' : (i.sourceUrl || '—')}</span></td>
                     <td><div className="impl-chips">{i.rules.length ? i.rules.map((r) => <span key={r.type} className="impl-chip on">{ruleLabel(r.type)}</span>) : <span className="impl-chip">—</span>}</div></td>
                     <td><span className={'impl-sw' + (i.push ? ' on' : '')}>{i.push ? '开' : '关'}</span></td>
@@ -613,7 +655,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
               {edit.mode === 'new' && (
                 <div className="impl-field"><label>实例名称(管道 id)</label>
                   <input type="text" value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} />
-                  <div className="impl-hint">基于模板「{edit.origId}」实例化，推流/播放地址里的实例名自动替换</div></div>
+                  <div className="impl-hint">基于模板「{edit.origId}」实例化，推流/播放地址会自动使用实例名，避免多路串流</div></div>
               )}
               {edit.ov.source_url && (
                 <div className="impl-field"><label>{edit.ov.source_url.label || '拉流地址'}</label>

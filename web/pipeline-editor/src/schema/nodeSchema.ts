@@ -63,7 +63,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       output_bgr: { type: 'bool', label: '输出BGR', default: true,
         hint: 'CPU BGR；与“输出NV12”二选一。pose/VLM 等节点仍依赖 BGR' },
       output_nv12: { type: 'bool', label: '输出NV12(GPU预处理直通)', default: false,
-        hint: 'NV12 直通到 NPP 预处理，最省 CPU；需关闭“输出BGR”' },
+        hint: 'NV12 直通到 NPP 预处理，最省 CPU；需关闭“输出BGR”。双平面媒体链路在 frame_tee 前加 media_color 做唯一一次 NV12→BGR' },
       hw_decoder_type: { type: 'enum', label: '硬解类型', values: ['', 'h264_cuvid', 'hevc_cuvid'] },
     },
   },
@@ -79,6 +79,22 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       std: { type: 'json', label: '方差[3]', hint: '如 [0.229,0.224,0.225]' },
     },
   },
+  ai_sampler: {
+    label: 'AI采样器', category: 'preprocess', color: '#7a6',
+    fields: {
+      detector_node: { type: 'string', label: '检测节点 id', required: true, default: 'infer_yolov8', hint: '读取该 detection 节点的 scheduler 目标' },
+      enabled: { type: 'bool', label: '启用', default: true, hint: '关闭时保留 detection 原有门控' },
+      queue: { type: 'json', label: 'queue', default: { capacity: 64, drop_policy: 'drop_oldest' } },
+    },
+  },
+  media_color: {
+    label: '媒体颜色准备', category: 'preprocess', color: '#7a6',
+    fields: {
+      ensure_cpu_bgr: { type: 'bool', label: '下载CPU BGR', default: false,
+        hint: 'GPU NV12→BGR 只做一次；下游 CPU OSD/快照需要时再开' },
+      queue: { type: 'json', label: 'queue', default: { capacity: 8, drop_policy: 'drop_oldest' } },
+    },
+  },
 
   // ===== infer =====
   detection_infer: {
@@ -89,10 +105,18 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       'detector_config.nms_threshold': { type: 'number', label: 'NMS阈值', default: 0.4, min: 0, max: 1, step: 0.05 },
       'detector_config.input_size': { type: 'json', label: '输入尺寸', default: { width: 640, height: 640 } },
       'detector_config.batch_size': { type: 'int', label: 'batch', default: 1, min: 1 },
+      'detector_config.batch_inference': {
+        type: 'bool',
+        label: '跨路合批推理',
+        default: false,
+        hint: '同模型多路共享一个引擎并按 batch 推理；默认 max_batch=8、等待 25ms',
+      },
       'detector_config.model_class_names': { type: 'stringList', label: '类别名(顺序=通道)', hint: '顺序须与模型导出一致' },
       'detector_config.model_role': { type: 'string', label: '模型角色', hint: 'person_behavior_det / scene_det / boundary_det' },
       'detector_config.model_categories': { type: 'stringList', label: '支持场景类别', hint: 'ITEM_PERSON_BEHAVIOR / ITEM_SCENE_RECOGNITION / ITEM_RELATION_RECOGNITION / ITEM_ACTION_RECOGNITION' },
       'detector_config.cuda_graph': { type: 'bool', label: 'CUDA Graph', default: true },
+      'detector_config.share_model': { type: 'bool', label: '共享模型池', default: false, hint: '多路同模型复用引擎节省显存；会串行推理并自动关闭 CUDA Graph' },
+      'detector_config.inference': { type: 'json', label: '推理预算', hint: '{"enabled":true,"role":"stream","min_fps":4,"max_fps":0,"priority":1}；role=stream/record/analyze，max_fps=0 表示多路/高负载时自动降频' },
     },
   },
   pose_infer: {
@@ -143,6 +167,24 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
   },
 
   // ===== fusion =====
+  frame_tee: {
+    label: '媒体/AI分叉', category: 'fusion', color: '#c90',
+    fields: {
+      queue: { type: 'json', label: 'queue', default: { capacity: 8, drop_policy: 'drop_oldest' } },
+    },
+  },
+  overlay_publish: {
+    label: 'Overlay发布', category: 'fusion', color: '#c90',
+    fields: {
+      branch_id: { type: 'string', label: '分支标识', hint: '多模型时区分 det1/det2；默认节点 id' },
+    },
+  },
+  latest_overlay_merge: {
+    label: '最新Overlay合并', category: 'fusion', color: '#c90',
+    fields: {
+      overlay_ttl_ms: { type: 'int', label: 'overlay TTL(ms)', default: 1500, min: 0, hint: '超过 TTL 的分支结果不再画到当前帧' },
+    },
+  },
   fusion: {
     label: '融合', category: 'fusion', color: '#c90',
     fields: {
@@ -185,6 +227,20 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       snapshot: { type: 'json', label: 'snapshot', default: { enabled: true, output_dir: './evidence/snapshots' } },
       rollover: { type: 'json', label: 'rollover', default: { enabled: true, retention_hours: 24, check_interval_min: 10 } },
       ftp: { type: 'json', label: 'ftp', default: { enabled: false } },
+    },
+  },
+  evidence_recorder: {
+    label: '证据片段(编码包复用)', category: 'evidence', color: '#0a8',
+    fields: {
+      output_dir: { type: 'path', label: '输出目录', default: './evidence_event' },
+      ring_seconds: { type: 'int', label: '编码包 ring 秒', default: 8, min: 1, hint: '必须覆盖 pre_seconds，配置偏小时会自动抬高' },
+      pre_seconds: { type: 'number', label: 'pre-roll 秒', default: 1, min: 0, step: 0.5 },
+      post_seconds: { type: 'number', label: 'post-roll 秒', default: 2, min: 0, step: 0.5 },
+      max_ring_packets: { type: 'int', label: 'ring 最大包数', default: 1024, min: 16 },
+      filename_prefix: { type: 'string', label: '文件名前缀(无告警名时)', default: 'event' },
+      retention_hours: { type: 'int', label: '保留小时(0=不清理)', default: 24, min: 0 },
+      check_interval_min: { type: 'int', label: '清理间隔(分)', default: 10, min: 1 },
+      queue: { type: 'json', label: 'queue', default: { capacity: 256, drop_policy: 'drop_oldest' } },
     },
   },
 

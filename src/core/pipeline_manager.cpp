@@ -90,19 +90,29 @@ namespace ai_stream
 
                     // 节点名统一为配置 id：日志/指标/producer_id 均以此区分同类节点实例
                     node->setName(id);
+                    node->setType(type);
+                    core::MetricsCollector::instance().setNodeType(id_, id, type);
 
                     nodes_[id] = node;
                     LOG_INFO_FMT("[Pipeline {}] Created node: {} (type: {})", id_, id, type);
                 }
 
                 // 2. 收集边（建立连接推迟到 GPU 需求传播之后）
+                struct EdgeDef {
+                    std::string from;
+                    std::string to;
+                    std::string to_port;
+                };
                 std::vector<std::pair<std::string, std::string>> edge_list;
+                std::vector<EdgeDef> edge_defs;
                 if (config.contains("edges") && config["edges"].is_array())
                 {
                     for (const auto &edge : config["edges"])
                     {
                         std::string from = edge.value("from", "");
                         std::string to = edge.value("to", "");
+                        std::string to_port = edge.value("to_port", "in");
+                        if (to_port.empty()) to_port = "in";
 
                         auto it_from = nodes_.find(from);
                         auto it_to = nodes_.find(to);
@@ -114,7 +124,9 @@ namespace ai_stream
                         }
 
                         edge_list.emplace_back(from, to);
-                        LOG_INFO_FMT("[Pipeline {}] Connected: {} -> {}", id_, from, to);
+                        edge_defs.push_back({from, to, to_port});
+                        LOG_INFO_FMT("[Pipeline {}] Connected: {} -> {} (port={})",
+                                     id_, from, to, to_port);
                     }
                 }
 
@@ -144,9 +156,10 @@ namespace ai_stream
                     subtree_needs_gpu[*it] = needs;
                 }
 
-                for (const auto &[from, to] : edge_list)
+                for (const auto &edge : edge_defs)
                 {
-                    nodes_[from]->addDownstream(nodes_[to], subtree_needs_gpu[to]);
+                    nodes_[edge.from]->addDownstream(
+                        nodes_[edge.to], subtree_needs_gpu[edge.to], edge.to_port);
                 }
 
                 // 4. 为每个节点设置管道弱引用（便于节点访问全局上下文）

@@ -10,6 +10,8 @@ export interface NodeDef {
 export interface EdgeDef {
   from: string;
   to: string;
+  // 多输入节点端口；缺省 "in"
+  to_port?: string;
 }
 
 export interface PipelineGraph {

@@ -8,6 +8,8 @@ add_executable(test_core
     core/test_packet.cpp
     core/test_metrics.cpp
     core/test_alert_catalog.cpp
+    core/test_inference_scheduler.cpp
+    core/test_encoder_budget.cpp
 )
 
 target_include_directories(test_core PRIVATE
@@ -30,6 +32,17 @@ add_executable(test_nodes
     nodes/test_falling_rule.cpp
     nodes/test_alert_node.cpp
     nodes/test_source_lifecycle.cpp
+    nodes/test_detection_scheduler.cpp
+    nodes/test_engine_pool.cpp
+    nodes/test_shared_batch_worker.cpp
+    nodes/test_encoder_packet_tap.cpp
+    nodes/test_encoded_packet_muxer.cpp
+    nodes/test_evidence_recorder.cpp
+    nodes/test_ai_sampler.cpp
+    nodes/test_overlay_merge.cpp
+    nodes/test_media_color.cpp
+    nodes/test_rtmp_sink_budget.cpp
+    nodes/test_node_metrics.cpp
 )
 
 target_compile_definitions(test_nodes PRIVATE
@@ -52,6 +65,9 @@ target_include_directories(test_nodes PRIVATE
 target_link_libraries(test_nodes PRIVATE
     ai_stream_nodes
     ai_stream_core
+    opencv_core
+    opencv_imgproc
+    FFmpeg::FFmpeg
     GTest::gtest
     GTest::gtest_main
 )

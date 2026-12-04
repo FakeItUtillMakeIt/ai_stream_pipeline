@@ -14,9 +14,15 @@ set(NODES_SOURCES
     sink/rtmp_sink.cpp
     sink/mp4_save.cpp
     sink/encoder_base.cpp
+    sink/encoded_packet_muxer.cpp
     preprocess/resize_normalize.cpp
+    preprocess/ai_sampler.cpp
+    preprocess/media_color.cpp
     postprocess/detection_post.cpp
     fusion/fusion_node.cpp
+    fusion/overlay_publish.cpp
+    fusion/latest_overlay_merge.cpp
+    fusion/frame_tee.cpp
 )
 
 # 预处理节点：根据 CUDA 支持选择 CPU 或 GPU 版本
@@ -28,6 +34,8 @@ endif()
 # 所有平台都编译：无 CUDA/RKNN/Ascend 后端时节点以 mock 模式运行
 # （生成假检测框），保证流水线可在无推理硬件的环境构建与验证。
 list(APPEND NODES_SOURCES infer/detection_infer.cpp)
+list(APPEND NODES_SOURCES infer/shared_batch_worker.cpp)
+list(APPEND NODES_SOURCES infer/shared_batch_worker_pool.cpp)
 
 # 无 CUDA 平台：detection_infer 中的 CUDA Runtime 调用由链接桩满足
 if(NOT WITH_CUDA)

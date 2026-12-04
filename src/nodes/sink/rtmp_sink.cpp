@@ -1,5 +1,6 @@
 // src/nodes/sink/rtmp_sink.cpp
 #include "rtmp_sink.h"
+#include "ai_stream/core/encoder_budget.h"
 #include "ai_stream/core/packet.h"
 #include "registry/node_factory.h"
 #include "3rd_party/log_mgr/log_mgr.h"
@@ -64,6 +65,9 @@ void RTMPSinkNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
     // STREAM_END：QueuedNode 已置 running_=false，此处只需广播给下游
     if (packet->type == core::PacketType::STREAM_END) {
         LOG_INFO("[RTMPSink] Stream end");
+        // Flush the encoder before broadcasting STREAM_END so downstream
+        // evidence gets the delayed tail packets before it closes the clip.
+        closeEncoder();
         broadcast(packet);
         return;
     }
@@ -82,8 +86,9 @@ void RTMPSinkNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         }
     }
 
+    current_stream_id_ = frame->stream_id;
     if (!encoder_->encodeFrame(frame->mat->data, frame->mat->cols, frame->mat->rows,
-                               frame->mat->step, next_pts_++)) {
+                               frame->mat->step, next_pts_++, frame->timestamp_ms)) {
         LOG_ERROR("[RTMPSink] Failed to encode frame");
         connected_ = false;
         return;
@@ -100,8 +105,44 @@ bool RTMPSinkNode::initEncoder(int width, int height) {
         return false;
     }
 
+    std::string encoder_name = encoder_name_;
+    const bool wants_hardware = encoder_name.empty() ||
+        encoder_name == "auto" ||
+        encoder_name.find("nvenc") != std::string::npos;
+    if (wants_hardware) {
+        if (core::EncoderBudget::instance().acquire(pipelineId())) {
+            hardware_lease_ = true;
+            if (encoder_name.empty()) encoder_name = "auto";
+        } else {
+            LOG_WARN_FMT("[RTMPSink] NVENC session budget exhausted, falling back to libx264 "
+                         "(in_use={}, limit={})",
+                         core::EncoderBudget::instance().hardwareInUse(),
+                         core::EncoderBudget::instance().hardwareLimit());
+            core::EncoderBudget::instance().recordFallback(pipelineId());
+            encoder_name = "libx264";
+        }
+    }
+
     encoder_ = std::make_unique<RTMPEncoder>();
-    return encoder_->init(output_url_, "flv", w, h, bitrate_, encoder_name_);
+    // Only pay the encoded-packet copy when an evidence consumer is attached.
+    if (!downstreams_.empty()) {
+        encoder_->setEncodedPacketCallback([this](const core::EncodedFramePacket& pkt) {
+            auto out = std::make_shared<core::EncodedFramePacket>(pkt);
+            out->stream_id = current_stream_id_;
+            // 编码包 tap 是同一视频帧的辅助输出；sink FPS 已在 processPacket
+            // 中按输入帧统计，这里不能再记一次。
+            broadcastWithoutMetrics(out);
+        });
+    }
+    const bool ok = encoder_->init(output_url_, "flv", w, h, bitrate_, encoder_name);
+    if (!ok) {
+        // 无条件归还：release 同时清租约与降级记录（幂等）。
+        // 降级 sink 没有租约，若只在 hardware_lease_ 时归还，
+        // fallback 记录会泄漏到下一次运行（误标“软编·降级”）。
+        core::EncoderBudget::instance().release(pipelineId());
+        hardware_lease_ = false;
+    }
+    return ok;
 }
 
 void RTMPSinkNode::closeEncoder() {
@@ -110,6 +151,10 @@ void RTMPSinkNode::closeEncoder() {
         encoder_->close();
         encoder_.reset();
     }
+    // 无条件归还预算：降级（libx264）sink 没有租约但有 fallback 记录，
+    // 停止时必须一并清除，否则大屏会挂着已停管线的“软编·降级”徽标。
+    core::EncoderBudget::instance().release(pipelineId());
+    hardware_lease_ = false;
 }
 
 REGISTER_NODE("rtmp_sink", RTMPSinkNode)

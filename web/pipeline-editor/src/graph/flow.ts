@@ -10,14 +10,19 @@ export function toFlow(doc: PipelineDoc): { nodes: Node[]; edges: Edge[] } {
     position: n.position || { x: 120 + (i % 4) * 220, y: 80 + Math.floor(i / 4) * 130 },
     data: { label: n.id, nodeType: n.type },
   }));
-  const edges: Edge[] = doc.graph.edges.map((e) => ({
-    id: `${e.from}->${e.to}`,
-    source: e.from,
-    target: e.to,
-    markerEnd: { type: 'arrowclosed' as any },
-    animated: false,
-    style: { strokeWidth: 2 },
-  }));
+  const edges: Edge[] = doc.graph.edges.map((e) => {
+    const toPort = e.to_port || 'in';
+    return {
+      id: `${e.from}->${e.to}` + (toPort !== 'in' ? `:${toPort}` : ''),
+      source: e.from,
+      target: e.to,
+      label: toPort !== 'in' ? toPort : undefined,
+      data: { to_port: toPort },
+      markerEnd: { type: 'arrowclosed' as any },
+      animated: false,
+      style: { strokeWidth: 2 },
+    };
+  });
   return { nodes, edges };
 }
 
@@ -34,7 +39,12 @@ export function fromFlow(
     params: paramsById[n.id] || {},
     position: { x: Math.round(n.position.x), y: Math.round(n.position.y) },
   }));
-  const edges = rfEdges.map((e) => ({ from: e.source, to: e.target }));
+  const edges = rfEdges.map((e) => {
+    const toPort = String((e.data as any)?.to_port || 'in');
+    return toPort !== 'in'
+      ? { from: e.source, to: e.target, to_port: toPort }
+      : { from: e.source, to: e.target };
+  });
   return { id: pipelineId, graph: { nodes, edges } };
 }
 

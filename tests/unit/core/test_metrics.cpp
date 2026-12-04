@@ -52,6 +52,16 @@ TEST(MetricsTest, PrometheusLabelEscaping) {
     mc.resetAll();
 }
 
+TEST(MetricsTest, InferenceStrideScalesWithActivePipelines) {
+    EXPECT_EQ(inferenceStrideForActivePipelines(1), 1);
+    EXPECT_EQ(inferenceStrideForActivePipelines(4), 1);
+    EXPECT_EQ(inferenceStrideForActivePipelines(5), 2);
+    EXPECT_EQ(inferenceStrideForActivePipelines(8), 2);
+    EXPECT_EQ(inferenceStrideForActivePipelines(9), 4);
+    EXPECT_EQ(inferenceStrideForActivePipelines(16), 4);
+    EXPECT_EQ(inferenceStrideForActivePipelines(17), 6);
+}
+
 TEST(MetricsTest, DroppedCounter) {
     auto& mc = MetricsCollector::instance();
     mc.resetAll();
@@ -61,5 +71,35 @@ TEST(MetricsTest, DroppedCounter) {
     auto m = mc.getNodeMetrics("p", "n");
     EXPECT_EQ(m.total_packets, 1u);
     EXPECT_EQ(m.dropped_packets, 2u);
+    mc.resetAll();
+}
+
+TEST(MetricsTest, NodeTypeAttached) {
+    auto& mc = MetricsCollector::instance();
+    mc.resetAll();
+    mc.setNodeType("t2pipe", "sink1", "rtmp_sink");
+    mc.record("t2pipe", "sink1", 3);
+    auto m = mc.getNodeMetrics("t2pipe", "sink1");
+    EXPECT_EQ(m.node_type, "rtmp_sink");
+    mc.resetAll();
+}
+
+TEST(MetricsTest, NodeTypeUnknownDefaultsToEmpty) {
+    auto& mc = MetricsCollector::instance();
+    mc.resetAll();
+    mc.record("t2pipe2", "src1", 5);
+    auto m = mc.getNodeMetrics("t2pipe2", "src1");
+    EXPECT_EQ(m.node_type, "");
+    mc.resetAll();
+}
+
+TEST(MetricsTest, NodeTypeEmittedInFormatJson) {
+    auto& mc = MetricsCollector::instance();
+    mc.resetAll();
+    mc.setNodeType("t2pipe3", "sink1", "rtmp_sink");
+    mc.record("t2pipe3", "sink1", 1);
+    auto s = mc.formatJson();
+    // dump(2) 会加空格，所以匹配带空格的格式
+    EXPECT_NE(s.find("\"type\": \"rtmp_sink\""), std::string::npos);
     mc.resetAll();
 }

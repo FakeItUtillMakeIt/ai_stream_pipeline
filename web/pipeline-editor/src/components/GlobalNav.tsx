@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, ApiSettings } from '../api/client';
 
-export type NavView = 'editor' | 'impl' | 'preview' | 'alerts';
+export type NavView = 'editor' | 'impl' | 'wall' | 'preview' | 'alerts';
 
 interface HealthState {
   api: boolean;
@@ -57,6 +57,7 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
           <button className={view === 'editor' ? 'on' : ''} onClick={() => onNavigate('editor')}>编辑器</button>
         )}
         <button className={view === 'impl' ? 'on' : ''} onClick={() => onNavigate('impl')}>实施台</button>
+        <button className={view === 'wall' ? 'on' : ''} onClick={() => onNavigate('wall')}>大屏</button>
         <button className={view === 'preview' ? 'on' : ''} onClick={() => onNavigate('preview')}>预览</button>
         <button className={view === 'alerts' ? 'on' : ''} onClick={() => onNavigate('alerts')}>告警</button>
       </div>
