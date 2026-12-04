@@ -50,3 +50,15 @@
 2. 配置 ftp 指向本地测试 FTP → 片段关闭与快照落盘后文件出现在远端；重试/传后删除行为与旧节点一致。
 3. 快照关闭时零解码开销（无逐帧 D2H）；片段窗口语义回归测试仍绿。
 4. ctest 全绿（新增：快照触发/解码失败跳过/ftp enqueue 单测）；前端证据浏览器可见快照分类。
+
+## 追加决策（2026-12-04，用户选 A：保真）
+
+- **快照保真语义**：快照 = 推流编码帧的忠实解码（事件时刻可恢复时取事件帧，
+  否则取告警被处理时刻的最新帧）。告警面板随直播事件流存在/消失，
+  **不做面板停留**——不展示过期告警。瞬时告警+冷启动积压的 demo 边界
+  情形下快照可能无面板，属正确行为；持续告警的真实场景快照带面板+框。
+- **retention 确认**：VideoRollover 每 check_interval_min 扫描
+  video_dir + snapshot_dir 两目录，删除超 retention_hours 文件；
+  快照目录不受 snapshot.enabled 开关影响（历史快照仍清理）。
+- 布局统一：`<output_dir>/video/<pid>` + `<output_dir>/snapshots/<pid>`
+  （默认父目录 ./evidence），meta 登记 event/snapshot 两目录。
