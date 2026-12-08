@@ -8,6 +8,7 @@ add_executable(test_core
     core/test_packet.cpp
     core/test_metrics.cpp
     core/test_alert_catalog.cpp
+    core/test_alert_history.cpp
     core/test_inference_scheduler.cpp
     core/test_encoder_budget.cpp
 )

@@ -15,6 +15,66 @@ using nlohmann::json;
 namespace ai_stream {
 namespace core {
 
+namespace {
+
+bool isDigits(const std::string& s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(),
+                                     [](unsigned char c) { return std::isdigit(c) != 0; });
+}
+
+// alerts-YYYYMMDD[.N].jsonl
+bool parseAlertFileName(const std::string& fn, std::string& date, int& slice) {
+    const std::string prefix = "alerts-";
+    const std::string suffix = ".jsonl";
+    if (fn.size() <= prefix.size() + suffix.size()) return false;
+    if (fn.compare(0, prefix.size(), prefix) != 0) return false;
+    if (fn.compare(fn.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+    const std::string core = fn.substr(prefix.size(), fn.size() - prefix.size() - suffix.size());
+    if (core.size() < 8 || !isDigits(core.substr(0, 8))) return false;
+    date = core.substr(0, 8);
+    if (core.size() == 8) { slice = 0; return true; }
+    if (core[8] != '.' || core.size() == 9) return false;
+    const std::string digits = core.substr(9);
+    if (!isDigits(digits)) return false;
+    try { slice = std::stoi(digits); } catch (...) { return false; }
+    return true;
+}
+
+std::string jsonString(const json& r, const char* key) {
+    auto it = r.find(key);
+    return (it != r.end() && it->is_string()) ? it->get<std::string>() : std::string();
+}
+
+int64_t jsonMs(const json& r, const char* key) {
+    auto it = r.find(key);
+    if (it == r.end() || !it->is_number()) return 0;
+    if (it->is_number_unsigned()) return static_cast<int64_t>(it->get<uint64_t>());
+    if (it->is_number_integer()) return it->get<int64_t>();
+    return static_cast<int64_t>(it->get<double>());
+}
+
+std::string localDay(int64_t ms, const char* fmt) {
+    std::time_t tt = static_cast<std::time_t>(ms / 1000);
+    std::tm lt{};
+    localtime_r(&tt, &lt);
+    char buf[16];
+    std::strftime(buf, sizeof(buf), fmt, &lt);
+    return buf;
+}
+
+std::string recordUidOf(const json& r) {
+    std::string uid = jsonString(r, "uid");
+    if (!uid.empty()) return uid;
+    std::string p = jsonString(r, "pipeline");
+    std::string a;
+    auto it = r.find("alert");
+    if (it != r.end() && it->is_object()) a = jsonString(*it, "alert_id");
+    if (a.empty()) a = std::to_string(jsonMs(r, "ts"));
+    return p + "#" + a;
+}
+
+} // namespace
+
 AlertStore& AlertStore::instance() {
     static AlertStore s;
     return s;
@@ -82,12 +142,7 @@ void AlertStore::pruneOldLocked() {
 }
 
 std::string AlertStore::uidOf(const json& r) {
-    if (r.contains("uid") && r["uid"].is_string() && !r["uid"].get<std::string>().empty())
-        return r["uid"].get<std::string>();
-    std::string p = r.value("pipeline", "");
-    std::string a = r.contains("alert") && r["alert"].is_object() ? r["alert"].value("alert_id", "") : "";
-    if (a.empty()) a = std::to_string(r.value("ts", 0));
-    return p + "#" + a;
+    return recordUidOf(r);
 }
 
 void AlertStore::loadLocked() {
@@ -307,6 +362,20 @@ json AlertStore::stats(const std::string& pipeline) {
     return s;
 }
 
+json AlertStore::statsRange(int64_t from_ms, int64_t to_ms,
+                            const std::string& pipeline, const std::string& type,
+                            bool& truncated, size_t max_records) {
+    std::string dir;
+    json proc = json::object();
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        dir = state_dir_;
+        for (const auto& kv : proc_) proc[kv.first] = kv.second;
+    }
+    // 聚合会扫描磁盘，放在锁外，避免阻塞 append/query。
+    return aggregateAlertHistory(dir, proc, from_ms, to_ms, pipeline, type, max_records, truncated);
+}
+
 json AlertStore::recent() {
     std::lock_guard<std::mutex> lk(m_);
     int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -327,6 +396,113 @@ json AlertStore::recent() {
         }
         if (now - ts <= day) out[p]["count24h"] = out[p]["count24h"].get<int>() + 1;
     }
+    return out;
+}
+
+json aggregateAlertHistory(const std::string& state_dir, const json& proc_status,
+                           int64_t from_ms, int64_t to_ms,
+                           const std::string& pipeline, const std::string& type,
+                           size_t max_records, bool& truncated) {
+    truncated = false;
+
+    std::string from_day;
+    if (from_ms > 0) from_day = localDay(from_ms, "%Y%m%d");
+
+    struct HistoryFile { std::string date; int slice; std::string path; };
+    std::vector<HistoryFile> files;
+    std::error_code ec;
+    if (fs::is_directory(state_dir, ec)) {
+        for (const auto& e : fs::directory_iterator(state_dir, ec)) {
+            std::string fn = e.path().filename().string();
+            std::string date;
+            int slice = 0;
+            if (!parseAlertFileName(fn, date, slice)) continue;
+            // 文件名日期早于起始日 → 不可能有范围内记录（起始日未知时不跳）
+            if (!from_day.empty() && date < from_day) continue;
+            files.push_back({date, slice, e.path().string()});
+        }
+    }
+    std::sort(files.begin(), files.end(), [](const HistoryFile& a, const HistoryFile& b) {
+        if (a.date != b.date) return a.date < b.date;
+        return a.slice < b.slice;
+    });
+
+    // 旧→新读入，同 uid 后读的行 merge_patch 覆盖（与 loadLocked 一致）。
+    std::vector<json> merged;
+    std::unordered_map<std::string, size_t> uid_index;
+    for (const auto& f : files) {
+        std::ifstream in(f.path);
+        if (!in) continue;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            try {
+                json r = json::parse(line);
+                if (!r.is_object()) continue;
+                std::string uid = recordUidOf(r);
+                r["uid"] = uid;
+                auto it = uid_index.find(uid);
+                if (it != uid_index.end()) {
+                    merged[it->second].merge_patch(r);
+                } else {
+                    if (merged.size() >= max_records) { truncated = true; continue; }
+                    uid_index.emplace(uid, merged.size());
+                    merged.push_back(std::move(r));
+                }
+            } catch (...) {}
+        }
+    }
+
+    json by_status = {{"new", 0}, {"ack", 0}, {"dismiss", 0}, {"resolve", 0}};
+    std::map<std::string, int> by_type;
+    std::map<std::string, int> by_pipeline;
+    std::map<std::string, int> by_day;
+    int total = 0;
+    for (const auto& r : merged) {
+        const int64_t ts = jsonMs(r, "ts");
+        if (from_ms > 0 && ts < from_ms) continue;
+        if (to_ms > 0 && ts > to_ms) continue;
+
+        const std::string rp = jsonString(r, "pipeline");
+        if (!pipeline.empty() && rp != pipeline) continue;
+
+        std::string rtype = jsonString(r, "type");
+        auto ait = r.find("alert");
+        if (rtype.empty() && ait != r.end() && ait->is_object())
+            rtype = jsonString(*ait, "alert_type_name");
+        if (!type.empty() && rtype != type) continue;
+
+        const std::string uid = jsonString(r, "uid");
+        std::string status;
+        if (proc_status.is_object()) {
+            auto pit = proc_status.find(uid);
+            if (pit != proc_status.end() && pit->is_object())
+                status = jsonString(*pit, "proc");
+        }
+        if (status.empty()) status = jsonString(r, "proc");
+        if (status.empty()) status = "new";
+        // 未知状态归入 new，保证 by_status 各计数之和等于 total。
+        if (!by_status.contains(status)) status = "new";
+
+        total++;
+        by_status[status] = by_status[status].get<int>() + 1;
+        if (!rtype.empty()) by_type[rtype]++;
+        if (!rp.empty()) by_pipeline[rp]++;
+        if (ts > 0) by_day[localDay(ts, "%Y-%m-%d")]++;
+    }
+
+    json days = json::array();
+    for (const auto& kv : by_day) days.push_back({{"date", kv.first}, {"total", kv.second}});
+
+    json out;
+    out["total"] = total;
+    out["by_status"] = by_status;
+    out["by_type"] = by_type;
+    out["by_pipeline"] = by_pipeline;
+    out["by_day"] = days;
+    out["from_ms"] = from_ms;
+    out["to_ms"] = to_ms;
+    out["truncated"] = truncated;
     return out;
 }
 
