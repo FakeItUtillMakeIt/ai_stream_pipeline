@@ -76,6 +76,3 @@ cmake --build build -j$(nproc)
 
 所有后端通过 HAL（硬件抽象层，`src/hal/`）统一接口，缺失的可选依赖自动降级禁用，
 文本渲染在无 OpenCV freetype 模块时自动回退到 `cv::putText`。
-
-启动方式 
-[AI_STREAM_API_TOKEN=yanfa] [AI_STREAM_IMPL_TOKEN=shishi] [AI_STREAM_BATCH_INFERENCE=1] [AI_STREAM_BATCH_MAX=8] [AI_STREAM_BATCH_WAIT_MS=25] ai_stream_server [ip] [port]
