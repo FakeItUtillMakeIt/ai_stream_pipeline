@@ -122,14 +122,23 @@ def sanitize_url(url: Any) -> str:
 
 
 def redact_obj(obj: Any) -> Any:
-    """Recursively drop secret dict keys and redact string values."""
+    """Recursively drop secret dict keys and redact string values.
+
+    Keys are checked both by credential name (``is_secret_key``) and by the
+    text redactor. A key whose redacted form differs is dropped rather than
+    renamed, so ``{"sk-live-...": value}`` cannot reach the LLM/audit and
+    multiple poisoned keys cannot collide on one redacted name.
+    """
 
     if isinstance(obj, dict):
-        return {
-            key: redact_obj(item)
-            for key, item in obj.items()
-            if isinstance(key, str) and not is_secret_key(key)
-        }
+        cleaned: dict[Any, Any] = {}
+        for key, item in obj.items():
+            if not isinstance(key, str):
+                continue
+            if is_secret_key(key) or redact_text(key) != key:
+                continue
+            cleaned[key] = redact_obj(item)
+        return cleaned
     if isinstance(obj, (list, tuple)):
         return [redact_obj(item) for item in obj]
     if isinstance(obj, str):

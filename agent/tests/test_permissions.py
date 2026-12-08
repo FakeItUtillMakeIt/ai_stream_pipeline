@@ -27,6 +27,15 @@ from agent.tools.base import (
 )
 
 TOKEN = "tok-permissions-SECRET-0123456789"
+NOW = "2026-12-08T12:00:00+08:00"
+TZ = "Asia/Shanghai"
+
+
+def _listed_tools(prompt: str) -> list[str]:
+    marker = "建议列表之外的工具："
+    start = prompt.index(marker) + len(marker)
+    end = prompt.index("。", start)
+    return [part for part in prompt[start:end].split("、") if part]
 
 
 def make_config() -> AgentConfig:
@@ -160,10 +169,13 @@ async def test_loop_only_exposes_impl_tools_and_denies_a_hidden_tool_call() -> N
 
     result = await loop.run(make_session("impl"), "调用隐藏工具", {}, TOKEN)
 
-    # The model never sees the dev-only spec...
+    # The model never sees the dev-only spec, in the schema or the prompt...
     visible = [entry["function"]["name"] for entry in llm.calls[0]["tools"]]
     assert visible == ["read_public"]
     assert "dev_only_read" not in visible
+    system_prompt = llm.calls[0]["messages"][0]["content"]
+    assert _listed_tools(system_prompt) == ["read_public"]
+    assert "dev_only_read" not in system_prompt
 
     # ...and an invented call is denied by the registry, not executed.
     assert executed == []
@@ -192,10 +204,17 @@ async def test_tool_with_no_roles_is_hidden_and_denied_for_every_role() -> None:
     assert executed == []
 
 
+def test_prompt_tool_list_equals_registry_specs_for_each_role() -> None:
+    registry = _registry([])
+
+    for role in ("dev", "impl"):
+        names = [entry["function"]["name"] for entry in registry.specs(role)]
+        prompt = build_system_prompt(role, {}, NOW, TZ, tool_names=names)
+        assert _listed_tools(prompt) == names
+
+
 def test_impl_prompt_allows_availability_summaries_but_not_paths_or_graphs() -> None:
-    prompt = build_system_prompt(
-        "impl", {}, "2026-12-08T12:00:00+08:00", "Asia/Shanghai"
-    )
+    prompt = build_system_prompt("impl", {}, NOW, TZ)
 
     assert "可用性摘要" in prompt
     assert "必须指定管线" in prompt

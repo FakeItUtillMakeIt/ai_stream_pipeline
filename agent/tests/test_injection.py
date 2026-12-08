@@ -300,6 +300,46 @@ async def test_secret_in_invented_tool_name_never_reaches_llm_messages_or_audit(
     assert "sk-" not in lines[0]["tool"]
 
 
+async def test_secret_shaped_dict_key_is_dropped_before_llm_and_audit(
+    tmp_path: Path,
+) -> None:
+    secret_key = "sk-live-key-SECRET-0123456789"
+    registry = ToolRegistry(
+        [
+            _text_spec(
+                "read_metadata",
+                {secret_key: "leaked", "safe": "ok"},
+            )
+        ]
+    )
+    llm = FakeLLM(
+        [
+            _tool_call("call_read", "read_metadata"),
+            AssistantTurn(content="已脱敏。", tool_calls=[]),
+        ]
+    )
+    audit = AuditLogger(
+        str(tmp_path / "agent_state"), tz="UTC", clock=lambda: 1_700_000_000.0
+    )
+    loop = AgentLoop(llm, registry, make_config(), audit=audit)
+
+    await loop.run(make_session(), "查看元数据", {}, TOKEN)
+
+    tool_payload = _tool_payload(llm, 1)
+    assert tool_payload["data"] == {"safe": "ok"}
+    assert secret_key not in json.dumps(tool_payload, ensure_ascii=False)
+
+    raw_llm = json.dumps(
+        [call["messages"] for call in llm.calls],
+        ensure_ascii=False,
+        default=str,
+    )
+    raw_audit = _read_audit(tmp_path / "agent_state")
+    assert secret_key not in raw_llm
+    assert secret_key not in raw_audit
+    assert "sk-" not in raw_audit
+
+
 async def test_tool_error_credentials_are_redacted_before_llm_and_audit(
     tmp_path: Path,
 ) -> None:

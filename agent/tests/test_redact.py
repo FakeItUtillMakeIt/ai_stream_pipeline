@@ -78,6 +78,18 @@ def test_redact_obj_recurses_drops_secret_keys_and_redacts_strings() -> None:
     assert result["items"][2] == 7
 
 
+def test_redact_obj_drops_secret_shaped_dict_keys() -> None:
+    result = redact_obj(
+        {
+            "sk-live-key-SECRET-0123456789": "leaked",
+            "Bearer abc.def.ghi": "leaked",
+            "safe": "ok",
+        }
+    )
+
+    assert result == {"safe": "ok"}
+
+
 def test_sanitize_url_masks_userinfo_and_query_secrets() -> None:
     url = sanitize_url(
         "rtsp://admin:pw@cam.local:554/live?token=abc&t=media-token&mode=1"

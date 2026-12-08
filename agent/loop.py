@@ -112,8 +112,19 @@ class AgentLoop:
         session.messages.append({"role": "user", "content": user_text})
 
         tools = self.registry.specs(role)
+        tool_names = [
+            spec["function"]["name"]
+            for spec in tools
+            if isinstance(spec, dict)
+            and isinstance(spec.get("function"), dict)
+            and isinstance(spec["function"].get("name"), str)
+        ]
         system_prompt = build_system_prompt(
-            role, session.context, _now_iso(self.config.tz), self.config.tz
+            role,
+            session.context,
+            _now_iso(self.config.tz),
+            self.config.tz,
+            tool_names=tool_names,
         )
         messages: list[dict] = [
             {"role": "system", "content": system_prompt},
