@@ -62,7 +62,7 @@ RUN printf 'Package: libnvinfer*\nPin: version %s\nPin-Priority: 1001\n\nPackage
     && mkdir -p /opt/nvidia/l4t-packages \
     && touch /opt/nvidia/l4t-packages/.nv-l4t-disable-boot-fw-update-in-preinstall \
     && apt-get install -y --no-install-recommends \
-        tzdata \
+        tzdata python3 \
         cuda-cudart-13-2="${CUDA_RUNTIME_VERSION}" \
         libcublas-13-2="${CUBLAS_VERSION}" \
         libcufft-13-2="${CUFFT_VERSION}" \
@@ -103,7 +103,7 @@ RUN ln -sfn /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone
 
 # ---------------------------------------------------------------------------
-# 3. 从 dev 镜像拷贝程序、模型、前端和运行脚本
+# 3. 从 dev 镜像拷贝程序、模型、前端、Agent（含 venv）和运行脚本
 # ---------------------------------------------------------------------------
 COPY --from=builder /opt/ai_stream /opt/ai_stream
 COPY --from=builder /usr/local/bin/mediamtx /usr/local/bin/mediamtx
@@ -114,13 +114,15 @@ COPY --from=builder /usr/local/bin/run-demo /usr/local/bin/run-demo
 RUN set -eux; \
     cd /opt/ai_stream; \
     ln -sfn share/ai_stream_pipeline/config config; \
-    mkdir -p logs api_state evidence draw_snapshot alerts; \
-    chmod -R a+rwX logs api_state evidence draw_snapshot alerts; \
+    mkdir -p logs api_state evidence draw_snapshot alerts agent_state; \
+    chmod -R a+rwX logs api_state evidence draw_snapshot alerts agent_state; \
     chmod +x /usr/local/bin/mediamtx /usr/local/bin/start-ai-stream /usr/local/bin/run-demo
 
 WORKDIR /opt/ai_stream
 
 ENV AI_STREAM_WEB_ROOT=/opt/ai_stream/web \
+    AI_STREAM_AGENT_URL=http://127.0.0.1:8090 \
+    AGENT_AUDIT_DIR=/opt/ai_stream/agent_state \
     LD_LIBRARY_PATH=/opt/ai_stream/lib:/usr/local/cuda/lib64:/opt/nvidia/l4t-gpu-libs/nvgpu:/usr/lib/aarch64-linux-gnu/tegra-egl
 
 CMD ["/usr/local/bin/start-ai-stream"]

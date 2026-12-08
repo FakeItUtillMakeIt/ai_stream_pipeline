@@ -13,6 +13,12 @@
 #   DOCKER_USER  容器内 UID:GID，默认当前用户
 #   HW_CODEC=1   硬解硬编模式：挂载宿主机 /usr/lib/aarch64-linux-gnu 和 /dev，
 #                使用宿主同版本的 L4T/TRT/GStreamer 用户态库（需要 --privileged）
+#   AGENT_ENABLED            是否启动同容器 Agent；默认在 LLM 三项齐全时自动为 1，否则 0
+#   AGENT_LLM_BASE_URL       OpenAI 兼容 LLM 地址（仅环境变量，不写入镜像）
+#   AGENT_LLM_API_KEY        LLM 密钥（仅环境变量，不写入镜像/日志）
+#   AGENT_LLM_MODEL          支持 tool calling 的模型名
+#   AGENT_STATE_DIR          宿主持久化目录，默认 <repo>/agent_state（已 gitignore）
+#   AGENT_AUDIT_DIR          容器内审计目录，默认 /opt/ai_stream/agent_state
 set -euo pipefail
 
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -57,6 +63,41 @@ ENV_ARGS=(-e HOME=/tmp)
 [ -n "${AI_STREAM_IMPL_TOKEN:-}" ] && ENV_ARGS+=(-e "AI_STREAM_IMPL_TOKEN=$AI_STREAM_IMPL_TOKEN")
 [ -n "${AI_STREAM_STATE_DIR:-}" ] && ENV_ARGS+=(-e "AI_STREAM_STATE_DIR=$AI_STREAM_STATE_DIR")
 [ -n "${TZ:-}" ] && ENV_ARGS+=(-e "TZ=$TZ")
+
+# Agent 服务：LLM 配置齐全时默认启用；显式 AGENT_ENABLED 优先。
+# key 只在运行时通过 docker 环境变量注入，不写入镜像或脚本。
+AGENT_ENABLED="${AGENT_ENABLED:-}"
+if [ -z "$AGENT_ENABLED" ]; then
+    if [ -n "${AGENT_LLM_BASE_URL:-}" ] && [ -n "${AGENT_LLM_API_KEY:-}" ] \
+        && [ -n "${AGENT_LLM_MODEL:-}" ]; then
+        AGENT_ENABLED=1
+    else
+        AGENT_ENABLED=0
+    fi
+fi
+ENV_ARGS+=(-e "AGENT_ENABLED=$AGENT_ENABLED")
+for var in AGENT_LLM_BASE_URL AGENT_LLM_API_KEY AGENT_LLM_MODEL; do
+    [ -n "${!var:-}" ] && ENV_ARGS+=(-e "$var=${!var}")
+done
+
+# 审计持久化：容器内 AGENT_AUDIT_DIR 绑定到宿主 AGENT_STATE_DIR。
+# 默认 <repo>/agent_state；也可用 AI_STREAM_STATE_DIR/agent_state。
+AGENT_AUDIT_DIR="${AGENT_AUDIT_DIR:-/opt/ai_stream/agent_state}"
+case "$AGENT_AUDIT_DIR" in
+    /*) ;;
+    *) echo "ERROR: AGENT_AUDIT_DIR 必须是容器内绝对路径: $AGENT_AUDIT_DIR" >&2; exit 1 ;;
+esac
+if [ -n "${AGENT_STATE_DIR:-}" ]; then
+    :
+elif [ -n "${AI_STREAM_STATE_DIR:-}" ]; then
+    AGENT_STATE_DIR="$AI_STREAM_STATE_DIR/agent_state"
+else
+    AGENT_STATE_DIR="$REPO_ROOT/agent_state"
+fi
+mkdir -p "$AGENT_STATE_DIR"
+AGENT_STATE_DIR="$(cd "$AGENT_STATE_DIR" && pwd)"
+ENV_ARGS+=(-e "AGENT_AUDIT_DIR=$AGENT_AUDIT_DIR")
+AGENT_STATE_MOUNT=(-v "$AGENT_STATE_DIR:$AGENT_AUDIT_DIR")
 
 # 额外挂载目录（同一路径）。例如视频素材在仓库外：
 #   MOUNT_DIR=/home/nvidia/lj docker/run-jp72.sh ...
@@ -107,6 +148,7 @@ else
     echo "==> 挂载:     $REPO_ROOT -> $REPO_ROOT"
 fi
 echo "==> 用户:     $DOCKER_USER"
+echo "==> Agent:    enabled=$AGENT_ENABLED state=$AGENT_STATE_DIR -> $AGENT_AUDIT_DIR"
 [ "${#DEV_ARGS[@]}" -gt 0 ] && echo "==> 设备:     ${DEV_ARGS[*]}"
 
 exec docker run -itd --name ai_stream\
@@ -122,6 +164,7 @@ exec docker run -itd --name ai_stream\
     "${ENV_ARGS[@]}" \
     "${MOUNT_ARGS[@]}" \
     "${NVMAP_ARGS[@]}" \
+    "${AGENT_STATE_MOUNT[@]}" \
     "${REPO_MOUNT[@]}" \
     -w "$WORKDIR" \
     "$IMAGE" "$@"
