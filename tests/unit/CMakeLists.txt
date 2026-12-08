@@ -48,6 +48,7 @@ add_executable(test_nodes
     nodes/test_resize_normalize_sampling.cpp
     nodes/test_snapshot_decode.cpp
     nodes/test_node_metrics.cpp
+    nodes/test_vlm_response.cpp
 )
 
 target_compile_definitions(test_nodes PRIVATE

@@ -26,6 +26,16 @@ async function req(s: ApiSettings, method: string, path: string, body?: unknown)
 
 export interface PipelineInfo { id: string; running: boolean; state: string; play_url: string; evidence_dirs: string[]; evidence_dir_kinds: string[]; last_error?: string; }
 
+// whoami 结果 → 界面角色。5xx/status 0 说明后端不可达（dev 代理在后端没启动时
+// 就返回 500），此时保留研发界面做离线编辑；只有真实的鉴权响应才判定未授权。
+export function resolveWhoami(r: { ok: boolean; status: number; json: any }): {
+  role: 'dev' | 'impl' | 'anon'; authEnabled: boolean;
+} {
+  if (r.status === 0 || r.status >= 500) return { role: 'dev', authEnabled: false };
+  const role = r.ok && r.json?.role ? r.json.role : 'anon';
+  return { role, authEnabled: !!(r.ok && r.json?.auth_enabled) };
+}
+
 export const api = {
   build: (s: ApiSettings, doc: PipelineDoc, replace = false) => req(s, 'POST', '/api/v1/pipeline/build', { ...doc, replace }),
   start: (s: ApiSettings, id: string) => req(s, 'POST', '/api/v1/pipeline/start', { id }),
@@ -83,6 +93,9 @@ export const api = {
 // 拉取并规范化管道列表（含 play_url / evidence 目录）
 export async function listPipelines(s: ApiSettings): Promise<PipelineInfo[]> {
   const r = await api.list(s);
+  // 失败必须抛出：轮询方（实施台 6s 自动同步等）据此保留旧数据，
+  // 否则一次后端不可达就会用空列表把已有界面静默清空。
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const arr = r.json?.pipelines || [];
   return (Array.isArray(arr) ? arr : []).map((it: any) => ({
     id: it.id,

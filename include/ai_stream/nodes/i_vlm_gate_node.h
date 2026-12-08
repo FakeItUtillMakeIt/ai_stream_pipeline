@@ -61,7 +61,9 @@ struct VlmGateConfig {
 
     // 提示词
     std::string system_prompt =
-        "你是安防告警核验助手，只输出一个 JSON 对象，不要多余文字。";
+        "你是安防告警核验助手。只输出一个 JSON 对象，不要 markdown/代码块/解释。"
+        "必须使用英文键名，固定格式：{\"verdict\":true 或 false,"
+        "\"confidence\":0.0-1.0,\"reason\":\"不超过20字\"}。";
     // 未配 prompts 时用它生成问题，{alert} 会被替换成 prettify 后的 alert_name
     std::string question_template =
         "图中红框为相关目标。请判断告警「{alert}」是否属实（该告警由检测/规则产生，"

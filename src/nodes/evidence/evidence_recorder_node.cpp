@@ -164,7 +164,15 @@ bool EvidenceRecorderNode::onStartup() {
     return true;
 }
 
+void EvidenceRecorderNode::flushPendingAlert() {
+    if (!pending_alert_packet_) return;
+    auto pkt = std::move(pending_alert_packet_);
+    pending_alert_packet_.reset();
+    broadcastWithoutMetrics(pkt);
+}
+
 void EvidenceRecorderNode::onShutdown() {
+    flushPendingAlert();
     ftp_uploader_.shutdown();
     rollover_.stop();
     finishClip();
@@ -191,6 +199,7 @@ void EvidenceRecorderNode::processPacket(std::shared_ptr<core::BasePacket> packe
 
     if (packet->type == core::PacketType::STREAM_END) {
         finishClip();
+        flushPendingAlert();
         broadcastWithoutMetrics(packet);
         return;
     }
@@ -209,7 +218,20 @@ void EvidenceRecorderNode::processPacket(std::shared_ptr<core::BasePacket> packe
         if (alert) {
             onAlert(std::move(alert));
         }
-        // 保持旧链路：告警包继续传给 vlm/report/其他消费者。
+        // 触发快照的告警包延迟到快照落盘后再广播：下游 VLM 收到包即读图，
+        // 立即广播会 image_unreadable。
+        if (alert_pending_) {
+            pending_alert_packet_ = packet;
+            alert_pending_ = false;
+            return;
+        }
+        // 快照模式下只下发“触发快照”的告警包。AlertNode 会在 skipped/stale 帧
+        // 回放上一帧结果（无 snapshot_path），若先到 VLM 会判 no_snapshot 并进入
+        // cooldown，导致随后落盘的真实触发包被吞掉。回放包对下游无新信息，直接丢弃。
+        if (snapshot_enabled_) {
+            return;
+        }
+        // 未启用快照时保持旧链路：告警包继续传给 vlm/report/其他消费者。
         // 节点 FPS 只统计 ENCODED_FRAME，不把同一视频周期内的告警事件二次计入。
         broadcastWithoutMetrics(packet);
         return;
@@ -251,6 +273,7 @@ void EvidenceRecorderNode::onEncoded(
             LOG_WARN_FMT("[EvidenceRecorder] snapshot skipped: {}", serr);
         }
         pending_snapshot_path_.clear();
+        flushPendingAlert();
     }
 
     if (!recording_.load() || !muxer_) return;
@@ -337,6 +360,7 @@ void EvidenceRecorderNode::onAlert(
             }
             pending_snapshot_path_ = spath.string();
             snapshot_pending_ = snapshot_delay_frames_ + 1;
+            alert_pending_ = true;
         }
         // Append alert records for each triggered event
         const std::string pid = pipelineId();

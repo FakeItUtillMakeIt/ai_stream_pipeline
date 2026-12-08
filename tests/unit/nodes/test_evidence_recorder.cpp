@@ -13,6 +13,7 @@
 #include <chrono>
 #include <regex>
 #include <thread>
+#include <vector>
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -33,6 +34,19 @@ public:
         if (packet && packet->type == core::PacketType::ENCODED_FRAME) {
             encoded_count_++;
         }
+        if (packet && packet->type == core::PacketType::META_DATA) {
+            meta_count_++;
+            bool has_snap = false;
+            auto infer = std::dynamic_pointer_cast<core::InferenceResultPacket>(packet);
+            if (infer) {
+                for (const auto& r : infer->alert_result)
+                    for (const auto& e : r.alert_events)
+                        if (e.extra_data.is_object() &&
+                            !e.extra_data.value("snapshot_path", std::string()).empty())
+                            has_snap = true;
+            }
+            meta_has_snap_.push_back(has_snap);
+        }
         if (packet && packet->type == core::PacketType::STREAM_END) {
             ended_ = true;
         }
@@ -43,16 +57,31 @@ public:
         return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
                             [this] { return ended_; });
     }
+    bool waitForMeta(int count = 1, int timeout_ms = 5000) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                            [this, count] { return meta_count_ >= count; });
+    }
     bool waitForEncoded(int count, int timeout_ms = 5000) {
         std::unique_lock<std::mutex> lock(mutex_);
         return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
                             [this, count] { return encoded_count_ >= count; });
+    }
+    size_t metaCount() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return meta_has_snap_.size();
+    }
+    bool firstMetaHasSnapshot() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return !meta_has_snap_.empty() && meta_has_snap_.front();
     }
 private:
     std::mutex mutex_;
     std::condition_variable cv_;
     bool ended_ = false;
     int encoded_count_ = 0;
+    int meta_count_ = 0;
+    std::vector<bool> meta_has_snap_;
 };
 
 int countMp4(const std::filesystem::path& dir) {
@@ -932,5 +961,75 @@ TEST(EvidenceRecorder, FtpUnreachableIsolatedFromRecording) {
     EXPECT_GT(rec->ftpFailedCount(), 0u);   // 上传确实发生且失败（不可达）
     EXPECT_GE(countMp4(dir), 1);            // 本地证据保留
     rec->stop(); collect->stop();
+    std::filesystem::remove_all(dir);
+}
+
+// 告警包广播必须等快照落盘（VLM 收到包时立刻读图，延迟广播避免
+// image_unreadable → HOLD）。
+TEST(EvidenceRecorder, AlertBroadcastWaitsForSnapshot) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_snap_order";
+    std::filesystem::remove_all(dir);
+    core::AlertStore::instance().init((dir / "state").string());
+    auto packets = ::makeTestEncodedPackets((dir / "src.flv").string(), 80);
+    ASSERT_FALSE(packets.empty());
+
+    nlohmann::json extra = {{"snapshot", {{"enabled", true}, {"output_dir", (dir / "snaps").string()}}}};
+    auto rec = makeRecorder(dir, 0.5, 0, 1, extra);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(makeTestAlert(3000));
+    pushUntil(rec, packets, i, 4500);
+
+    ASSERT_TRUE(collect->waitForMeta(1));
+    // 收到告警包的当刻，快照文件必须已经存在
+    EXPECT_GE(countJpg(dir / "snaps"), 1) << "告警包在快照落盘前就被广播了";
+
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    rec->stop();
+    collect->stop();
+    std::filesystem::remove_all(dir);
+}
+
+// AlertNode 会在 inference_skipped / stale 帧回放上一帧的告警结果（无
+// snapshot_path）。快照模式下这些回放包不能先于触发包下发，否则 VLM 先看到
+// no_snapshot 并进入 cooldown，真正的触发包被吞掉。
+TEST(EvidenceRecorder, ReplayDoesNotOvertakeSnapshotAlert) {
+    auto dir = std::filesystem::temp_directory_path() / "evid_rec_replay_order";
+    std::filesystem::remove_all(dir);
+    core::AlertStore::instance().init((dir / "state").string());
+    auto packets = ::makeTestEncodedPackets((dir / "src.flv").string(), 80);
+    ASSERT_FALSE(packets.empty());
+
+    nlohmann::json extra = {{"snapshot", {{"enabled", true}, {"output_dir", (dir / "snaps").string()}}}};
+    auto rec = makeRecorder(dir, 0.5, 0, 1, extra);
+    ASSERT_NE(rec, nullptr);
+    auto collect = std::make_shared<CollectNode>();
+    rec->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    ASSERT_TRUE(rec->start());
+
+    size_t i = 0;
+    pushUntil(rec, packets, i, 3000);
+    rec->pushData(makeTestAlert(3000));   // 触发：挂起，等快照
+    rec->pushData(makeTestAlert(3000));   // 同事件回放：无 snapshot_path
+    pushUntil(rec, packets, i, 4500);     // 快照落盘 → 触发包才广播
+
+    ASSERT_TRUE(collect->waitForMeta(1));
+    EXPECT_TRUE(collect->firstMetaHasSnapshot()) << "无 snapshot_path 的回放包抢在触发包之前下发";
+    EXPECT_GE(countJpg(dir / "snaps"), 1);
+
+    pushStreamEnd(rec);
+    ASSERT_TRUE(collect->waitForEnd());
+    EXPECT_EQ(collect->metaCount(), 1u) << "快照模式下仍转发了无快照的回放包";
+
+    rec->stop();
+    collect->stop();
     std::filesystem::remove_all(dir);
 }
