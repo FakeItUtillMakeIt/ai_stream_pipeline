@@ -42,6 +42,23 @@ async def test_get_json_returns_object_and_sends_auth_and_query_params() -> None
     assert seen["params"] == {"id": "p1", "verbose": "1"}
 
 
+async def test_empty_token_omits_authorization_for_anonymous_probe() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["authorization"] = request.headers.get("Authorization")
+        return httpx.Response(200, json={"status": "healthy"})
+
+    client = client_with(handler)
+
+    body = await client.get_json("/health", "")
+
+    assert body == {"status": "healthy"}
+    # httpx rejects "Bearer " (empty credential) as an illegal header, which
+    # used to make /agent/health report the backend as unreachable.
+    assert seen["authorization"] is None
+
+
 async def test_get_json_skips_none_query_params() -> None:
     seen: dict = {}
 

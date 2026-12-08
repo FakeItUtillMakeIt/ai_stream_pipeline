@@ -141,7 +141,9 @@ class BackendClient:
         query = None
         if params is not None:
             query = {key: value for key, value in params.items() if value is not None}
-        headers = {"Authorization": f"Bearer {token}"}
+        headers: dict[str, str] = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
 
         try:
             async with httpx.AsyncClient(
