@@ -9,7 +9,7 @@ the loop only ever sees the specs for the current role.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..auth import Role
@@ -71,7 +71,9 @@ class ToolContext:
 
     The bearer token is forwarded to the backend; it is never logged or
     persisted in the session. ``actions`` stays a forward reference to avoid an
-    import cycle with ``agent.actions`` (Task 14).
+    import cycle with ``agent.actions`` (Task 14). ``turn_flags`` is created
+    fresh for every ``AgentLoop.run`` call, so tools can enforce once-per-turn
+    limits (for example ``selfcheck_pipeline``).
     """
 
     session: Session
@@ -80,6 +82,7 @@ class ToolContext:
     backend: BackendClient
     config: AgentConfig
     actions: "ActionStore | None" = None
+    turn_flags: dict[str, Any] = field(default_factory=dict)
 
 
 class ToolError(Exception):

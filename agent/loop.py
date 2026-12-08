@@ -108,6 +108,8 @@ class AgentLoop:
             {"role": "system", "content": system_prompt},
             *self._recent_history(session.messages),
         ]
+        # A fresh context is built for every AgentLoop.run call, so
+        # ctx.turn_flags is a once-per-chat-turn limit shared by all calls.
         tool_ctx = ToolContext(
             session=session,
             role=role,
