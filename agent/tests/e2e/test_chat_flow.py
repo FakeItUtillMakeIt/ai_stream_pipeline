@@ -399,7 +399,10 @@ def test_stop_pipeline_is_pending_then_confirmed_exactly_once(
     assert tool_lines[0]["token_hash"] == hash_token(TOKEN_DEV)
     assert len(confirm_lines) >= 1
     assert confirm_lines[0]["confirmed"] is True
-    assert confirm_lines[0]["status"] == "ok"
+    assert confirm_lines[0]["status"] == "intent"
+    final = [line for line in confirm_lines if line["status"] == "ok"]
+    assert len(final) == 2  # first confirm + idempotent repeat
+    assert final[0]["confirmed"] is True
     assert confirm_lines[0]["action_id"] == action["action_id"]
 
     raw_audit = "\n".join(

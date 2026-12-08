@@ -269,11 +269,16 @@ class ActionStore:
         role: Role,
         backend: Any,
         token: str,
+        on_execute: Callable[[PendingAction], bool] | None = None,
     ) -> PendingAction:
         """Validate and execute one pending action exactly once.
 
-        Repeated confirmation returns the original result while the action is
-        retained, without calling the backend again.
+        ``on_execute`` runs after all binding/expiry checks but before the
+        backend write; it is the caller's pre-execution audit-intent hook. A
+        false return (or an exception) fails closed: the action returns to
+        ``pending`` and no write is attempted. Repeated confirmation returns
+        the original result while the action is retained, without calling the
+        backend again.
         """
 
         now = self._clock()
@@ -303,6 +308,24 @@ class ActionStore:
                     action,
                 )
             action.status = "executing"
+
+        if on_execute is not None:
+            try:
+                intent_ok = bool(on_execute(action))
+            except Exception:
+                intent_ok = False
+            if not intent_ok:
+                # The write must never be attempted without a durable
+                # pre-execution audit record.
+                with self._lock:
+                    action.status = "pending"
+                    action.result = None
+                raise ActionError(
+                    "audit_failed",
+                    "审计记录失败，操作未执行，请修复审计目录后重试",
+                    503,
+                    action,
+                )
 
         try:
             status, result = await self._execute(action, backend, token)
@@ -523,13 +546,15 @@ def _audit_confirm(
     status: str,
     latency_ms: int = 0,
     result_summary: str = "",
-) -> None:
+) -> bool:
+    """Write one confirm audit line; return whether it was persisted."""
+
     audit = getattr(state, "audit", None)
     log = getattr(audit, "log", None)
     if not callable(log):
-        return
+        return False
     try:
-        log(
+        line = log(
             request_id=request_id,
             session_id=session_id,
             role=role,
@@ -544,7 +569,8 @@ def _audit_confirm(
         )
     except Exception:
         # Auditing must never turn a safe rejection into a crash.
-        pass
+        return False
+    return line is not None
 
 
 def _action_card(action: PendingAction) -> dict[str, Any]:
@@ -604,6 +630,24 @@ async def confirm(request: Request, payload: ConfirmRequest):
 
     action = actions.get(payload.action_id)
     started = time.monotonic()
+
+    def _audit_intent(pending: PendingAction) -> bool:
+        """Persist the pre-execution record; failure blocks the backend write."""
+
+        return _audit_confirm(
+            state,
+            request_id=request_id,
+            session_id=payload.session_id,
+            role=role,
+            token_hash=token_hash,
+            action=pending,
+            action_id=pending.action_id,
+            confirmed=True,
+            status="intent",
+            latency_ms=0,
+            result_summary="pre_execution",
+        )
+
     try:
         if payload.approve:
             action = await actions.confirm(
@@ -613,6 +657,7 @@ async def confirm(request: Request, payload: ConfirmRequest):
                 role=role,
                 backend=state.backend,
                 token=token,
+                on_execute=_audit_intent,
             )
         else:
             action = actions.cancel(

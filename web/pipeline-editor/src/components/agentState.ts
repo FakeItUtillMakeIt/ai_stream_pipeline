@@ -197,6 +197,8 @@ const ERROR_TEXT: Record<string, string> = {
   concurrency_limited: '助手正忙，请稍后重试',
   request_timeout: '助手响应超时，请稍后重试',
   model_error: '模型服务暂时不可用，请稍后重试',
+  tool_calling_unsupported: '当前模型不支持工具调用，无法使用 AI 助手',
+  audit_failed: '审计记录失败，操作未执行，请检查审计目录后重试',
   action_expired: '操作已过期，请重新发起',
   action_cancelled: '操作已取消，请重新发起',
   action_forbidden: '没有权限执行该操作',

@@ -121,6 +121,58 @@ class FakeRegistry:
         return result
 
 
+async def test_degraded_tool_caveat_is_appended_to_the_final_reply() -> None:
+    def degraded(args: dict, ctx: ToolContext) -> ToolResult:
+        return ToolResult(
+            data={
+                "models_endpoint_unavailable": True,
+                "reply_caveat": "模型目录接口不可用，算法/规则可用性未知。",
+            }
+        )
+
+    llm = FakeLLM(
+        [
+            AssistantTurn(
+                content=None,
+                tool_calls=[
+                    ToolCall(
+                        id="call_1", name="read_degraded", arguments="{}"
+                    )
+                ],
+            ),
+            AssistantTurn(content="所有算法都可用。", tool_calls=[]),
+        ]
+    )
+    registry = FakeRegistry({"read_degraded": degraded}, names=("read_degraded",))
+    loop = AgentLoop(llm, registry, make_config())
+
+    result = await loop.run(make_session(), "算法可用吗", {"view": "impl"}, TOKEN)
+
+    assert result.reply.startswith("所有算法都可用。")
+    assert result.reply.endswith("模型目录接口不可用，算法/规则可用性未知。")
+
+    # A caveat already present in the model text is not duplicated.
+    llm = FakeLLM(
+        [
+            AssistantTurn(
+                content=None,
+                tool_calls=[
+                    ToolCall(
+                        id="call_1", name="read_degraded", arguments="{}"
+                    )
+                ],
+            ),
+            AssistantTurn(
+                content="模型目录接口不可用，算法/规则可用性未知。",
+                tool_calls=[],
+            ),
+        ]
+    )
+    loop = AgentLoop(llm, registry, make_config())
+    result = await loop.run(make_session(), "算法可用吗", {"view": "impl"}, TOKEN)
+    assert result.reply.count("模型目录接口不可用") == 1
+
+
 async def test_tool_call_then_final_reply_executes_once_and_traces() -> None:
     captured: dict = {}
 

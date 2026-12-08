@@ -148,6 +148,7 @@ class AgentLoop:
         tool_calls_used = 0
         model_turns = 0
         failures: dict[str, int] = {}
+        caveats: list[str] = []
         reply = ""
 
         while True:
@@ -201,6 +202,7 @@ class AgentLoop:
 
             if not turn.tool_calls:
                 reply = (turn.content or "").strip() or EMPTY_REPLY
+                reply = self._append_caveats(reply, caveats)
                 assistant_message["content"] = reply
                 messages.append(assistant_message)
                 session.messages.append(assistant_message)
@@ -248,6 +250,14 @@ class AgentLoop:
                 safe_data = (
                     redact_obj(result.data) if result is not None else {}
                 )
+                if isinstance(safe_data, dict):
+                    caveat = safe_data.get("reply_caveat")
+                    if (
+                        isinstance(caveat, str)
+                        and caveat.strip()
+                        and caveat.strip() not in caveats
+                    ):
+                        caveats.append(caveat.strip())
                 # A tool can report a business-level rejection/no-op without
                 # raising. Auditors must not see that as a successful call, so
                 # trace/audit use the explicit data error while retry accounting
@@ -373,12 +383,14 @@ class AgentLoop:
                     )
 
             if stop:
+                reply = self._append_caveats(reply, caveats)
                 self._persist_final(session, reply)
                 return ChatResult(reply=reply, cards=cards, trace=trace, usage=usage)
 
-        self._persist_final(session, reply or EMPTY_REPLY)
+        reply = self._append_caveats(reply or EMPTY_REPLY, caveats)
+        self._persist_final(session, reply)
         return ChatResult(
-            reply=reply or EMPTY_REPLY,
+            reply=reply,
             cards=cards,
             trace=trace,
             usage=usage,
@@ -578,6 +590,16 @@ class AgentLoop:
             )
         except Exception:
             pass
+
+    @staticmethod
+    def _append_caveats(reply: str, caveats: list[str]) -> str:
+        """Append tool-supplied degradation notes the model must not omit."""
+
+        text = reply.strip() or EMPTY_REPLY
+        for caveat in caveats:
+            if caveat not in text:
+                text = f"{text}\n\n{caveat}"
+        return text
 
     @staticmethod
     def _persist_final(session: Session, reply: str) -> None:

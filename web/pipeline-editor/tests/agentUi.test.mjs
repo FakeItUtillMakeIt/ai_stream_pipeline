@@ -110,6 +110,14 @@ assert.ok(cards.includes('safeHref'), '卡片链接必须经过 safeHref');
 assert.ok(cards.includes('reportMarkdown'), '报告卡必须提供 Markdown 导出');
 assert.ok(cards.includes('reportCsv'), '报告卡必须提供 CSV 导出');
 assert.ok(cards.includes('Blob'), '报告导出必须在前端生成');
+assert.ok(cards.includes('as_of'), '报告卡必须展示数据截止时间');
+assert.ok(cards.includes('部分数据'), '报告卡必须把 truncated 标为部分数据');
+assert.ok(cards.includes('200k'), '报告卡必须说明部分数据的 200k 上限');
+assert.ok(cards.includes('evidence_expired'), '报告卡必须展示证据过期状态');
+assert.ok(cards.includes('evidence_expired_reason'), '报告卡必须展示证据过期原因');
+assert.ok(cards.includes('evidence'), '报告卡必须展示证据摘要');
+assert.ok(cards.includes('models_endpoint_unavailable'), '算法卡必须展示模型目录降级');
+assert.ok(cards.includes('tab=evidence'), '证据行必须链接到预览证据页');
 assert.ok(!cards.includes('dangerouslySetInnerHTML'));
 
 // 未知类型必须有安全兜底
@@ -300,11 +308,27 @@ const report = {
   group_by: 'type',
   from_ms: 1_700_000_000_000,
   to_ms: 1_700_086_400_000,
+  as_of: '2026-12-08T12:00:00+08:00',
+  as_of_ms: 1_700_010_000_000,
   total: 3,
   by_status: { new: 2, resolve: 1 },
   by_type: { person_intrusion: 3 },
   by_pipeline: { p1: 3 },
   by_day: [{ date: '2026-12-08', total: 3 }],
+  truncated: true,
+  evidence_expired: true,
+  evidence_expired_reason: 'range_exceeds_retention',
+  evidence: {
+    retention_hours: 24,
+    expired: true,
+    expired_count: 2,
+    missing: false,
+    returned: 4,
+    retained_count: 2,
+    total: 4,
+    has_more: false,
+  },
+  top_evidence: [{ pipeline: 'p 1', dir: 0, name: 'new.jpg' }],
   warnings: [],
 };
 const markdown = cardsMod.reportMarkdown(report);
@@ -312,6 +336,10 @@ assert.ok(markdown.startsWith('# 告警统计报告'));
 assert.ok(markdown.includes('- 总计：3'));
 assert.ok(markdown.includes('| new | 2 |'));
 assert.ok(markdown.includes('| person\\_intrusion | 3 |'));
+assert.ok(markdown.includes('- 数据截止：2026-12-08T12:00:00'));
+assert.ok(markdown.includes('- 部分数据：统计超过 200k 条上限'));
+assert.ok(markdown.includes('- 证据已过期：查询范围超出证据保留期'));
+assert.ok(markdown.includes('- 证据摘要：保留 24 小时，已过期 2'));
 assert.ok(!markdown.includes('<script'));
 
 const csvRaw = cardsMod.reportCsv(report);
@@ -324,6 +352,12 @@ assert.ok(csvLines.includes('"状态","new","2"'));
 assert.ok(csvLines.includes('"类型","person_intrusion","3"'));
 assert.ok(csvLines.includes('"管线","p1","3"'));
 assert.ok(csvLines.includes('"日期","2026-12-08","3"'));
+assert.ok(csvLines.includes('"数据截止","as_of","2026-12-08T12:00:00+08:00"'));
+assert.ok(csvLines.includes('"数据质量","truncated","是"'));
+assert.ok(csvLines.includes('"数据质量","truncated_note","部分数据（超过 200k 条上限）"'));
+assert.ok(csvLines.includes('"证据","evidence_expired","是"'));
+assert.ok(csvLines.includes('"证据","evidence_expired_reason","查询范围超出证据保留期"'));
+assert.ok(csvLines.includes('"证据摘要","retention_hours","24"'));
 
 // CSV 公式注入：= + - @ 开头加单引号；Markdown 名称转义 | 与 Markdown 语法。
 const hardening = {
@@ -365,6 +399,7 @@ const rendered = renderToStaticMarkup(
       { type: 'evidence', data: { files: [{ pipeline: 'p1', dir: 1, name: 'a.jpg' }] } },
       { type: 'logs', data: { lines: ['line'] } },
       { type: 'algorithms', data: { summary: { rule_count: 1 }, models: [] } },
+      { type: 'algorithms', data: { summary: { rule_count: 1 }, models: [], models_endpoint_unavailable: true, degraded: true } },
       { type: 'templates', data: { total: 0, templates: [] } },
       { type: 'report', data: report },
       { type: 'confirm', title: '确认', data: { action_id: 'a1', tool: 'stop_pipeline', target: 'p1', title: '停止 p1', detail: 'd', expires_at: now + 60_000 } },
@@ -385,6 +420,19 @@ assert.ok(rendered.includes('未来卡片'), '未知类型必须有安全兜底�
 assert.ok(rendered.includes('answer'), '未知对象必须以 key/value 呈现');
 assert.ok(!rendered.includes('javascript:'), '危险卡片链接不得进入 DOM');
 assert.ok(rendered.includes('href="#/impl"'), '安全卡片链接应保留');
+assert.ok(rendered.includes('数据截止'), '报告卡必须渲染数据截止时间');
+assert.ok(rendered.includes('部分数据：统计超过 200k 条上限'), '报告卡必须渲染部分数据提示');
+assert.ok(rendered.includes('证据已过期：查询范围超出证据保留期'), '报告卡必须渲染证据过期原因');
+assert.ok(rendered.includes('证据摘要'), '报告卡必须渲染证据摘要');
+assert.ok(rendered.includes('模型目录接口不可用'), '算法卡必须渲染模型目录降级提示');
+assert.ok(
+  rendered.includes('href="#/preview?id=p%201&amp;tab=evidence"'),
+  '证据行必须链接到编码后的预览证据页',
+);
+assert.ok(
+  !rendered.includes('href="javascript:'),
+  '证据链接同样必须经过 safeHref',
+);
 assert.ok(!rendered.includes('<script>alert(1)</script>'), '卡片文本不得变成 HTML');
 
 console.log('agentUi tests passed');

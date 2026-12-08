@@ -18,6 +18,7 @@
 #include <sstream>
 #include <deque>
 #include <iterator>
+#include <regex>
 #include <cerrno>
 #include <sys/socket.h>
 #include <netdb.h>
@@ -80,6 +81,24 @@ bool containsWordToken(const std::string& text, const std::string& token) {
         pos = end;
     }
     return false;
+}
+
+// 实施角色返回日志前的通用脱敏：凭据形状（Bearer/sk-/password=/URL userinfo）。
+// 研发角色保持原始日志，便于排障。
+std::string redactLogCredentials(const std::string& text) {
+    static const std::regex bearer(
+        R"((Bearer\s+)[A-Za-z0-9._~+/=-]+)", std::regex::icase);
+    static const std::regex api_key(
+        R"(\bsk-[A-Za-z0-9_-]{8,})", std::regex::icase);
+    static const std::regex password(
+        R"((password|passwd|pwd)(\s*=\s*)[^\s&]+)", std::regex::icase);
+    static const std::regex userinfo(
+        R"(([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@)", std::regex::icase);
+    std::string out = std::regex_replace(text, bearer, "$1[redacted]");
+    out = std::regex_replace(out, api_key, "[redacted]");
+    out = std::regex_replace(out, password, "$1$2[redacted]");
+    out = std::regex_replace(out, userinfo, "$1[redacted]@");
+    return out;
 }
 } // namespace
 
@@ -791,6 +810,17 @@ std::string ApiServer::roleOf(const httplib::Request& req) const {
     if (!api_token_.empty() && auth == ("Bearer " + api_token_)) return "dev";
     if (!impl_token_.empty() && auth == ("Bearer " + impl_token_)) return "impl";
     return "anon";
+}
+
+bool ApiServer::isKnownPipeline(const std::string& pipeline_id) {
+    if (pipeline_id.empty()) return false;
+    if (async_mode_) {
+        if (!manager_) return false;
+        const auto ids = manager_->getAllPipelineIds();
+        return std::find(ids.begin(), ids.end(), pipeline_id) != ids.end();
+    }
+    std::lock_guard<std::mutex> lock(pipelines_mutex_);
+    return pipelines_.find(pipeline_id) != pipelines_.end();
 }
 
 void ApiServer::handleWhoami(const httplib::Request& req, httplib::Response& res) {
@@ -1669,15 +1699,22 @@ void ApiServer::handlePipelineStatusAsync(const httplib::Request& req, httplib::
 
 void ApiServer::handleLogs(const httplib::Request& req, httplib::Response& res) {
     const std::string role = roleOf(req);
+    const std::string pipeline = req.has_param("pipeline") ? req.get_param_value("pipeline") : std::string();
     if (role != "dev") {
-        if (role != "impl" || req.get_param_value("pipeline").empty()) {
+        if (role != "impl" || pipeline.empty()) {
             res.status = 403;
             res.set_content(R"({"error":"需要研发权限，或实施角色必须指定 pipeline"})", "application/json");
             return;
         }
+        // impl 只能查询当前运行时确实存在的管线；未知/保留 token（info、http、
+        // node 等）不会进入后面的日志扫描。
+        if (!isKnownPipeline(pipeline)) {
+            res.status = 403;
+            res.set_content(R"({"error":"未知管线，或该管线不在运行实例中"})", "application/json");
+            return;
+        }
     }
 
-    const std::string pipeline = req.has_param("pipeline") ? req.get_param_value("pipeline") : std::string();
     const std::string levels = req.has_param("levels") ? req.get_param_value("levels")
                                                        : std::string("info,warn,error");
     // 增量拉取：只返回 ts >= since 的行（ts 格式固定，可按字符串比较）
@@ -1809,12 +1846,17 @@ void ApiServer::handleLogs(const httplib::Request& req, httplib::Response& res) 
         }
 
         if (!pipeline.empty()) {
-            if (!ctx_pipeline.empty()) {
+            if (role == "impl") {
+                // 实施角色只接受精确 MDC 标签；旧日志/无标签行可能含全局
+                // 系统内容，不能退回整行子串（[info]/[node=http] 会误命中）。
+                if (ctx_pipeline != pipeline) continue;
+            } else if (!ctx_pipeline.empty()) {
                 if (ctx_pipeline != pipeline) continue;     // 精确匹配
             } else if (!containsWordToken(line, pipeline)) {
                 continue;                                    // 兼容无标签的旧日志（按 token 边界）
             }
         }
+        if (role == "impl") msg = redactLogCredentials(msg);
         if (msg.size() > 4000) msg.resize(4000);  // 防止单行过大
 
         json e;

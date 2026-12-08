@@ -399,23 +399,43 @@ def test_create_app_injects_fake_dependencies_and_keeps_config_overrides() -> No
 # --------------------------------------------------------------------------- #
 
 
-def test_missing_token_is_401_without_calling_whoami() -> None:
+def test_no_auth_deployment_accepts_anonymous_dev() -> None:
+    llm = FakeLLM([text_turn("匿名可用")])
+    app, backend, _ = make_app(llm=llm, backend=FakeBackend({"": "dev"}))
+
+    with TestClient(app) as client:
+        missing = chat(client, token=None)
+        empty_bearer = chat(
+            client, token=None, headers={"Authorization": "Bearer "}
+        )
+
+    assert missing.status_code == 200
+    assert missing.json()["reply"] == "匿名可用"
+    assert empty_bearer.status_code == 200
+    # The successful anonymous role is cached for 60s, so one whoami call
+    # serves both requests; both were anonymous (empty token).
+    assert [call["path"] for call in backend.calls] == [WHOAMI_PATH]
+    assert backend.calls[0]["token"] == ""
+
+
+def test_auth_enabled_deployment_rejects_anonymous_whoami_as_anon() -> None:
     llm = FakeLLM([text_turn("不应调用")])
-    app, backend, _ = make_app(llm=llm)
+    app, backend, _ = make_app(
+        llm=llm, backend=FakeBackend({"": "anon"})
+    )
 
     with TestClient(app) as client:
         response = chat(client, token=None)
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthorized"
-    assert set(response.json()) == {"error"}
-    assert backend.calls == []
+    assert [call["path"] for call in backend.calls] == [WHOAMI_PATH]
     assert llm.calls == []
 
 
 @pytest.mark.parametrize(
     "authorization",
-    ["Token abc", "Basic dXNlcjpwYXNz", "Bearer", "Bearer "],
+    ["Token abc", "Basic dXNlcjpwYXNz"],
 )
 def test_malformed_authorization_header_is_401(authorization: str) -> None:
     app, _, llm = make_app()
@@ -479,6 +499,19 @@ def test_disabled_agent_returns_403_agent_disabled() -> None:
 
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "agent_disabled"
+    assert llm.calls == []
+
+
+def test_chat_fails_closed_when_tool_calling_probe_is_false() -> None:
+    llm = FakeLLM([text_turn("不应调用")], probe=False)
+    app, _, _ = make_app(llm=llm)
+
+    with TestClient(app) as client:
+        response = chat(client)
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "tool_calling_unsupported"
+    assert set(response.json()) == {"error"}
     assert llm.calls == []
 
 

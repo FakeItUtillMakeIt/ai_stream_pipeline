@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import fields, replace
@@ -31,6 +32,9 @@ from .tools.base import ToolRegistry
 
 BACKEND_HEALTH_TIMEOUT_S = 2.0
 PROBE_TIMEOUT_S = 10.0
+#: Health retries a non-true startup probe after this many seconds. A successful
+#: probe stays cached for the process lifetime.
+TOOL_PROBE_RETRY_S = 30.0
 
 
 def _llm_status(config: AgentConfig) -> str:
@@ -85,6 +89,41 @@ async def _probe_tool_calling(llm_factory: Callable[[], Any]) -> bool:
         )
     except Exception:
         return False
+
+
+async def _tool_calling_status(
+    app: FastAPI, llm_factory: Callable[[], Any], config: AgentConfig
+) -> bool | None:
+    """Return the cached probe; retry non-true values on health, rate-limited.
+
+    A startup probe can fail because the gateway is briefly unavailable, so a
+    false/None result is retried by health at most once per
+    :data:`TOOL_PROBE_RETRY_S`. A true result is authoritative and cached
+    forever. The lock makes the retry single-flight across concurrent health
+    requests; a request that loses the race serves the cached value.
+    """
+
+    if not config.llm_configured:
+        return None
+    state = app.state
+    if state.tool_calling is True:
+        return True
+
+    now = time.monotonic()
+    if now - state.tool_probe_at < TOOL_PROBE_RETRY_S:
+        return state.tool_calling
+    if state.tool_probe_lock.locked():
+        return state.tool_calling
+
+    async with state.tool_probe_lock:
+        if state.tool_calling is True:
+            return True
+        now = time.monotonic()
+        if now - state.tool_probe_at < TOOL_PROBE_RETRY_S:
+            return state.tool_calling
+        state.tool_probe_at = now
+        state.tool_calling = await _probe_tool_calling(llm_factory)
+        return state.tool_calling
 
 
 def create_app(
@@ -160,8 +199,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         # Probe only when a model is configured; a failed probe is health data,
-        # never a startup failure.
+        # never a startup failure. Health retries a non-true result later.
         if config.llm_configured:
+            app.state.tool_probe_at = time.monotonic()
             app.state.tool_calling = await _probe_tool_calling(llm_factory)
         yield
 
@@ -181,6 +221,8 @@ def create_app(
     app.state.concurrency = concurrency
     app.state.session_locks = SessionLocks()
     app.state.tool_calling = None
+    app.state.tool_probe_at = 0.0
+    app.state.tool_probe_lock = asyncio.Lock()
 
     @app.exception_handler(RequestValidationError)
     async def _invalid_request(
@@ -198,7 +240,9 @@ def create_app(
             "backend": await _backend_status(backend),
             "llm": _llm_status(config),
             "model": config.llm_model,
-            "tool_calling": app.state.tool_calling,
+            "tool_calling": await _tool_calling_status(
+                app, llm_factory, config
+            ),
         }
 
     app.include_router(chat_router)

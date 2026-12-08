@@ -179,6 +179,12 @@ request history_stats_bad_range 400 "$TMP/history_bad.json" \
   "$API/api/v1/alerts/history/stats?to=${TO_MS}"
 
 # ------------------------------------------------------- impl-scoped log reads
+# impl 现在只允许已知运行时管线；建一个空图管线作为已知 id（不启动，不加载模型）。
+request pipeline_build 200 "$TMP/build.json" -X POST \
+  -H "Authorization: Bearer $DEV_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"id":"p1","graph":{"nodes":[],"edges":[]}}' \
+  "$API/api/v1/pipeline/build"
 LOG_FILE=
 for _ in $(seq 1 50); do
   LOG_FILE=$(find "$TMP/api-cwd/logs" -maxdepth 1 -type f -name '*.log' 2>/dev/null | head -1)
@@ -191,15 +197,36 @@ if [ -z "$LOG_FILE" ]; then
 else
   printf '%s\n' \
     '[2026-12-09 10:00:00.000] [info] [api_server.cpp:1900] [pipeline=p1][node=http] smoke impl log line' \
+    '[2026-12-09 10:00:00.001] [info] [api_server.cpp:1901] smoke global line without pipeline' \
+    '[2026-12-09 10:00:00.002] [info] [api_server.cpp:1902] [pipeline=p1][node=http] Authorization: Bearer smoke-secret password=hunter2' \
     >>"$LOG_FILE"
   request logs_impl 200 "$TMP/logs_impl.json" \
     -H "Authorization: Bearer $IMPL_TOKEN" \
     "$API/api/v1/logs?pipeline=p1&limit=50"
   assert_body logs_impl_pipeline "$TMP/logs_impl.json" '"pipeline":"p1"'
   assert_body logs_impl_line "$TMP/logs_impl.json" 'smoke impl log line'
+  if grep -qF 'smoke global line without pipeline' "$TMP/logs_impl.json"; then
+    echo "FAIL logs_impl_global_leak: impl response contains an untagged global line"
+    FAIL=1
+  else
+    echo "ok logs_impl_global_leak"
+  fi
+  assert_body logs_impl_redacted "$TMP/logs_impl.json" '[redacted]'
+  if grep -qF 'smoke-secret' "$TMP/logs_impl.json"; then
+    echo "FAIL logs_impl_redaction: impl response leaked a bearer token"
+    FAIL=1
+  else
+    echo "ok logs_impl_redaction"
+  fi
   request logs_impl_no_pipeline 403 "$TMP/logs_impl_forbidden.json" \
     -H "Authorization: Bearer $IMPL_TOKEN" \
     "$API/api/v1/logs"
+  request logs_impl_reserved_info 403 "$TMP/logs_impl_info.json" \
+    -H "Authorization: Bearer $IMPL_TOKEN" \
+    "$API/api/v1/logs?pipeline=info&limit=5"
+  request logs_impl_reserved_http 403 "$TMP/logs_impl_http.json" \
+    -H "Authorization: Bearer $IMPL_TOKEN" \
+    "$API/api/v1/logs?pipeline=http&limit=5"
   request logs_dev_global 200 "$TMP/logs_dev.json" \
     -H "Authorization: Bearer $DEV_TOKEN" \
     "$API/api/v1/logs?limit=10"

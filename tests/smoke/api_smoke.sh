@@ -24,7 +24,16 @@ chk history_stats_bad 400 '/api/v1/alerts/history/stats?from=100&to=1'
 chk history_stats_range_bad 400 '/api/v1/alerts/history/stats?from=1&to=2678400002'
 chk history_stats_range_31d 200 '/api/v1/alerts/history/stats?from=1&to=2678400001'
 chk logs_dev_global 200 '/api/v1/logs?limit=1'
-chk logs_impl_pipeline 200 '/api/v1/logs?pipeline=media_ai_demo&limit=1' -T shishi
+# 实施角色只能查询已知运行时管线；动态选一个真实 pipeline，没有则跳过 200 用例。
+PIPE_ID=$(curl -s -m 5 -H "$H" "$B/api/v1/pipeline/list" 2>/dev/null \
+  | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4)
+if [ -n "$PIPE_ID" ]; then
+  chk logs_impl_pipeline 200 "/api/v1/logs?pipeline=$PIPE_ID&limit=1" -T shishi
+else
+  echo "skip logs_impl_pipeline: no runtime pipeline registered"
+fi
 chk logs_impl_empty_pipeline 403 '/api/v1/logs?pipeline=&limit=1' -T shishi
 chk logs_impl_global 403 '/api/v1/logs?limit=1' -T shishi
+chk logs_impl_reserved_info 403 '/api/v1/logs?pipeline=info&limit=5' -T shishi
+chk logs_impl_reserved_http 403 '/api/v1/logs?pipeline=http&limit=5' -T shishi
 exit $fail

@@ -97,14 +97,21 @@ def _request_id(request: Request) -> str:
 
 
 def _bearer_token(request: Request) -> str | None:
+    """Return the bearer token, ``""`` for anonymous, ``None`` if malformed.
+
+    A deployment without C++ tokens configured treats an empty/absent bearer as
+    anonymous and ``/api/v1/whoami`` returns ``dev``; auth-enabled deployments
+    return ``anon`` for the same request, so role resolution still fails closed.
+    Only a non-Bearer ``Authorization`` header is rejected before ``whoami``.
+    """
+
     header = request.headers.get("authorization")
-    if not header:
-        return None
+    if header is None:
+        return ""
     scheme, _, token = header.partition(" ")
     if scheme.lower() != "bearer":
         return None
-    token = token.strip()
-    return token or None
+    return token.strip()
 
 
 async def _acquire_concurrency_slot(
@@ -297,6 +304,12 @@ async def chat(request: Request, payload: ChatRequest):
         )
     if not config.llm_configured:
         return error_response(503, "model_error", "AI 模型未配置，请联系管理员")
+    if getattr(state, "tool_calling", None) is False:
+        return error_response(
+            503,
+            "tool_calling_unsupported",
+            "当前模型不支持工具调用，无法使用 AI 助手",
+        )
 
     token_hash = hash_token(token)
     if payload.session_id is not None:

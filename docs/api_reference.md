@@ -611,7 +611,7 @@ video_target = min_fps
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `pipeline` | 空 | 管线 id。**`impl` 必须提供且非空，否则 403**；`dev` 可省略查全局 |
+| `pipeline` | 空 | 管线 id。**`impl` 必须提供、非空且为已知运行时管线，否则 403**；`dev` 可省略查全局 |
 | `levels` | `info,warn,error` | 逗号分隔；支持 `info/warn/error`（`warning`、`err`、`critical` 做别名） |
 | `since` | 空 | spdlog 时间戳字符串，只返回 `ts >= since` 的行 |
 | `limit` | `500` | 返回行数；`<=0` 按 500，最大 5000 |
@@ -631,12 +631,14 @@ video_target = min_fps
 }
 ```
 
-- 有 MDC `[pipeline=...][node=...]` 标签时按管线精确匹配；旧日志无标签时按 token
-  边界匹配。界面只展示 `info/warn/error`，`debug` 行会被丢弃。
+- 有 MDC `[pipeline=...][node=...]` 标签时按管线精确匹配；旧日志无标签时 `dev` 仍按
+  token 边界匹配。`impl` 只接受精确 `[pipeline=<id>]` 标签，不会用 `[info]`/`[node=http]`
+  等 spdlog 片段回退匹配，也不会返回无标签的全局行。
+- `impl` 的 `pipeline` 必须是当前运行时已知管线（`/api/v1/pipeline/list` 或异步管理器中的
+  id）；未知/保留 token（如 `info`、`http`）返回 `403`。
 - 未找到日志文件：`404 {"error":"log file not found","dir":"..."}`。
-- `impl` 的响应仍可能包含该管线的运行日志，Agent 助手会在返回模型/卡片前统一脱敏
-  （`sk-*`、Bearer、`password=`、URL userinfo 等）；直接调用本接口的客户端也应做
-  同等保护，不要把原始日志转发到不可信系统。
+- `impl` 的响应会脱敏凭据形状（`sk-*`、Bearer、`password=`、URL userinfo 等）；直接调用
+  本接口的客户端也应做同等保护，不要把原始日志转发到不可信系统。
 
 ## Agent 助手代理（`/agent/*`）
 
@@ -644,13 +646,17 @@ Agent 是与主服务同容器的 Python FastAPI 服务，生产只监听 `127.0
 浏览器**只访问 C++ 8080**，由 C++ 反向代理，不需要暴露 8090。
 
 - 代理目标：环境变量 `AI_STREAM_AGENT_URL`（如 `http://127.0.0.1:8090`）。
-  为空时所有 `/agent/*` 返回 `404 {"error":{"code":"agent_not_configured",...}}`。
+  为空时只有白名单的三个 `/agent/*` 路径返回
+  `404 {"error":{"code":"agent_not_configured",...}}`；其他 `/agent/*` 始终返回
+  `404 not_found`。
 - 白名单只有三个路径：`GET /agent/health`、`POST /agent/chat`、`POST /agent/confirm`；
   其余 `/agent/*` 一律 404。
 - `health` 匿名；启用 token 鉴权时，`chat`/`confirm` 要求 `dev` 或 `impl`，否则
-  `401 {"error":{"code":"unauthorized",...}}`。未启用鉴权时按 `dev` 处理。
-- 代理转发 `Authorization` 和 `X-Request-Id`（缺失时生成 `req_<ms>_<seq>`），
-  请求体上限 **1 MB**（超出 413），连接超时 2s、读写超时 **90s**。
+  `401 {"error":{"code":"unauthorized",...}}`。未启用鉴权时按 `dev` 处理；鉴权启用时
+  空/缺失 Bearer 在 C++ `whoami` 返回 `anon`，Agent 仍失败关闭。
+- 代理转发 `Authorization` 和 `Content-Type`，但 `X-Request-Id` 始终由代理生成并覆盖
+  （格式 `req_<ms>_<seq>`，不接受客户端传入值）；请求体上限 **1 MB**（超出 413），
+  连接超时 2s、读写超时 **90s**。
 - 上游不可达/超时：`503 {"error":{"code":"agent_unavailable",...}}`；上游返回的
   状态码、`Content-Type`、body 原样透传（包括非 2xx）。
 - 代理只透传/生成请求 ID 与业务响应，不记录请求体或 token；启动时仅记录一次上游地址。
@@ -697,8 +703,11 @@ Agent 是与主服务同容器的 Python FastAPI 服务，生产只监听 `127.0
   `{"action_id":"act_...","tool":"stop_pipeline","target":"media_ai_demo",
   "title":"停止管线 media_ai_demo","detail":"...","expires_at":1796697000000}`。
   聊天文字里的“确认/可以”不算确认。
-- 常见错误：400 `invalid_request`、401 `unauthorized`、403 `agent_disabled|invalid_session`、
-  429 `rate_limited|concurrency_limited`、503 `model_error|request_timeout`。
+- 常见错误（非穷举）：400 `invalid_request`、401 `unauthorized`、
+  403 `agent_disabled|invalid_session`、429 `rate_limited|concurrency_limited`、
+  502 `model_error`（工具循环内的意外失败）、
+  503 `model_error|tool_calling_unsupported|request_timeout`；单个工具失败通常由助手
+  在回复中解释，不改变 HTTP 状态。
 
 ### POST /agent/confirm
 
@@ -722,8 +731,11 @@ Agent 是与主服务同容器的 Python FastAPI 服务，生产只监听 `127.0
   请求级拒绝直接返回下面的 4xx/5xx，不返回结果卡。请求级错误：
   `401 unauthorized`、`403 invalid_session|action_forbidden`、`404 action_not_found`、
   `409 action_expired|action_cancelled|action_in_progress|action_already_used`、
-  `503 action_unavailable`。
-- Agent 未启用（`AGENT_ENABLED=0`）时 chat/confirm 返回 403 `agent_disabled`。
+  `503 action_unavailable|audit_failed`。`audit_failed` 表示执行前审计记录无法落盘，
+  操作不会调用任何后端写接口。
+- Agent 未启用（`AGENT_ENABLED=0`）时 chat/confirm 返回 403 `agent_disabled`；
+  若容器入口因此根本没有启动 Agent 进程，经 8080 `/agent/*` 则是 503
+  `agent_unavailable`（见 `agent/README.md`）。
 
 > 工具清单、角色矩阵、审计格式、数据出域与 mock 测试见 `agent/README.md`；
 > Docker 环境变量与持久化见 `docker/README.md`。

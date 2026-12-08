@@ -1037,6 +1037,34 @@ def test_confirm_requires_auth_and_known_session() -> None:
     assert backend.writes == []
 
 
+def test_no_auth_deployment_can_chat_and_confirm_anonymously() -> None:
+    backend = FakeBackend(pipelines={"p1": True}, roles={"": "dev"})
+    llm = FakeLLM([action_turn("request_stop_pipeline", {"pipeline_id": "p1"})])
+    app, backend, _, actions, _ = make_app(backend=backend, llm=llm)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/agent/chat",
+            json={"message": "停止 p1", "context": {"view": "impl"}},
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        pending = body["pending_action"]
+        confirmed = client.post(
+            "/agent/confirm",
+            json={
+                "session_id": body["session_id"],
+                "action_id": pending["action_id"],
+                "approve": True,
+            },
+        )
+
+    assert confirmed.status_code == 200
+    assert confirmed.json()["card"]["data"]["status"] == "ok"
+    assert actions.get(pending["action_id"]).token_hash == hash_token("")
+    assert backend.writes == [(STOP_PATH, {"id": "p1"})]
+
+
 def test_impl_role_can_request_and_confirm() -> None:
     backend = FakeBackend(pipelines={"p1": True})
     llm = FakeLLM([action_turn("request_stop_pipeline", {"pipeline_id": "p1"})])

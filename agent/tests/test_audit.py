@@ -220,6 +220,58 @@ def test_audit_failure_is_non_fatal(tmp_path: Path) -> None:
     assert logger.log(tool="list_pipelines", status="ok") is None
 
 
+def test_confirm_fails_closed_when_the_audit_intent_cannot_be_written(
+    tmp_path: Path,
+) -> None:
+    not_a_directory = tmp_path / "file"
+    not_a_directory.write_text("x", encoding="utf-8")
+    logger = AuditLogger(str(not_a_directory), clock=FakeAuditClock())
+    backend = FakeBackend()
+    llm = FakeLLM(
+        [action_turn("request_stop_pipeline", {"pipeline_id": "p1"})]
+    )
+    actions = ActionStore(clock=FakeAuditClock())
+    app = create_app(
+        make_config(),
+        backend=backend,
+        llm=llm,
+        sessions=SessionStore(ttl_s=60),
+        registry=build_registry(),
+        actions=actions,
+        audit=logger,
+    )
+
+    with TestClient(app) as client:
+        chat_response = client.post(
+            "/agent/chat",
+            json={"message": "停止 p1", "context": {"view": "impl"}},
+            headers={"Authorization": f"Bearer {TOKEN_DEV}"},
+        )
+        assert chat_response.status_code == 200, chat_response.text
+        body = chat_response.json()
+        pending = body["pending_action"]
+        assert pending is not None
+
+        response = client.post(
+            "/agent/confirm",
+            json={
+                "session_id": body["session_id"],
+                "action_id": pending["action_id"],
+                "approve": True,
+            },
+            headers={"Authorization": f"Bearer {TOKEN_DEV}"},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "audit_failed"
+    # No backend write happened, and the action can be retried once the audit
+    # volume is fixed (it returned to pending, not executing/failed).
+    assert backend.writes == []
+    stored = actions.get(pending["action_id"])
+    assert stored is not None
+    assert stored.status == "pending"
+
+
 def test_unknown_tool_name_is_bounded_and_redacted_in_audit(
     tmp_path: Path,
 ) -> None:
@@ -328,12 +380,17 @@ def test_chat_and_confirm_audit_lines_never_contain_token_or_conversation(
         assert second.status_code == 200
 
     lines = read_audit_lines(tmp_path / "agent_state")
-    assert len(lines) == 2
-    create_line, confirm_line = lines
+    assert len(lines) == 3
+    create_line, intent_line, confirm_line = lines
     assert create_line["tool"] == "request_stop_pipeline"
     assert create_line["action_id"] == pending["action_id"]
     assert create_line["confirmed"] is False
     assert create_line["status"] == "ok"
+    assert intent_line["tool"] == "stop_pipeline"
+    assert intent_line["action_id"] == pending["action_id"]
+    assert intent_line["confirmed"] is True
+    assert intent_line["status"] == "intent"
+    assert intent_line["result_summary"] == "pre_execution"
     assert confirm_line["tool"] == "stop_pipeline"
     assert confirm_line["action_id"] == pending["action_id"]
     assert confirm_line["confirmed"] is True

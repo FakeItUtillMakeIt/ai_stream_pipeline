@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from agent import main as main_module
 from agent.backend import BackendError
 from agent.config import AgentConfig, load_config
 from agent.main import create_app
@@ -273,13 +274,13 @@ def test_health_reports_backend_unreachable_without_failing() -> None:
     assert body["tool_calling"] is True
 
 
-def test_health_caches_the_tool_probe_and_false_never_enables_the_ball() -> None:
+def test_health_rate_limits_reprobe_of_a_false_result() -> None:
     llm = FakeProbeLLM(result=False)
     app = make_app(llm=llm)
 
     with TestClient(app) as client:
         first = client.get("/agent/health")
-        # Even if the gateway later changes, the cached probe result is served.
+        # Inside the retry window the cached false is served, not re-probed.
         llm.result = True
         second = client.get("/agent/health")
 
@@ -287,6 +288,30 @@ def test_health_caches_the_tool_probe_and_false_never_enables_the_ball() -> None
     assert first.json()["tool_calling"] is False
     assert second.json()["tool_calling"] is False
     assert llm.probe_calls == 1
+
+
+def test_health_recovers_from_false_to_true_after_the_retry_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(main_module, "TOOL_PROBE_RETRY_S", 0.0)
+    llm = FakeProbeLLM(result=False)
+    app = make_app(llm=llm)
+
+    with TestClient(app) as client:
+        first = client.get("/agent/health")
+        assert first.json()["tool_calling"] is False
+        assert llm.probe_calls == 2  # startup + first health retry
+
+        llm.result = True
+        recovered = client.get("/agent/health")
+        assert recovered.json()["tool_calling"] is True
+        assert llm.probe_calls == 3
+
+        # A true result stays cached even if the gateway later reports false.
+        llm.result = False
+        cached = client.get("/agent/health")
+        assert cached.json()["tool_calling"] is True
+        assert llm.probe_calls == 3
 
 
 def test_health_probe_failure_does_not_block_health() -> None:

@@ -59,6 +59,19 @@ function statusText(value: unknown): string {
   return labels[raw] || raw || '—';
 }
 
+function evidenceHref(pipeline: unknown): string | null {
+  if (typeof pipeline !== 'string') return null;
+  const id = pipeline.trim();
+  if (!id) return null;
+  return safeHref(`#/preview?id=${encodeURIComponent(id)}&tab=evidence`);
+}
+
+function evidenceExpiredReasonText(value: unknown): string {
+  if (value === 'range_exceeds_retention') return '查询范围超出证据保留期';
+  if (value === 'files_expired') return '部分证据文件已过期';
+  return typeof value === 'string' && value ? value : '证据已过期或超出保留期';
+}
+
 function toneForStatus(value: unknown): 'ok' | 'warn' | 'err' | undefined {
   const raw = typeof value === 'string' ? value : '';
   if (raw === 'ok') return 'ok';
@@ -529,7 +542,15 @@ function EvidenceCard({ data }: { data: unknown }) {
         columns={[
           { key: 'pipeline', label: '管线' },
           { key: 'dir', label: '目录' },
-          { key: 'name', label: '文件' },
+          {
+            key: 'name',
+            label: '文件',
+            render: (row) => {
+              const href = evidenceHref(row.pipeline);
+              const label = textValue(row.name);
+              return href ? <a className="agent-link" href={href}>{label}</a> : label;
+            },
+          },
         ]}
         rows={files}
         empty="没有可展示的证据文件"
@@ -582,6 +603,14 @@ function AlgorithmsCard({ data }: { data: unknown }) {
           { label: '可用规则', value: summary.available_rule_count, tone: 'ok' },
         ]}
       />
+      {d.models_endpoint_unavailable === true && (
+        <div className="agent-note">
+          模型目录接口不可用：算法/规则可用性未知，不能视为已受支持。
+        </div>
+      )}
+      {d.models_endpoint_unavailable !== true && d.degraded === true && (
+        <div className="agent-note">部分模型目录不可用：相关算法/规则可用性未知。</div>
+      )}
       <Section title="模型类别">
         <DataTable
           columns={[
@@ -599,6 +628,12 @@ function AlgorithmsCard({ data }: { data: unknown }) {
             { key: 'label', label: '分类' },
             { key: 'rule_count', label: '规则数' },
             { key: 'available', label: '可用' },
+            { key: 'availability_scope', label: '判定依据' },
+            {
+              key: 'missing_models',
+              label: '缺失模型',
+              render: (row) => (Array.isArray(row.missing_models) ? row.missing_models.join('、') : '—'),
+            },
           ]}
           rows={categories}
           limit={50}
@@ -684,7 +719,29 @@ export function reportMarkdown(data: unknown): string {
   if (numberValue(d.from_ms) !== null && numberValue(d.to_ms) !== null) {
     lines.push(`- 时间范围：${formatTime(d.from_ms)} ~ ${formatTime(d.to_ms)}`);
   }
-  if (d.truncated === true) lines.push('- 注意：统计数据已截断');
+  const asOf = typeof d.as_of === 'string' && d.as_of ? d.as_of : formatTime(d.as_of_ms);
+  lines.push(`- 数据截止：${markdownCell(asOf)}`);
+  if (d.truncated === true) {
+    lines.push('- 部分数据：统计超过 200k 条上限，实际数量可能更多');
+  }
+  if (d.evidence_expired === true) {
+    lines.push(`- 证据已过期：${markdownCell(evidenceExpiredReasonText(d.evidence_expired_reason))}`);
+  }
+  const evidenceSummary = isRecord(d.evidence) ? d.evidence : null;
+  if (evidenceSummary) {
+    lines.push(
+      `- 证据摘要：保留 ${textValue(evidenceSummary.retention_hours)} 小时，` +
+        `已过期 ${textValue(evidenceSummary.expired_count)}，` +
+        `缺失 ${evidenceSummary.missing === true ? '是' : '否'}，` +
+        `返回 ${textValue(evidenceSummary.returned)}，` +
+        `保留 ${textValue(evidenceSummary.retained_count)}，` +
+        `总计 ${textValue(evidenceSummary.total)}` +
+        (evidenceSummary.has_more === true ? '（还有更多未展示）' : ''),
+    );
+  }
+  if (typeof d.evidence_note === 'string' && d.evidence_note) {
+    lines.push(`- 证据说明：${markdownCell(d.evidence_note)}`);
+  }
 
   const maps: Array<[string, string, string]> = [
     ['处理状态', 'by_status', '状态'],
@@ -742,6 +799,32 @@ export function reportCsv(data: unknown): string {
   }
   if (numberValue(d.from_ms) !== null) add('时间范围', 'from_ms', numberValue(d.from_ms) ?? '');
   if (numberValue(d.to_ms) !== null) add('时间范围', 'to_ms', numberValue(d.to_ms) ?? '');
+  const asOf = typeof d.as_of === 'string' && d.as_of ? d.as_of : formatTime(d.as_of_ms);
+  add('数据截止', 'as_of', asOf);
+  add('数据质量', 'truncated', d.truncated === true ? '是' : '否');
+  if (d.truncated === true) add('数据质量', 'truncated_note', '部分数据（超过 200k 条上限）');
+  add('证据', 'evidence_expired', d.evidence_expired === true ? '是' : '否');
+  if (d.evidence_expired === true) {
+    add('证据', 'evidence_expired_reason', evidenceExpiredReasonText(d.evidence_expired_reason));
+  }
+  const evidence = isRecord(d.evidence) ? d.evidence : null;
+  if (evidence) {
+    for (const key of [
+      'retention_hours',
+      'expired',
+      'expired_count',
+      'missing',
+      'returned',
+      'retained_count',
+      'total',
+      'has_more',
+    ]) {
+      if (key in evidence) add('证据摘要', key, evidence[key]);
+    }
+  }
+  if (typeof d.evidence_note === 'string' && d.evidence_note) {
+    add('证据说明', '', d.evidence_note);
+  }
   const maps: Array<[string, string]> = [
     ['状态', 'by_status'],
     ['类型', 'by_type'],
@@ -770,6 +853,8 @@ function downloadText(filename: string, text: string, mime: string): void {
 function ReportCard({ data }: { data: unknown }) {
   const d = isRecord(data) ? data : {};
   const topEvidence = records(d.top_evidence);
+  const evidence = isRecord(d.evidence) ? d.evidence : null;
+  const asOf = typeof d.as_of === 'string' && d.as_of ? d.as_of : formatTime(d.as_of_ms);
   const stamp = Date.now();
   return (
     <>
@@ -778,9 +863,43 @@ function ReportCard({ data }: { data: unknown }) {
           { label: '告警总数', value: d.total, tone: 'warn' },
           { label: '开始', value: formatTime(d.from_ms) },
           { label: '结束', value: formatTime(d.to_ms) },
+          { label: '数据截止', value: asOf },
           { label: '分组', value: d.group_by },
+          {
+            label: '部分数据',
+            value: d.truncated === true ? '是' : '否',
+            tone: d.truncated === true ? 'warn' : undefined,
+          },
         ]}
       />
+      {d.truncated === true && (
+        <div className="agent-note">部分数据：统计超过 200k 条上限，实际数量可能更多。</div>
+      )}
+      {d.evidence_expired === true && (
+        <div className="agent-note">
+          证据已过期：{evidenceExpiredReasonText(d.evidence_expired_reason)}，仅有保留期内的证据可查看。
+        </div>
+      )}
+      {typeof d.evidence_note === 'string' && d.evidence_note && (
+        <div className="agent-note">{d.evidence_note}</div>
+      )}
+      {evidence && (
+        <Section title="证据摘要">
+          <KeyValues
+            data={evidence}
+            keys={[
+              ['retention_hours', '保留小时'],
+              ['expired', '已过期'],
+              ['expired_count', '过期数量'],
+              ['missing', '缺失'],
+              ['returned', '返回'],
+              ['retained_count', '保留'],
+              ['total', '总数'],
+              ['has_more', '还有更多'],
+            ]}
+          />
+        </Section>
+      )}
       <div className="agent-card-actions">
         <button
           type="button"
@@ -822,7 +941,15 @@ function ReportCard({ data }: { data: unknown }) {
             columns={[
               { key: 'pipeline', label: '管线' },
               { key: 'dir', label: '目录' },
-              { key: 'name', label: '文件' },
+              {
+                key: 'name',
+                label: '文件',
+                render: (row) => {
+                  const href = evidenceHref(row.pipeline);
+                  const label = textValue(row.name);
+                  return href ? <a className="agent-link" href={href}>{label}</a> : label;
+                },
+              },
             ]}
             rows={topEvidence}
             limit={50}

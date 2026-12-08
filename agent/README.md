@@ -68,7 +68,7 @@ curl -s http://127.0.0.1:8080/agent/health
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `AGENT_ENABLED` | `1` | `0` 时 `/agent/chat`、`/agent/confirm` 返回 403 `agent_disabled`；health 仍可用 |
+| `AGENT_ENABLED` | `1` | FastAPI 进程内 `0` 时 `/agent/chat`、`/agent/confirm` 返回 403 `agent_disabled`；health 仍可用。容器入口见下方说明 |
 | `AGENT_BACKEND_URL` | `http://127.0.0.1:8080` | C++ 主服务地址；Agent 的所有工具调用都发往这里 |
 | `AGENT_LLM_BASE_URL` | 空 | OpenAI 兼容网关根地址，代码请求 `${BASE}/chat/completions`，通常以 `/v1` 结尾 |
 | `AGENT_LLM_API_KEY` | 空 | 仅运行时注入；不写入仓库、镜像、health、审计或日志 |
@@ -86,6 +86,12 @@ curl -s http://127.0.0.1:8080/agent/health
 `llm_configured=true`；否则 health 标记 `unconfigured`，聊天返回 503
 `model_error`。模型温度固定为 `0.2`。聊天硬超时 45s，超过即返回 503
 `request_timeout`。
+
+> 容器入口 `docker/assets/start-ai-stream.sh` 在 `AGENT_ENABLED=0` 时不会启动
+> 8090 上的 FastAPI 进程；此时经 C++ 8080 访问 `/agent/*` 是 503
+> `agent_unavailable`。上面所说的 403 `agent_disabled` 只适用于 FastAPI 进程
+> 仍在运行、但配置为 `enabled=false` 的情况（例如手工启动或 `AGENT_ENABLED=0`
+> 直接运行 uvicorn）。
 
 > 不要把真实 key 写进 `docker-compose.yml`、脚本或文档示例。示例统一使用
 > `sk-...`、`<tool-capable-model>` 等占位符，真实值只放在部署机的环境变量/密钥管理中。
@@ -106,7 +112,7 @@ token，C++ 后端权限是最终边界；Agent 侧只做纵深防御式的工�
 |---|---|---|
 | 在线态势 / 管线列表 / 指标 / 自检 | ✓ | ✓ |
 | 告警查询 / 统计 / 证据列表 / 报告 | ✓ | ✓ |
-| 日志 | ✓（必须指定管线） | ✓（可全局） |
+| 日志 | ✓（必须指定已知管线，只返回该管线 MDC 行） | ✓（可全局） |
 | 管线配置摘要 | ✓（脱敏，隐藏模型路径/原始图） | ✓（脱敏，含规则/模型细节） |
 | 告警目录 / 算法目录 / 模板 | ✓（可用性摘要、模板名/描述） | ✓（含模型路径、模板文档摘要） |
 | 启停管线 / 确认告警 | ✓（必须二次确认） | ✓（必须二次确认） |
@@ -168,7 +174,9 @@ Agent 会把**脱敏后的文本**发往 `AGENT_LLM_BASE_URL` 指向的 OpenAI �
 - `args_summary`/`result_summary` 有长度上限并经过脱敏；
 - 动作行额外记录 `action_id`、`confirmed`、执行结果，可回答“谁在何时对哪个目标
   确认了什么、结果如何”；
-- 写审计失败不会中断请求（best-effort）；
+- 确认执行前会先写一条 `status:"intent"` 的预执行审计；该行写入失败时返回 503
+  `audit_failed`，**不会调用后端写接口**（失败关闭）。普通工具/聊天审计仍是
+  best-effort，写失败不中断请求；
 - `agent_state/` 已 gitignore。Docker 部署把宿主 `AGENT_STATE_DIR` 绑定到容器内
   `AGENT_AUDIT_DIR`，容器重建后审计仍在；删除该目录即清空审计历史。
 - 会话和历史消息不落盘，刷新/重启后重新开始。
@@ -243,15 +251,17 @@ SKIP_BUILD=1 docker/agent-smoke.sh
 
 | 现象 | 处理 |
 |---|---|
-| `/agent/*` 返回 404 `agent_not_configured` | 未设置 `AI_STREAM_AGENT_URL`（镜像未配置代理目标） |
+| `/agent/health`、`/agent/chat`、`/agent/confirm` 返回 404 `agent_not_configured` | 未设置 `AI_STREAM_AGENT_URL`（镜像未配置代理目标）；其他 `/agent/*` 一律 404 `not_found` |
 | `/agent/*` 返回 503 `agent_unavailable` | Agent 进程未启动/端口未监听；查看 `logs/agent.log` |
 | health `llm=unconfigured` | 三项 `AGENT_LLM_*` 未配齐 |
-| health `tool_calling=false` | 模型/网关不支持 tool calling，或探测超时；换支持工具的模型 |
-| chat 401 `unauthorized` | 缺少/无效 Bearer token，或角色不是 dev/impl |
+| health `tool_calling=false` | 模型/网关不支持 tool calling，或探测超时；换支持工具的模型。health 会限频重试，恢复后无需重启 |
+| chat 401 `unauthorized` | 缺少/无效 Bearer token，或角色不是 dev/impl；无鉴权部署的空 Bearer 由 C++ 视为 dev |
 | chat 429 | 会话每分钟超过 20 次或全局并发已满；稍后重试 |
 | chat 503 `model_error` | LLM 未配置/网关不可用；检查 health 与网关日志 |
+| chat 503 `tool_calling_unsupported` | 已配置模型但探测明确不支持工具调用；换模型 |
 | confirm 409 `action_expired` | 超过 120s，重新发起动作 |
 | confirm 403 `action_forbidden` | 动作不属于当前会话/token/角色 |
+| confirm 503 `audit_failed` | 执行前审计写不进去；修复 `AGENT_AUDIT_DIR` 后重试，操作未执行 |
 
 ## 相关文档
 

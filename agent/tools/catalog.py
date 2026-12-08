@@ -56,6 +56,16 @@ _MODEL_ROLE_CATEGORIES: dict[str, str] = {
     "boundary_det": "detect",
     "yoloe_det": "detect",
 }
+# Filename hints for roles that share a category with other roles (all of
+# detect): the category alone cannot distinguish person/scene/boundary/yoloe.
+# Roles that own their category (pose/action/relation) are checked at category
+# level; person_behavior_det has no reliable filename hint, so it is explicitly
+# labelled category-level instead of pretending role-level certainty.
+_MODEL_ROLE_FILE_HINTS: dict[str, tuple[str, ...]] = {
+    "scene_det": ("scene",),
+    "boundary_det": ("boundary", "child_wall_gate"),
+    "yoloe_det": ("yoloe",),
+}
 
 _MAX_TEXT = 500
 _MAX_LIST_ITEMS = 50
@@ -246,18 +256,59 @@ def _backends(payload: Any, warnings: list[dict]) -> dict[str, list[dict]]:
 
 
 def _rule_availability(
-    rule: dict, available_categories: dict[str, bool]
-) -> tuple[bool, list[str], list[str]]:
+    rule: dict,
+    available_categories: dict[str, bool],
+    model_names: dict[str, list[str]],
+    failed_categories: set[str],
+) -> tuple[bool, list[str], list[str], str]:
+    """Return availability plus a role/category/unknown verification scope.
+
+    ``role`` means every required role was matched by a filename hint;
+    ``category`` means at least one role could only be checked at category
+    level (the API exposes no role metadata); ``unknown`` means a required
+    model category could not be read at all.
+    """
+
     missing_models: list[str] = []
     missing_categories: list[str] = []
+    scopes: list[str] = []
     for role in rule["required_models"]:
         category = _MODEL_ROLE_CATEGORIES.get(role)
-        if category is None or not available_categories.get(category, False):
+        if category is None:
             if role not in missing_models:
                 missing_models.append(role)
-            if category is not None and category not in missing_categories:
+            scopes.append("unknown")
+            continue
+        if not available_categories.get(category, False):
+            if role not in missing_models:
+                missing_models.append(role)
+            if category not in missing_categories:
                 missing_categories.append(category)
-    return not missing_models, missing_models, missing_categories
+            scopes.append("unknown" if category in failed_categories else "role")
+            continue
+        hints = _MODEL_ROLE_FILE_HINTS.get(role)
+        if hints:
+            names = model_names.get(category, [])
+            if not any(
+                hint in name.lower()
+                for name in names
+                for hint in hints
+            ):
+                if role not in missing_models:
+                    missing_models.append(role)
+                scopes.append("role")
+                continue
+            scopes.append("role")
+        else:
+            scopes.append("category")
+
+    if "unknown" in scopes:
+        scope = "unknown"
+    elif "category" in scopes:
+        scope = "category"
+    else:
+        scope = "role"
+    return not missing_models, missing_models, missing_categories, scope
 
 
 def _catalog_actions(role: Role) -> list[dict[str, str]]:
@@ -397,6 +448,8 @@ async def _list_algorithms(args: dict, ctx: ToolContext) -> ToolResult:
     catalog_data = _catalog_data(raw_catalog, warnings)
 
     available_categories: dict[str, bool] = {}
+    model_names: dict[str, list[str]] = {}
+    failed_categories: set[str] = set()
     model_entries: list[dict[str, Any]] = []
     for category, raw_models in zip(
         MODEL_CATEGORIES, results[1 : 1 + len(MODEL_CATEGORIES)]
@@ -408,11 +461,13 @@ async def _list_algorithms(args: dict, ctx: ToolContext) -> ToolResult:
                     "error": _error_text(raw_models),
                 }
             )
+            failed_categories.add(category)
             files: list[dict[str, Any]] = []
         else:
             files = _model_files(raw_models, category, warnings)
         available = bool(files)
         available_categories[category] = available
+        model_names[category] = [file["name"] for file in files]
         entry: dict[str, Any] = {
             "category": category,
             "available": available,
@@ -423,6 +478,30 @@ async def _list_algorithms(args: dict, ctx: ToolContext) -> ToolResult:
             # availability summary above.
             entry["models"] = files
         model_entries.append(entry)
+
+    models_endpoint_unavailable = (
+        len(failed_categories) == len(MODEL_CATEGORIES)
+    )
+    degraded = bool(failed_categories)
+    if models_endpoint_unavailable:
+        warnings.append(
+            {
+                "source": MODELS_PATH,
+                "code": "models_endpoint_unavailable",
+                "error": (
+                    "模型目录接口不可用（/api/v1/models 不存在或持续失败），"
+                    "无法确认算法/规则可用性，不能视为可用"
+                ),
+            }
+        )
+    elif degraded:
+        warnings.append(
+            {
+                "source": MODELS_PATH,
+                "code": "models_endpoint_partial",
+                "error": "部分模型目录不可用，相关规则可用性未知",
+            }
+        )
 
     raw_backends = results[1 + len(MODEL_CATEGORIES)]
     if isinstance(raw_backends, BaseException):
@@ -435,16 +514,35 @@ async def _list_algorithms(args: dict, ctx: ToolContext) -> ToolResult:
 
     for category in catalog_data["categories"]:
         available_rules = 0
+        category_missing_models: list[str] = []
+        category_scopes: list[str] = []
         for rule in category["rules"]:
-            available, missing_models, missing_categories = (
-                _rule_availability(rule, available_categories)
+            available, missing_models, missing_categories, scope = (
+                _rule_availability(
+                    rule,
+                    available_categories,
+                    model_names,
+                    failed_categories,
+                )
             )
             rule["available"] = available
             rule["missing_models"] = missing_models
             rule["missing_categories"] = missing_categories
+            rule["availability_scope"] = scope
+            category_scopes.append(scope)
+            for role in missing_models:
+                if role not in category_missing_models:
+                    category_missing_models.append(role)
             available_rules += int(available)
         category["available"] = available_rules == len(category["rules"])
         category["available_rule_count"] = available_rules
+        category["missing_models"] = category_missing_models
+        if "unknown" in category_scopes:
+            category["availability_scope"] = "unknown"
+        elif "category" in category_scopes:
+            category["availability_scope"] = "category"
+        else:
+            category["availability_scope"] = "role"
 
     rule_count = catalog_data["rule_count"]
     available_rule_count = sum(
@@ -467,6 +565,9 @@ async def _list_algorithms(args: dict, ctx: ToolContext) -> ToolResult:
         **catalog_data,
         "models": model_entries,
         "backends": backends,
+        "degraded": degraded,
+        "models_endpoint_unavailable": models_endpoint_unavailable,
+        "availability": "degraded" if degraded else "ok",
         "summary": {
             "model_category_count": len(MODEL_CATEGORIES),
             "available_model_categories": available_model_categories,
@@ -477,6 +578,18 @@ async def _list_algorithms(args: dict, ctx: ToolContext) -> ToolResult:
         },
         "warnings": warnings,
     }
+    if models_endpoint_unavailable:
+        data["degraded_reason"] = "models_endpoint_unavailable"
+        data["reply_caveat"] = (
+            "模型目录接口不可用，算法/规则可用性未知，"
+            "不能声称规则或算法已受支持。"
+        )
+    elif degraded:
+        data["degraded_reason"] = "models_endpoint_partial"
+        data["reply_caveat"] = (
+            "部分模型目录不可用，相关算法/规则可用性未知，"
+            "不能声称这些规则已受支持。"
+        )
     return ToolResult(
         data=data,
         card=card(

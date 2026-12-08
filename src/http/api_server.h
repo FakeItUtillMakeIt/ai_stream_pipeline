@@ -97,6 +97,8 @@ private:
     void handleEvidenceFile(const httplib::Request& req, httplib::Response& res);
     // 研发日志查看：读取最新日志文件尾部，按实例子串 + 等级过滤
     void handleLogs(const httplib::Request& req, httplib::Response& res);
+    // 当前运行时已知管线（sync: pipelines_ / async: manager）
+    bool isKnownPipeline(const std::string& pipeline_id);
     // 从 build 请求体抽取 play_url / evidence 目录，登记到 meta_
     void extractMeta(const std::string& pipeline_id, const nlohmann::json& body);
 

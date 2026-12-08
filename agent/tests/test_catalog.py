@@ -443,11 +443,101 @@ async def test_list_algorithms_model_endpoint_failure_is_unavailable() -> None:
     person_rule = categories["ITEM_PERSON_BEHAVIOR"]["rules"][0]
     assert person_rule["available"] is False
     assert person_rule["missing_models"] == ["person_behavior_det"]
+    assert person_rule["availability_scope"] == "unknown"
+    assert data["degraded"] is True
+    assert data["models_endpoint_unavailable"] is False
     assert any(
         warning["source"].startswith(MODELS_PATH)
         and "500" in warning["error"]
         for warning in data["warnings"]
     )
+
+
+async def test_list_algorithms_missing_models_endpoint_is_explicitly_degraded() -> None:
+    routes = {
+        ALERT_CATALOG_PATH: alert_catalog_payload(),
+        BACKENDS_PATH: backends_payload(),
+    }
+
+    result = await tool("list_algorithms").handler(
+        {}, make_ctx(api_handler(routes, models={}), role="impl")
+    )
+
+    data = result.data
+    assert data["models_endpoint_unavailable"] is True
+    assert data["degraded"] is True
+    assert data["availability"] == "degraded"
+    assert data["degraded_reason"] == "models_endpoint_unavailable"
+    assert "可用性未知" in data["reply_caveat"]
+    assert data["summary"]["available_rule_count"] == 0
+    for category in data["categories"]:
+        assert category["available"] is False
+        for rule in category["rules"]:
+            assert rule["available"] is False
+    assert any(
+        warning.get("code") == "models_endpoint_unavailable"
+        for warning in data["warnings"]
+    )
+    assert result.card is not None
+    assert result.card["data"]["models_endpoint_unavailable"] is True
+
+
+def scene_rule_catalog() -> dict:
+    payload = alert_catalog_payload()
+    payload["categories"].append(
+        {"id": "ITEM_SCENE", "label": "场景", "order": 5}
+    )
+    payload["rules"]["discover_fire"] = {
+        "label": "发现火焰",
+        "category": "ITEM_SCENE",
+        "severity": "P0",
+        "required_models": ["scene_det"],
+        "required_classes": ["fire"],
+        "required_labels": [],
+    }
+    return payload
+
+
+async def test_list_algorithms_does_not_treat_an_unrelated_model_as_rule_support() -> None:
+    routes = {
+        ALERT_CATALOG_PATH: scene_rule_catalog(),
+        BACKENDS_PATH: backends_payload(),
+    }
+    models = models_payload()
+    # detect has a person model, but no scene model: the scene_det rule is not
+    # supported by any specific role/file even though the category is present.
+    result = await tool("list_algorithms").handler(
+        {}, make_ctx(api_handler(routes, models=models), role="impl")
+    )
+
+    data = result.data
+    scene = {
+        item["id"]: item for item in data["categories"]
+    }["ITEM_SCENE"]
+    rule = scene["rules"][0]
+    assert scene["available"] is False
+    assert rule["available"] is False
+    assert rule["missing_models"] == ["scene_det"]
+    assert rule["availability_scope"] == "role"
+    assert "scene_det" in scene["missing_models"]
+
+    # A concrete scene file upgrades the same rule to role-level availability.
+    models["detect"]["files"].append(
+        {
+            "name": "scene_nms.engine",
+            "path": "/opt/models/yolo_detect/scene_nms.engine",
+            "size": 1,
+            "mtime_ms": 2000,
+        }
+    )
+    upgraded = await tool("list_algorithms").handler(
+        {}, make_ctx(api_handler(routes, models=models), role="impl")
+    )
+    upgraded_scene = {
+        item["id"]: item for item in upgraded.data["categories"]
+    }["ITEM_SCENE"]
+    assert upgraded_scene["rules"][0]["available"] is True
+    assert upgraded_scene["rules"][0]["availability_scope"] == "role"
 
 
 # ---------------------------------------------------------------------------
