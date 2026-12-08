@@ -263,6 +263,13 @@ Agent 挂掉或未启用不影响主服务：`/agent/*` 返回 503（C++ 代理�
 | `AGENT_AUDIT_DIR` | `/opt/ai_stream/agent_state` | 容器内审计目录 |
 | `AI_STREAM_AGENT_URL` | `http://127.0.0.1:8090` | 镜像 ENV，C++ 的 `/agent/*` 代理目标 |
 
+`run-jp72.sh` 识别 `AGENT_ENABLED`、`AGENT_LLM_*`，并用 `AGENT_STATE_DIR`
+（宿主持久化目录）/`AGENT_AUDIT_DIR`（容器内审计目录）做绑定挂载。其余
+`AGENT_BACKEND_URL`、`AGENT_TZ`、`AGENT_SESSION_TTL_MIN`、
+`AGENT_PENDING_TTL_S`、`AGENT_MAX_TOOL_CALLS`、`AGENT_MAX_MODEL_TURNS`、
+`AGENT_LLM_TIMEOUT_S`、`AGENT_LLM_MAX_TOKENS` 等完整配置见 `agent/README.md`；
+需要覆盖时请直接 `docker run -e ...` 或自行扩展 run 脚本。
+
 示例（不挂载仓库，镜像自包含）：
 
 ```bash
@@ -281,11 +288,24 @@ NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
 AGENT_STATE_DIR=/data/ai_stream_agent_state docker/run-jp72.sh ...
 ```
 
-注意：
+### 安全与数据出域
 
-- 密钥只通过环境变量传入，镜像层、health 响应、审计文件都不包含密钥；
-- Agent 的 LLM 探测失败只影响 health 标记与悬浮球可用性，不影响主系统；
-- 会话只存内存，Agent/容器重启后前端重新开始即可；审计不记录完整对话。
+- **密钥**：`AGENT_LLM_API_KEY` 只通过运行时环境变量注入；不写入镜像层、仓库、
+  `agent_state/`、health 响应或 `logs/agent.log`。审计只记录 token 的 SHA-256 hash，
+  不记录原文；Agent 日志也不打印 Authorization 或密钥。
+- **网络边界**：Agent 只监听容器内 `127.0.0.1:8090`，外部统一走 8080 的
+  `/agent/*` 代理；不要额外映射 8090。启用接口 token 时，`/agent/chat`、
+  `/agent/confirm` 要求 `dev`/`impl`，`/agent/health` 匿名。
+- **数据出域（重要）**：助手会把**脱敏后的**问题、工具摘要、告警文本/日志/管线
+  状态发往 `AGENT_LLM_BASE_URL` 指向的 OpenAI 兼容网关。默认不发送图片、token、
+  API key、RTSP/FTP 密码；但脱敏不等于合规审批，接入外部网关前请确认数据范围。
+  不能出域时把 `AGENT_LLM_BASE_URL` 换成内网 vLLM/网关。
+- **持久化**：只有审计 JSONL 落盘（按天分文件，字段含角色/token hash/工具/动作/
+  确认结果，不含完整对话或完整日志）；会话只在内存，重启后前端重新开始。
+  删除宿主 `AGENT_STATE_DIR` 即清空历史；容器重建不会丢审计。
+- **故障隔离**：Agent 未启动/崩溃时主服务照常运行，`/agent/*` 返回 503
+  （`AI_STREAM_AGENT_URL` 未配置时才是 404）；LLM 探测失败只会让 health 标记
+  `tool_calling=false` 并隐藏悬浮球。
 
 ### 冒烟
 
