@@ -30,6 +30,9 @@ _KV_SECRET_RE = re.compile(
     r"password|passwd|secret)\s*([=:])\s*([^\s&,;]+)"
 )
 
+#: Longest tool name echoed to the model or audit log.
+TOOL_NAME_MAX = 64
+
 
 def is_secret_key(key: str) -> bool:
     """Return whether a dict key names a credential."""
@@ -53,6 +56,23 @@ def redact_text(text: str) -> str:
         lambda match: f"{match.group(1)}{match.group(2)}[redacted]", text
     )
     return text
+
+
+def redact_tool_name(name: Any, max_length: int = TOOL_NAME_MAX) -> str:
+    """Return a redacted, bounded tool name for messages/trace/audit.
+
+    Tool names are normally static and safe, but a model can invent one and a
+    fake/custom registry could echo a credential-shaped string. Never let that
+    reach the LLM or audit unredacted.
+    """
+
+    if isinstance(name, str):
+        text = name
+    elif name is None:
+        text = ""
+    else:
+        text = str(name)
+    return redact_text(text.strip())[:max_length]
 
 
 def sanitize_url(url: Any) -> str:

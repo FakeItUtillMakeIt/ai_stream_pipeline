@@ -176,7 +176,10 @@ async def test_tool_call_then_final_reply_executes_once_and_traces() -> None:
     tool_messages = [m for m in second_messages if m.get("role") == "tool"]
     assert len(tool_messages) == 1
     assert tool_messages[0]["tool_call_id"] == "call_1"
-    assert json.loads(tool_messages[0]["content"]) == {"echo": 1}
+    assert json.loads(tool_messages[0]["content"]) == {
+        "tool": "read_echo",
+        "data": {"echo": 1},
+    }
     assistant_with_calls = [
         m for m in second_messages if m.get("role") == "assistant" and m.get("tool_calls")
     ]
@@ -337,8 +340,8 @@ async def test_unknown_tool_returns_error_result_and_continues() -> None:
         m for m in llm.calls[1]["messages"] if m.get("role") == "tool"
     )
     payload = json.loads(tool_message["content"])
-    assert "error" in payload
-    assert "未知工具" in payload["error"]
+    assert payload["tool"] == "delete_everything"
+    assert "未知工具" in payload["data"]["error"]
 
 
 async def test_denied_tool_returns_error_result_and_continues() -> None:
@@ -364,7 +367,8 @@ async def test_denied_tool_returns_error_result_and_continues() -> None:
         m for m in llm.calls[1]["messages"] if m.get("role") == "tool"
     )
     payload = json.loads(tool_message["content"])
-    assert "无权" in payload["error"]
+    assert payload["tool"] == "get_logs"
+    assert "无权" in payload["data"]["error"]
 
 
 async def test_malformed_tool_arguments_return_error_and_continue() -> None:
@@ -390,7 +394,7 @@ async def test_malformed_tool_arguments_return_error_and_continue() -> None:
     tool_message = next(
         m for m in llm.calls[1]["messages"] if m.get("role") == "tool"
     )
-    assert "参数" in json.loads(tool_message["content"])["error"]
+    assert "参数" in json.loads(tool_message["content"])["data"]["error"]
 
 
 async def test_max_tool_calls_exceeded_returns_apology() -> None:

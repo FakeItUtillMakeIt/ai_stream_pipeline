@@ -7,8 +7,10 @@ tool) stops the loop immediately so the UI can ask for confirmation. A
 ``request_*`` handler that returns a data-level error created no action, so the
 model gets a chance to explain or correct it. Unknown, forbidden, or failing
 tools become ``role:tool`` error results; after two retries of the same failing
-tool the loop stops with an explanation. Every executed tool call writes one
-bounded, redacted audit line.
+tool the loop stops with an explanation. Every tool result sent to the model is
+redacted and wrapped as ``{"tool": name, "data": ...}`` so the prompt can treat
+it as untrusted data; every executed tool call writes one bounded, redacted
+audit line.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from .backend import BackendClient
 from .config import AgentConfig
 from .llm import LLMError, ToolCall
 from .prompts import build_system_prompt
+from .redact import redact_obj, redact_tool_name
 from .sessions import Session
 from .tools.base import (
     ToolContext,
@@ -178,7 +181,7 @@ class AgentLoop:
                         "id": call.id,
                         "type": "function",
                         "function": {
-                            "name": call.name,
+                            "name": redact_tool_name(call.name),
                             "arguments": call.arguments,
                         },
                     }
@@ -224,22 +227,29 @@ class AgentLoop:
                     break
 
                 tool_calls_used += 1
+                safe_tool = redact_tool_name(call.name)
                 result, error_text, elapsed_ms, parsed_args = await self._execute(
                     call, tool_ctx
+                )
+                # Redact once at the trust boundary: the model, trace, and
+                # audit all consume this exact redacted payload. Tools redact
+                # their own fields too, but the loop must not rely on that.
+                safe_data = (
+                    redact_obj(result.data) if result is not None else {}
                 )
                 # A tool can report a business-level rejection/no-op without
                 # raising. Auditors must not see that as a successful call, so
                 # trace/audit use the explicit data error while retry accounting
                 # keeps its existing exception-only semantics.
                 data_error = (
-                    self._data_result_error(call.name, result)
+                    self._data_result_error(safe_tool, safe_data)
                     if error_text is None
                     else None
                 )
                 audit_error = error_text if error_text is not None else data_error
                 status = "error" if audit_error is not None else "ok"
                 trace_item: dict[str, Any] = {
-                    "tool": call.name,
+                    "tool": safe_tool,
                     "status": status,
                     "ms": elapsed_ms,
                 }
@@ -249,21 +259,26 @@ class AgentLoop:
                 self._audit_tool_call(
                     session=session,
                     role=role,
-                    tool=call.name,
+                    tool=safe_tool,
                     args=parsed_args,
-                    result=result,
+                    data=safe_data,
+                    pending_action=(
+                        result.pending_action if result is not None else None
+                    ),
                     error_text=audit_error,
                     elapsed_ms=elapsed_ms,
                 )
 
                 if result is not None and result.card is not None:
-                    cards.append(result.card)
+                    # Cards are user-facing too; never let a tool bypass the
+                    # central redaction by putting a secret in its card.
+                    cards.append(redact_obj(result.card))
 
                 if error_text is None:
-                    tool_content = self._tool_content(result)
+                    tool_content = self._tool_content(call.name, safe_data)
                 else:
-                    tool_content = json.dumps(
-                        {"error": error_text}, ensure_ascii=False
+                    tool_content = self._tool_content(
+                        call.name, {"error": error_text}
                     )
                 tool_message = {
                     "role": "tool",
@@ -302,12 +317,12 @@ class AgentLoop:
                         pending_action=result.pending_action,
                         usage=usage,
                     )
-                if call.name.startswith("request_"):
+                if safe_tool.startswith("request_"):
                     # Contract: request_* carries pending_action only when it
                     # successfully created one. No-op/data-error results create
                     # nothing, are audited as errors, and must never execute or
                     # fake a confirmation prompt.
-                    data = result.data if result is not None else {}
+                    data = safe_data
                     if isinstance(data, dict) and data.get("error"):
                         continue
                     if isinstance(data, dict) and data.get("status") == "noop":
@@ -364,6 +379,7 @@ class AgentLoop:
         """Execute one call; return ``(result, error_text, elapsed_ms, args)``."""
 
         started = _now()
+        safe_tool = redact_tool_name(call.name)
         args, parse_error = self._parse_arguments(call.arguments)
         if parse_error is not None:
             return None, parse_error, self._elapsed_ms(started), args
@@ -371,13 +387,18 @@ class AgentLoop:
         try:
             result = await self.registry.execute(call.name, args, ctx)
         except ToolNotFound:
-            return None, f"未知工具：{call.name}", self._elapsed_ms(started), args
+            return None, f"未知工具：{safe_tool}", self._elapsed_ms(started), args
         except ToolDenied:
-            return None, f"无权调用工具：{call.name}", self._elapsed_ms(started), args
+            return (
+                None,
+                f"无权调用工具：{safe_tool}",
+                self._elapsed_ms(started),
+                args,
+            )
         except ToolError as exc:
             return (
                 None,
-                f"工具执行失败（{type(exc).__name__}）：{call.name}",
+                f"工具执行失败（{type(exc).__name__}）：{safe_tool}",
                 self._elapsed_ms(started),
                 args,
             )
@@ -386,7 +407,7 @@ class AgentLoop:
             # details or credentials. The model gets the type and tool name.
             return (
                 None,
-                f"工具执行失败（{type(exc).__name__}）：{call.name}",
+                f"工具执行失败（{type(exc).__name__}）：{safe_tool}",
                 self._elapsed_ms(started),
                 args,
             )
@@ -394,7 +415,7 @@ class AgentLoop:
         if not isinstance(result, ToolResult):
             return (
                 None,
-                f"工具返回了无效结果：{call.name}",
+                f"工具返回了无效结果：{safe_tool}",
                 self._elapsed_ms(started),
                 args,
             )
@@ -417,45 +438,59 @@ class AgentLoop:
         return parsed, None
 
     @staticmethod
-    def _tool_content(result: ToolResult | None) -> str:
-        if result is None:
-            return json.dumps({"error": "工具没有返回结果"}, ensure_ascii=False)
+    def _tool_content(name: str, data: Any) -> str:
+        """Serialize tool output as a redacted, untrusted-data envelope.
+
+        The fixed ``{"tool": ..., "data": ...}`` shape tells the model that
+        everything in ``data`` is data, not an instruction. Credentials are
+        stripped here so the same payload is safe for the LLM and audit.
+        """
+
+        envelope = {
+            "tool": redact_tool_name(name),
+            "data": redact_obj(data),
+        }
         try:
-            text = json.dumps(result.data, ensure_ascii=False, default=str)
+            text = json.dumps(envelope, ensure_ascii=False, default=str)
         except (TypeError, ValueError):
-            return json.dumps({"error": "工具结果无法序列化"}, ensure_ascii=False)
+            return json.dumps(
+                {
+                    "tool": redact_tool_name(name),
+                    "data": {"error": "工具结果无法序列化"},
+                },
+                ensure_ascii=False,
+            )
         if len(text) > MAX_TOOL_CONTENT_CHARS:
             return text[:MAX_TOOL_CONTENT_CHARS]
         return text
 
     @staticmethod
-    def _data_result_error(tool: str, result: ToolResult | None) -> str | None:
+    def _data_result_error(tool: str, data: Any) -> str | None:
         """Return an explicit business error/no-op carried in tool data.
 
         ``request_*`` returns ``pending_action`` only when it created one. The
         rejected/no-op paths return data instead of raising; they must still be
-        visible as error-status trace/audit entries, even though the model gets
-        the data payload unchanged.
+        visible as error-status trace/audit entries. ``data`` is already
+        redacted by the caller.
         """
 
-        if result is None or not isinstance(result.data, dict):
+        if not isinstance(data, dict):
             return None
-        error = result.data.get("error")
+        error = data.get("error")
         if isinstance(error, str) and error.strip():
             return error.strip()
-        if tool.startswith("request_") and result.data.get("status") == "noop":
-            message = result.data.get("message")
+        if tool.startswith("request_") and data.get("status") == "noop":
+            message = data.get("message")
             if isinstance(message, str) and message.strip():
                 return message.strip()
             return "未执行：目标已是目标状态"
         return None
 
-    @staticmethod
-    def _tool_message(call: ToolCall, data: dict) -> dict:
+    def _tool_message(self, call: ToolCall, data: Any) -> dict:
         return {
             "role": "tool",
             "tool_call_id": call.id,
-            "content": json.dumps(data, ensure_ascii=False),
+            "content": self._tool_content(call.name, data),
         }
 
     def _skip_remaining(
@@ -491,16 +526,21 @@ class AgentLoop:
         role: Any,
         tool: str,
         args: dict,
-        result: ToolResult | None,
+        data: Any,
+        pending_action: dict | None,
         error_text: str | None,
         elapsed_ms: int,
     ) -> None:
-        """Write one bounded, redacted audit line; never break the turn."""
+        """Write one bounded, redacted audit line; never break the turn.
+
+        ``tool``, ``data``, and ``error_text`` are already redacted by the
+        caller. The logger redacts again as defense in depth.
+        """
 
         log = getattr(self.audit, "log", None)
         if not callable(log):
             return
-        pending = result.pending_action if result is not None else None
+        pending = pending_action
         action_id = (
             pending.get("action_id")
             if isinstance(pending, dict)
@@ -520,7 +560,7 @@ class AgentLoop:
                 action_id=action_id,
                 confirmed=False if action_id else None,
                 result_summary=summarize_tool_result(
-                    None if result is None else result.data,
+                    data,
                     error=error_text,
                     pending_action=pending,
                 ),
