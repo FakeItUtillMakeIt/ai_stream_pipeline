@@ -3,9 +3,12 @@
 Limits are enforced per request: at most ``config.max_tool_calls`` tool calls,
 ``config.max_model_turns`` model turns, and 45 seconds wall clock. Read tools
 run and the loop continues; a pending action (or any successful ``request_*``
-tool) stops the loop immediately so the UI can ask for confirmation. Unknown,
-forbidden, or failing tools become ``role:tool`` error results; after two
-retries of the same failing tool the loop stops with an explanation.
+tool) stops the loop immediately so the UI can ask for confirmation. A
+``request_*`` handler that returns a data-level error created no action, so the
+model gets a chance to explain or correct it. Unknown, forbidden, or failing
+tools become ``role:tool`` error results; after two retries of the same failing
+tool the loop stops with an explanation. Every executed tool call writes one
+bounded, redacted audit line.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .audit import summarize_args, summarize_tool_result
 from .backend import BackendClient
 from .config import AgentConfig
 from .llm import LLMError, ToolCall
@@ -79,12 +83,16 @@ class AgentLoop:
         config: AgentConfig,
         backend: BackendClient | None = None,
         actions: Any = None,
+        audit: Any = None,
+        request_id: str = "",
     ) -> None:
         self.llm = llm
         self.registry = registry
         self.config = config
         self.backend = backend if backend is not None else BackendClient(config.backend_url)
         self.actions = actions
+        self.audit = audit
+        self.request_id = request_id
 
     async def run(
         self,
@@ -117,6 +125,7 @@ class AgentLoop:
             backend=self.backend,
             config=self.config,
             actions=self.actions,
+            request_id=self.request_id,
         )
 
         cards: list[dict] = []
@@ -215,7 +224,9 @@ class AgentLoop:
                     break
 
                 tool_calls_used += 1
-                result, error_text, elapsed_ms = await self._execute(call, tool_ctx)
+                result, error_text, elapsed_ms, parsed_args = await self._execute(
+                    call, tool_ctx
+                )
                 status = "error" if error_text is not None else "ok"
                 trace_item: dict[str, Any] = {
                     "tool": call.name,
@@ -225,6 +236,15 @@ class AgentLoop:
                 if error_text is not None:
                     trace_item["error"] = error_text
                 trace.append(trace_item)
+                self._audit_tool_call(
+                    session=session,
+                    role=role,
+                    tool=call.name,
+                    args=parsed_args,
+                    result=result,
+                    error_text=error_text,
+                    elapsed_ms=elapsed_ms,
+                )
 
                 if result is not None and result.card is not None:
                     cards.append(result.card)
@@ -274,14 +294,24 @@ class AgentLoop:
                     )
                 if call.name.startswith("request_"):
                     # A successful action tool without pending_action should
-                    # still stop; never let the model loop on an action.
+                    # still stop; never let the model loop on an action. A
+                    # handler-level error (bad/missing target) created nothing,
+                    # so the model may explain or correct it first.
+                    data = result.data if result is not None else {}
+                    if isinstance(data, dict) and data.get("error"):
+                        continue
                     self._skip_remaining(
                         turn.tool_calls[index + 1 :],
                         messages,
                         session,
                         "未执行：等待用户确认",
                     )
-                    reply = self._pending_reply(session, turn.content)
+                    fallback = PENDING_REPLY
+                    if isinstance(data, dict):
+                        message = data.get("message")
+                        if isinstance(message, str) and message.strip():
+                            fallback = message.strip()
+                    reply = self._pending_reply(session, turn.content, fallback)
                     return ChatResult(
                         reply=reply, cards=cards, trace=trace, usage=usage
                     )
@@ -300,25 +330,26 @@ class AgentLoop:
 
     async def _execute(
         self, call: ToolCall, ctx: ToolContext
-    ) -> tuple[ToolResult | None, str | None, int]:
-        """Execute one call; return ``(result, error_text, elapsed_ms)``."""
+    ) -> tuple[ToolResult | None, str | None, int, dict]:
+        """Execute one call; return ``(result, error_text, elapsed_ms, args)``."""
 
         started = _now()
         args, parse_error = self._parse_arguments(call.arguments)
         if parse_error is not None:
-            return None, parse_error, self._elapsed_ms(started)
+            return None, parse_error, self._elapsed_ms(started), args
 
         try:
             result = await self.registry.execute(call.name, args, ctx)
         except ToolNotFound:
-            return None, f"未知工具：{call.name}", self._elapsed_ms(started)
+            return None, f"未知工具：{call.name}", self._elapsed_ms(started), args
         except ToolDenied:
-            return None, f"无权调用工具：{call.name}", self._elapsed_ms(started)
+            return None, f"无权调用工具：{call.name}", self._elapsed_ms(started), args
         except ToolError as exc:
             return (
                 None,
                 f"工具执行失败（{type(exc).__name__}）：{call.name}",
                 self._elapsed_ms(started),
+                args,
             )
         except Exception as exc:
             # Do not forward raw exception text: it may contain backend
@@ -327,11 +358,17 @@ class AgentLoop:
                 None,
                 f"工具执行失败（{type(exc).__name__}）：{call.name}",
                 self._elapsed_ms(started),
+                args,
             )
 
         if not isinstance(result, ToolResult):
-            return None, f"工具返回了无效结果：{call.name}", self._elapsed_ms(started)
-        return result, None, self._elapsed_ms(started)
+            return (
+                None,
+                f"工具返回了无效结果：{call.name}",
+                self._elapsed_ms(started),
+                args,
+            )
+        return result, None, self._elapsed_ms(started), args
 
     @staticmethod
     def _parse_arguments(raw: Any) -> tuple[dict, str | None]:
@@ -383,12 +420,61 @@ class AgentLoop:
             messages.append(skipped_message)
             session.messages.append(skipped_message)
 
-    def _pending_reply(self, session: Session, content: str | None) -> str:
+    def _pending_reply(
+        self,
+        session: Session,
+        content: str | None,
+        fallback: str = PENDING_REPLY,
+    ) -> str:
         reply = (content or "").strip()
         if reply:
             return reply
-        self._persist_final(session, PENDING_REPLY)
-        return PENDING_REPLY
+        self._persist_final(session, fallback)
+        return fallback
+
+    def _audit_tool_call(
+        self,
+        *,
+        session: Session,
+        role: Any,
+        tool: str,
+        args: dict,
+        result: ToolResult | None,
+        error_text: str | None,
+        elapsed_ms: int,
+    ) -> None:
+        """Write one bounded, redacted audit line; never break the turn."""
+
+        log = getattr(self.audit, "log", None)
+        if not callable(log):
+            return
+        pending = result.pending_action if result is not None else None
+        action_id = (
+            pending.get("action_id")
+            if isinstance(pending, dict)
+            and isinstance(pending.get("action_id"), str)
+            else None
+        )
+        try:
+            log(
+                request_id=self.request_id,
+                session_id=session.session_id,
+                role=role,
+                token_hash=session.token_hash,
+                tool=tool,
+                args_summary=summarize_args(args),
+                status="error" if error_text is not None else "ok",
+                latency_ms=elapsed_ms,
+                action_id=action_id,
+                confirmed=False if action_id else None,
+                result_summary=summarize_tool_result(
+                    None if result is None else result.data,
+                    error=error_text,
+                    pending_action=pending,
+                ),
+            )
+        except Exception:
+            pass
 
     @staticmethod
     def _persist_final(session: Session, reply: str) -> None:

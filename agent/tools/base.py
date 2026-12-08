@@ -83,6 +83,7 @@ class ToolContext:
     config: AgentConfig
     actions: "ActionStore | None" = None
     turn_flags: dict[str, Any] = field(default_factory=dict)
+    request_id: str = ""
 
 
 class ToolError(Exception):

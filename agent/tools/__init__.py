@@ -1,13 +1,12 @@
-"""Assemble the read-only tool catalogue into one registry.
+"""Assemble the read-only and confirmed-action tool catalogues.
 
-Task 13 wires the seven read-tool modules (system, pipelines, alerts, evidence,
-logs, catalog, report) into a single :class:`~agent.tools.base.ToolRegistry`.
-Task 14 appends the ``request_*`` action tools here; nothing in this module
-performs writes.
+The read tools can run anywhere in the loop. The ``request_*`` action tools
+never write: they only freeze a pending action for ``POST /agent/confirm``.
 """
 
 from __future__ import annotations
 
+from .actions import TOOLS as ACTION_TOOLS
 from .alerts import TOOLS as ALERT_TOOLS
 from .base import ToolRegistry, ToolSpec
 from .catalog import TOOLS as CATALOG_TOOLS
@@ -28,8 +27,30 @@ READ_TOOLS: list[ToolSpec] = [
     *REPORT_TOOLS,
 ]
 
+#: Pending-action tools; they create confirmation cards, never execute writes.
+WRITE_REQUEST_TOOLS: list[ToolSpec] = [*ACTION_TOOLS]
+
+#: The full v1 catalogue exposed to dev/impl (read tools + action requests).
+ALL_TOOLS: list[ToolSpec] = [*READ_TOOLS, *WRITE_REQUEST_TOOLS]
+
 
 def build_read_registry() -> ToolRegistry:
-    """Return a fresh registry containing every read-only tool."""
+    """Return a fresh registry containing only the read-only tools."""
 
     return ToolRegistry(READ_TOOLS)
+
+
+def build_registry() -> ToolRegistry:
+    """Return a fresh registry with every read and ``request_*`` tool."""
+
+    return ToolRegistry(ALL_TOOLS)
+
+
+__all__ = [
+    "ACTION_TOOLS",
+    "ALL_TOOLS",
+    "READ_TOOLS",
+    "WRITE_REQUEST_TOOLS",
+    "build_read_registry",
+    "build_registry",
+]

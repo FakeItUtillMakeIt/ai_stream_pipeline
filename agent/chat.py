@@ -5,7 +5,9 @@ resolution, token-bound sessions, the per-session rate limit, the read-tool
 loop, and a hard wall-clock deadline. Sessions are mutated only while holding a
 per-session lock, so concurrent requests for one session cannot interleave
 their message history. A timed-out request is rolled back and returns a
-``request_timeout`` error before any pending action can escape.
+``request_timeout`` error before any pending action can escape. Failed or
+cancelled turns also cancel pending actions created by that turn and drop a
+brand-new session whose first turn never reached the client.
 """
 
 from __future__ import annotations
@@ -213,6 +215,58 @@ def _restore_session(
     session.context.update(context)
 
 
+def _cancel_request_actions(state: Any, request_id: str, session_id: str) -> int:
+    """Best-effort cancellation of pending actions from one failed turn."""
+
+    cancel = getattr(getattr(state, "actions", None), "cancel_request", None)
+    if not callable(cancel):
+        return 0
+    try:
+        return int(cancel(request_id, session_id) or 0)
+    except Exception:
+        return 0
+
+
+def _audit_action_cleanup(
+    state: Any,
+    *,
+    request_id: str,
+    session: Session,
+    role: Role,
+    token_hash: str,
+    count: int,
+) -> None:
+    """Record that a failed turn's pending actions were cancelled."""
+
+    log = getattr(getattr(state, "audit", None), "log", None)
+    if not callable(log):
+        return
+    try:
+        log(
+            request_id=request_id,
+            session_id=session.session_id,
+            role=role,
+            token_hash=token_hash,
+            tool="action_cleanup",
+            args_summary="",
+            status="cancelled",
+            latency_ms=0,
+            action_id=None,
+            confirmed=False,
+            result_summary=f"cancelled_pending_actions:{count}",
+        )
+    except Exception:
+        pass
+
+
+def _reset_session(state: Any, session_id: str, token_hash: str) -> None:
+    """Drop a brand-new session whose first turn never reached the client."""
+
+    reset = getattr(getattr(state, "sessions", None), "reset", None)
+    if callable(reset):
+        reset(session_id, token_hash)
+
+
 router = APIRouter()
 
 
@@ -254,90 +308,120 @@ async def chat(request: Request, payload: ChatRequest):
     else:
         session = state.sessions.get_or_create(None, token_hash, role)
 
-    allowed, retry_after = state.rate_limiter.check(session.session_id)
-    if not allowed:
-        return error_response(
-            429,
-            "rate_limited",
-            _RETRY_MESSAGE,
-            headers={"Retry-After": str(max(1, int(retry_after + 0.999)))},
-        )
-
+    created_new = payload.session_id is None
     request_id = _request_id(request)
-
-    async with state.session_locks.hold(session.session_id):
-        # The session may have expired while this request waited for the lock.
-        live = state.sessions.get(session.session_id, token_hash)
-        if live is None:
-            return error_response(403, "invalid_session", _INVALID_SESSION_MESSAGE)
-        session = live
-        # Re-read the role on the lock-owned session; a cached role may have
-        # been refreshed by a concurrent request.
-        session.role = role
-
-        snapshot_messages = list(session.messages)
-        snapshot_context = dict(session.context)
-        remaining = deadline - _now()
-        if remaining <= 0:
-            return error_response(503, "request_timeout", _TIMEOUT_MESSAGE)
-
-        if not await _acquire_concurrency_slot(state.concurrency, remaining):
+    turn_ok = False
+    response_body: dict[str, Any] | None = None
+    try:
+        allowed, retry_after = state.rate_limiter.check(session.session_id)
+        if not allowed:
             return error_response(
                 429,
-                "concurrency_limited",
-                _CONCURRENCY_MESSAGE,
-                headers={"Retry-After": "1"},
+                "rate_limited",
+                _RETRY_MESSAGE,
+                headers={"Retry-After": str(max(1, int(retry_after + 0.999)))},
             )
 
-        try:
-            try:
-                llm = state.llm_factory()
-            except Exception:
-                return error_response(503, "model_error", _MODEL_ERROR_MESSAGE)
-            if llm is None or not hasattr(llm, "chat"):
-                return error_response(503, "model_error", _MODEL_ERROR_MESSAGE)
+        async with state.session_locks.hold(session.session_id):
+            # The session may have expired while this request waited for the lock.
+            live = state.sessions.get(session.session_id, token_hash)
+            if live is None:
+                return error_response(
+                    403, "invalid_session", _INVALID_SESSION_MESSAGE
+                )
+            session = live
+            # Re-read the role on the lock-owned session; a cached role may have
+            # been refreshed by a concurrent request.
+            session.role = role
 
-            loop = AgentLoop(
-                llm=llm,
-                registry=state.registry,
-                config=config,
-                backend=state.backend,
-                actions=state.actions,
-            )
-
+            snapshot_messages = list(session.messages)
+            snapshot_context = dict(session.context)
             remaining = deadline - _now()
             if remaining <= 0:
                 return error_response(503, "request_timeout", _TIMEOUT_MESSAGE)
 
-            try:
-                result = await asyncio.wait_for(
-                    loop.run(
-                        session,
-                        message,
-                        payload.context.model_dump(),
-                        token,
-                    ),
-                    timeout=remaining,
+            if not await _acquire_concurrency_slot(state.concurrency, remaining):
+                return error_response(
+                    429,
+                    "concurrency_limited",
+                    _CONCURRENCY_MESSAGE,
+                    headers={"Retry-After": "1"},
                 )
-            except asyncio.TimeoutError:
-                _restore_session(session, snapshot_messages, snapshot_context)
-                return error_response(503, "request_timeout", _TIMEOUT_MESSAGE)
-            except Exception:
-                _restore_session(session, snapshot_messages, snapshot_context)
-                return error_response(502, "model_error", _MODEL_ERROR_MESSAGE)
-        finally:
-            # Covers success, model/factory errors, timeouts, and cancellation.
-            state.concurrency.release()
 
-    return {
-        "session_id": session.session_id,
-        "request_id": request_id,
-        "reply": result.reply,
-        "cards": result.cards,
-        "pending_action": result.pending_action,
-        "trace": result.trace,
-        "usage": result.usage,
-    }
+            try:
+                try:
+                    llm = state.llm_factory()
+                except Exception:
+                    return error_response(503, "model_error", _MODEL_ERROR_MESSAGE)
+                if llm is None or not hasattr(llm, "chat"):
+                    return error_response(503, "model_error", _MODEL_ERROR_MESSAGE)
+
+                loop = AgentLoop(
+                    llm=llm,
+                    registry=state.registry,
+                    config=config,
+                    backend=state.backend,
+                    actions=state.actions,
+                    audit=state.audit,
+                    request_id=request_id,
+                )
+
+                remaining = deadline - _now()
+                if remaining <= 0:
+                    return error_response(503, "request_timeout", _TIMEOUT_MESSAGE)
+
+                try:
+                    result = await asyncio.wait_for(
+                        loop.run(
+                            session,
+                            message,
+                            payload.context.model_dump(),
+                            token,
+                        ),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    _restore_session(session, snapshot_messages, snapshot_context)
+                    return error_response(503, "request_timeout", _TIMEOUT_MESSAGE)
+                except Exception:
+                    _restore_session(session, snapshot_messages, snapshot_context)
+                    return error_response(502, "model_error", _MODEL_ERROR_MESSAGE)
+            finally:
+                # Covers success, model/factory errors, timeouts, and cancellation.
+                state.concurrency.release()
+
+        turn_ok = True
+        response_body = {
+            "session_id": session.session_id,
+            "request_id": request_id,
+            "reply": result.reply,
+            "cards": result.cards,
+            "pending_action": result.pending_action,
+            "trace": result.trace,
+            "usage": result.usage,
+        }
+    finally:
+        if not turn_ok:
+            # A failed/timed-out/cancelled turn must not leave a pending action
+            # that the model can later trick the user into confirming.
+            cancelled = _cancel_request_actions(
+                state, request_id, session.session_id
+            )
+            if cancelled:
+                _audit_action_cleanup(
+                    state,
+                    request_id=request_id,
+                    session=session,
+                    role=role,
+                    token_hash=token_hash,
+                    count=cancelled,
+                )
+            # A brand-new session whose first turn failed is not kept around:
+            # the client never received its id, so it can only be orphan state.
+            if created_new:
+                _reset_session(state, session.session_id, token_hash)
+
+    return response_body
 
 
 __all__ = [

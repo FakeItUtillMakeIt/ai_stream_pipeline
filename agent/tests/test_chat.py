@@ -124,8 +124,14 @@ class FakeBackend:
         body: dict,
         timeout_s: float | None = None,
     ) -> dict:
+        if path == "/api/v1/pipeline/status":
+            # A status probe is a read; it is not one of the write families.
+            self.calls.append(
+                {"path": path, "token": token, "body": body, "timeout_s": timeout_s}
+            )
+            return {"id": body.get("id"), "running": True}
         self.writes.append((path, body))
-        raise AssertionError(f"task 13 must never write to the backend: {path}")
+        raise AssertionError(f"task 13 reads only; chat must never write: {path}")
 
 
 class FakeLLM:
@@ -173,6 +179,17 @@ class FakeLLM:
         return turn
 
 
+class FakeAudit:
+    """In-memory audit sink; tests must not write into the repo state dir."""
+
+    def __init__(self) -> None:
+        self.lines: list[dict[str, Any]] = []
+
+    def log(self, **fields: Any) -> dict[str, Any]:
+        self.lines.append(dict(fields))
+        return dict(fields)
+
+
 def make_app(
     *,
     backend: FakeBackend | None = None,
@@ -184,6 +201,8 @@ def make_app(
 ):
     backend = backend if backend is not None else FakeBackend()
     llm = llm if llm is not None else FakeLLM([text_turn("好的。")])
+    if "audit" not in overrides:
+        overrides["audit"] = FakeAudit()
     app = create_app(
         config if config is not None else make_config(),
         backend=backend,
@@ -296,7 +315,8 @@ def test_chat_happy_path_returns_exact_contract_and_runs_tool() -> None:
     assert ctx.role == "dev"
     assert ctx.token == TOKEN_DEV
     assert ctx.session.context == {"view": "impl", "pipeline_id": "p1", "alert_uid": None}
-    assert ctx.actions is None
+    assert ctx.actions is app.state.actions
+    assert ctx.actions is not None
 
     # Only the injected backend was used, and nothing was written.
     assert backend.writes == []
@@ -685,7 +705,7 @@ def test_default_registry_contains_only_read_tools() -> None:
     } == set(names)
 
 
-def test_request_tool_is_unknown_and_never_executes_a_write() -> None:
+def test_request_tool_creates_a_pending_action_and_never_executes_a_write() -> None:
     llm = FakeLLM(
         [
             AssistantTurn(
@@ -698,7 +718,6 @@ def test_request_tool_is_unknown_and_never_executes_a_write() -> None:
                     )
                 ],
             ),
-            text_turn("没有执行任何写操作。"),
         ]
     )
     app, backend, _ = make_app(llm=llm)
@@ -708,11 +727,13 @@ def test_request_tool_is_unknown_and_never_executes_a_write() -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert body["pending_action"] is None
-    assert body["reply"] == "没有执行任何写操作。"
+    assert body["pending_action"] is not None
+    assert body["pending_action"]["tool"] == "stop_pipeline"
+    assert body["pending_action"]["target"] == "p1"
     assert body["trace"][0]["tool"] == "request_stop_pipeline"
-    assert body["trace"][0]["status"] == "error"
-    assert "未知工具" in body["trace"][0]["error"]
+    assert body["trace"][0]["status"] == "ok"
+    assert body["cards"][0]["type"] == "confirm"
+    # Chat only created the pending action; no write endpoint was called.
     assert backend.writes == []
 
 

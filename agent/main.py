@@ -13,6 +13,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import __version__
+from .actions import ActionStore, router as actions_router
+from .audit import AuditLogger
 from .backend import BackendClient
 from .chat import (
     CONCURRENCY_LIMIT,
@@ -24,7 +26,7 @@ from .chat import (
 from .config import AgentConfig, load_config
 from .llm import LLMClient
 from .sessions import SessionStore
-from .tools import build_read_registry
+from .tools import build_registry
 from .tools.base import ToolRegistry
 
 BACKEND_HEALTH_TIMEOUT_S = 2.0
@@ -104,10 +106,13 @@ def create_app(
     arguments replace individual :class:`AgentConfig` fields so tests and later
     wiring can inject settings without touching the environment. Dependency
     overrides (``backend``, ``llm``, ``sessions``, ``registry``, ``actions``,
-    ``audit``, ``rate_limiter``, ``concurrency``) let tests substitute fakes;
-    ``concurrency`` defaults to one app-wide ``Semaphore(4)``; everything except
-    ``llm`` is used as-is, while ``llm`` may be an instance or a zero-argument
-    factory called once per request.
+    ``audit``, ``rate_limiter``, ``concurrency``) let tests substitute fakes.
+    Defaults are a per-request ``LLMClient``, a 30-minute ``SessionStore``, the
+    full read+``request_*`` registry, a 120s ``ActionStore``, and a JSONL
+    ``AuditLogger`` under ``config.audit_dir``. ``concurrency`` defaults to one
+    app-wide ``Semaphore(4)``; everything except ``llm`` is used as-is, while
+    ``llm`` may be an instance or a zero-argument factory called once per
+    request.
     """
 
     if config is None:
@@ -131,7 +136,17 @@ def create_app(
         if sessions is not None
         else SessionStore(ttl_s=config.session_ttl_min * 60)
     )
-    registry = registry if registry is not None else build_read_registry()
+    registry = registry if registry is not None else build_registry()
+    actions = (
+        actions
+        if actions is not None
+        else ActionStore(ttl_s=config.pending_ttl_s)
+    )
+    audit = (
+        audit
+        if audit is not None
+        else AuditLogger(config.audit_dir, tz=config.tz)
+    )
     rate_limiter = (
         rate_limiter if rate_limiter is not None else SessionRateLimiter()
     )
@@ -187,6 +202,7 @@ def create_app(
         }
 
     app.include_router(chat_router)
+    app.include_router(actions_router)
 
     return app
 
