@@ -3,7 +3,8 @@
 Each line is written to ``<audit_dir>/audit-YYYYMMDD.jsonl`` in the configured
 timezone. The record is deliberately metadata-only: a bounded, redacted
 ``args_summary`` and ``result_summary``, never the raw bearer token, full
-conversation, or full tool payload. Action lines carry the action id and
+conversation, or full tool payload. The model-supplied ``tool`` name is
+redacted and capped at 64 chars. Action lines carry the action id and
 confirmation decision; the token is represented only by its SHA-256 hash.
 """
 
@@ -24,6 +25,7 @@ from .redact import redact_obj, redact_text
 
 ARGS_SUMMARY_MAX = 500
 RESULT_SUMMARY_MAX = 300
+TOOL_MAX = 64
 
 
 def _zone(tz: str):
@@ -141,7 +143,10 @@ class AuditLogger:
             "session_id": session_id,
             "role": role,
             "token_hash": token_hash,
-            "tool": tool,
+            "tool": _bounded(
+                redact_text(tool if isinstance(tool, str) else str(tool)),
+                TOOL_MAX,
+            ),
             "args_summary": _bounded(
                 redact_text(args_summary or ""), ARGS_SUMMARY_MAX
             ),
@@ -173,6 +178,7 @@ class AuditLogger:
 __all__ = [
     "ARGS_SUMMARY_MAX",
     "RESULT_SUMMARY_MAX",
+    "TOOL_MAX",
     "AuditLogger",
     "summarize_action_result",
     "summarize_args",

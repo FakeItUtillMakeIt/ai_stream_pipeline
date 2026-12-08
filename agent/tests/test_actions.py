@@ -355,11 +355,14 @@ def test_chat_text_cannot_confirm_or_execute_a_pending_action() -> None:
 
 
 def test_pipeline_noop_at_create_returns_no_pending_action() -> None:
+    audit = FakeAudit()
     backend = FakeBackend(pipelines={"p2": False})
     llm = FakeLLM(
         [action_turn("request_stop_pipeline", {"pipeline_id": "p2"})]
     )
-    app, backend, _, actions, _ = make_app(backend=backend, llm=llm)
+    app, backend, _, actions, audit = make_app(
+        backend=backend, llm=llm, audit=audit
+    )
 
     with TestClient(app) as client:
         response = chat(client, message="停止 p2")
@@ -370,11 +373,21 @@ def test_pipeline_noop_at_create_returns_no_pending_action() -> None:
     assert body["reply"] == "管线已停止，无需重复操作"
     assert body["cards"][0]["type"] == "action_result"
     assert body["cards"][0]["data"]["status"] == "noop"
+    assert body["trace"][0]["tool"] == "request_stop_pipeline"
+    assert body["trace"][0]["status"] == "error"
+    assert body["trace"][0]["error"] == "管线已停止，无需重复操作"
     assert backend.writes == []
     assert actions._actions == {}
+    # A no-op created nothing, but it is audited as an error rather than a
+    # successful stop request.
+    assert len(audit.lines) == 1
+    assert audit.lines[0]["status"] == "error"
+    assert audit.lines[0]["action_id"] is None
+    assert audit.lines[0]["result_summary"] == "管线已停止，无需重复操作"
 
 
 def test_unknown_pipeline_is_a_tool_error_not_a_pending_action() -> None:
+    audit = FakeAudit()
     backend = FakeBackend(pipelines={"p1": True})
     llm = FakeLLM(
         [
@@ -382,7 +395,9 @@ def test_unknown_pipeline_is_a_tool_error_not_a_pending_action() -> None:
             text_turn("没有找到该管线。"),
         ]
     )
-    app, backend, _, actions, _ = make_app(backend=backend, llm=llm)
+    app, backend, _, actions, audit = make_app(
+        backend=backend, llm=llm, audit=audit
+    )
 
     with TestClient(app) as client:
         response = chat(client, message="停止 missing")
@@ -392,9 +407,14 @@ def test_unknown_pipeline_is_a_tool_error_not_a_pending_action() -> None:
     assert body["pending_action"] is None
     assert body["reply"] == "没有找到该管线。"
     assert body["trace"][0]["tool"] == "request_stop_pipeline"
-    assert body["trace"][0]["status"] == "ok"
+    assert body["trace"][0]["status"] == "error"
+    assert "不存在" in body["trace"][0]["error"]
     assert backend.writes == []
     assert actions._actions == {}
+    assert len(audit.lines) == 1
+    assert audit.lines[0]["status"] == "error"
+    assert audit.lines[0]["action_id"] is None
+    assert "不存在" in audit.lines[0]["result_summary"]
 
 
 # --------------------------------------------------------------------------- #
@@ -1112,3 +1132,43 @@ def test_registry_exposes_the_three_action_tools_only() -> None:
             spec["function"]["name"] for spec in build_registry().specs(role)
         }
         assert set(action_names) <= names
+
+
+def test_denied_tool_is_audited_as_error() -> None:
+    async def handler(args: dict, ctx: ToolContext) -> ToolResult:
+        return ToolResult(data={"ok": True})
+
+    registry = ToolRegistry(
+        [
+            ToolSpec(
+                name="dev_only_read",
+                description="Dev-only test tool.",
+                parameters={"type": "object", "properties": {}},
+                roles=frozenset({"dev"}),
+                read_only=True,
+                handler=handler,
+            )
+        ]
+    )
+    audit = FakeAudit()
+    backend = FakeBackend(pipelines={"p1": True})
+    llm = FakeLLM(
+        [action_turn("dev_only_read", {}), text_turn("无权调用该工具。")]
+    )
+    app, backend, _, _, audit = make_app(
+        backend=backend, llm=llm, registry=registry, audit=audit
+    )
+
+    with TestClient(app) as client:
+        response = chat(client, token=TOKEN_IMPL, message="调用工具")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["trace"][0]["tool"] == "dev_only_read"
+    assert body["trace"][0]["status"] == "error"
+    assert "无权调用工具" in body["trace"][0]["error"]
+    assert backend.writes == []
+    assert len(audit.lines) == 1
+    assert audit.lines[0]["tool"] == "dev_only_read"
+    assert audit.lines[0]["status"] == "error"
+    assert "无权调用工具" in audit.lines[0]["result_summary"]

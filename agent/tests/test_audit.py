@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from agent import auth
 from agent.actions import ActionStore
-from agent.audit import AuditLogger
+from agent.audit import TOOL_MAX, AuditLogger
 from agent.backend import BackendError
 from agent.config import AgentConfig
 from agent.llm import AssistantTurn, ToolCall
@@ -218,6 +218,62 @@ def test_audit_failure_is_non_fatal(tmp_path: Path) -> None:
     logger = AuditLogger(str(not_a_directory), clock=FakeAuditClock())
 
     assert logger.log(tool="list_pipelines", status="ok") is None
+
+
+def test_unknown_tool_name_is_bounded_and_redacted_in_audit(
+    tmp_path: Path,
+) -> None:
+    secret = "sk-audit-toolname-SECRET-123456"
+    bad_name = "unknown_tool " + secret + " " + "x" * 100
+    logger = AuditLogger(
+        str(tmp_path / "agent_state"),
+        tz="UTC",
+        clock=FakeAuditClock(1_700_000_000.0),
+    )
+    backend = FakeBackend()
+    llm = FakeLLM(
+        [
+            AssistantTurn(
+                content=None,
+                tool_calls=[
+                    ToolCall(id="call_bad", name=bad_name, arguments="{}")
+                ],
+            ),
+            AssistantTurn(content="没有该工具。", tool_calls=[]),
+        ]
+    )
+    app = create_app(
+        make_config(),
+        backend=backend,
+        llm=llm,
+        sessions=SessionStore(ttl_s=60),
+        registry=build_registry(),
+        actions=ActionStore(clock=FakeAuditClock()),
+        audit=logger,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/agent/chat",
+            json={"message": "调用工具", "context": {"view": "impl"}},
+            headers={"Authorization": f"Bearer {TOKEN_DEV}"},
+        )
+        assert response.status_code == 200
+
+    lines = read_audit_lines(tmp_path / "agent_state")
+    assert len(lines) == 1
+    line = lines[0]
+    assert line["tool"] != bad_name
+    assert secret not in line["tool"]
+    assert "sk-" not in line["tool"]
+    assert len(line["tool"]) <= TOOL_MAX
+    assert line["status"] == "error"
+    assert "未知工具" in line["result_summary"]
+    raw = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (tmp_path / "agent_state").glob("audit-*.jsonl")
+    )
+    assert secret not in raw
 
 
 def test_chat_and_confirm_audit_lines_never_contain_token_or_conversation(

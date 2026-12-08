@@ -227,14 +227,24 @@ class AgentLoop:
                 result, error_text, elapsed_ms, parsed_args = await self._execute(
                     call, tool_ctx
                 )
-                status = "error" if error_text is not None else "ok"
+                # A tool can report a business-level rejection/no-op without
+                # raising. Auditors must not see that as a successful call, so
+                # trace/audit use the explicit data error while retry accounting
+                # keeps its existing exception-only semantics.
+                data_error = (
+                    self._data_result_error(call.name, result)
+                    if error_text is None
+                    else None
+                )
+                audit_error = error_text if error_text is not None else data_error
+                status = "error" if audit_error is not None else "ok"
                 trace_item: dict[str, Any] = {
                     "tool": call.name,
                     "status": status,
                     "ms": elapsed_ms,
                 }
-                if error_text is not None:
-                    trace_item["error"] = error_text
+                if audit_error is not None:
+                    trace_item["error"] = audit_error
                 trace.append(trace_item)
                 self._audit_tool_call(
                     session=session,
@@ -242,7 +252,7 @@ class AgentLoop:
                     tool=call.name,
                     args=parsed_args,
                     result=result,
-                    error_text=error_text,
+                    error_text=audit_error,
                     elapsed_ms=elapsed_ms,
                 )
 
@@ -293,13 +303,33 @@ class AgentLoop:
                         usage=usage,
                     )
                 if call.name.startswith("request_"):
-                    # A successful action tool without pending_action should
-                    # still stop; never let the model loop on an action. A
-                    # handler-level error (bad/missing target) created nothing,
-                    # so the model may explain or correct it first.
+                    # Contract: request_* carries pending_action only when it
+                    # successfully created one. No-op/data-error results create
+                    # nothing, are audited as errors, and must never execute or
+                    # fake a confirmation prompt.
                     data = result.data if result is not None else {}
                     if isinstance(data, dict) and data.get("error"):
                         continue
+                    if isinstance(data, dict) and data.get("status") == "noop":
+                        self._skip_remaining(
+                            turn.tool_calls[index + 1 :],
+                            messages,
+                            session,
+                            "未执行：目标已是目标状态",
+                        )
+                        fallback = "未执行：目标已是目标状态"
+                        message = data.get("message")
+                        if isinstance(message, str) and message.strip():
+                            fallback = message.strip()
+                        reply = self._pending_reply(
+                            session, turn.content, fallback
+                        )
+                        return ChatResult(
+                            reply=reply,
+                            cards=cards,
+                            trace=trace,
+                            usage=usage,
+                        )
                     self._skip_remaining(
                         turn.tool_calls[index + 1 :],
                         messages,
@@ -397,6 +427,28 @@ class AgentLoop:
         if len(text) > MAX_TOOL_CONTENT_CHARS:
             return text[:MAX_TOOL_CONTENT_CHARS]
         return text
+
+    @staticmethod
+    def _data_result_error(tool: str, result: ToolResult | None) -> str | None:
+        """Return an explicit business error/no-op carried in tool data.
+
+        ``request_*`` returns ``pending_action`` only when it created one. The
+        rejected/no-op paths return data instead of raising; they must still be
+        visible as error-status trace/audit entries, even though the model gets
+        the data payload unchanged.
+        """
+
+        if result is None or not isinstance(result.data, dict):
+            return None
+        error = result.data.get("error")
+        if isinstance(error, str) and error.strip():
+            return error.strip()
+        if tool.startswith("request_") and result.data.get("status") == "noop":
+            message = result.data.get("message")
+            if isinstance(message, str) and message.strip():
+                return message.strip()
+            return "未执行：目标已是目标状态"
+        return None
 
     @staticmethod
     def _tool_message(call: ToolCall, data: dict) -> dict:

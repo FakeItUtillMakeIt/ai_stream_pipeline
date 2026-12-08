@@ -77,6 +77,8 @@ def _noop(tool: str, target: str) -> ToolResult:
 
 
 def _pending_result(action: Any) -> ToolResult:
+    # Contract: only this path returns pending_action. _error/_noop create
+    # nothing and must never be treated as a confirmation prompt.
     pending = action.public()
     data = {"status": "pending_confirmation", **pending}
     return ToolResult(
