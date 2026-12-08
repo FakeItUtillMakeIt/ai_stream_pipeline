@@ -10,97 +10,23 @@ the in-memory cap.
 
 from __future__ import annotations
 
-import time
-from datetime import datetime, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from ..cards import card, role_actions
+from ..ranges import RangeError as _ArgError, resolve_range
 from ..redact import redact_text
+from ..reporting import HISTORY_STATS_PATH, normalize_history_stats
 from .base import ALL_ROLES, ToolContext, ToolResult, ToolSpec
 
 ALERTS_PATH = "/api/v1/alerts"
-HISTORY_STATS_PATH = "/api/v1/alerts/history/stats"
 
 DEFAULT_ALERT_LIMIT = 20
 MAX_ALERT_LIMIT = 100
-MAX_RANGE_MS = 31 * 86400 * 1000
 
 _ALERT_STATUSES = {"all", "new", "ack", "dismiss", "resolve"}
 _CAVEAT = (
     "告警明细来自内存最近 500 条记录；完整区间计数请使用 get_alert_stats。"
 )
-
-
-class _ArgError(ValueError):
-    """An invalid tool argument that should become an error tool result."""
-
-
-def _zone(tz_name: str):
-    try:
-        return ZoneInfo(tz_name)
-    except Exception:
-        return timezone.utc
-
-
-def _today_range_ms(tz_name: str) -> tuple[int, int]:
-    """Return [today 00:00, now] in epoch milliseconds for ``tz_name``."""
-
-    zone = _zone(tz_name)
-    now = datetime.now(zone)
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    from_ms = int(start.timestamp() * 1000)
-    to_ms = max(from_ms, int(now.timestamp() * 1000))
-    return from_ms, to_ms
-
-
-def _day_start_ms(value_ms: int, tz_name: str) -> int:
-    zone = _zone(tz_name)
-    value = datetime.fromtimestamp(value_ms / 1000, zone)
-    start = value.replace(hour=0, minute=0, second=0, microsecond=0)
-    return int(start.timestamp() * 1000)
-
-
-def _epoch_ms(value: Any, name: str) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise _ArgError(f"{name} 必须是 epoch 毫秒整数")
-    if value <= 0:
-        raise _ArgError(f"{name} 必须大于 0")
-    return value
-
-
-def _range_ms(
-    args: dict,
-    tz_name: str,
-    *,
-    source: str,
-) -> tuple[int, int, list[dict]]:
-    """Resolve optional from/to, defaulting to today and capping at 31 days."""
-
-    from_ms = _epoch_ms(args.get("from"), "from")
-    to_ms = _epoch_ms(args.get("to"), "to")
-    warnings: list[dict] = []
-
-    if from_ms is None and to_ms is None:
-        today_from, today_to = _today_range_ms(tz_name)
-        return today_from, today_to, warnings
-    if from_ms is None:
-        from_ms = _day_start_ms(to_ms, tz_name)  # type: ignore[arg-type]
-    if to_ms is None:
-        to_ms = int(time.time() * 1000)
-    if to_ms < from_ms:
-        raise _ArgError("to 必须大于等于 from")
-    if to_ms - from_ms > MAX_RANGE_MS:
-        from_ms = to_ms - MAX_RANGE_MS
-        warnings.append(
-            {
-                "source": source,
-                "error": "时间范围超过 31 天，已截取最近 31 天",
-            }
-        )
-    return from_ms, to_ms, warnings
 
 
 def _optional_pipeline_id(args: dict) -> str | None:
@@ -178,70 +104,6 @@ def _normalize_alert(item: Any) -> dict | None:
     }
 
 
-def _int_map(value: Any) -> dict[str, int]:
-    if not isinstance(value, dict):
-        return {}
-    result: dict[str, int] = {}
-    for key, item in value.items():
-        if (
-            isinstance(key, str)
-            and isinstance(item, int)
-            and not isinstance(item, bool)
-        ):
-            result[key] = item
-    return result
-
-
-def _normalize_stats(
-    payload: Any,
-    *,
-    from_ms: int,
-    to_ms: int,
-    warnings: list[dict],
-) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        warnings.append(
-            {"source": HISTORY_STATS_PATH, "error": "invalid stats payload"}
-        )
-        payload = {}
-
-    raw_total = payload.get("total")
-    if isinstance(raw_total, int) and not isinstance(raw_total, bool):
-        total = raw_total
-    else:
-        total = 0
-        warnings.append(
-            {"source": HISTORY_STATS_PATH, "error": "missing total"}
-        )
-
-    raw_days = payload.get("by_day")
-    by_day: list[dict[str, Any]] = []
-    if isinstance(raw_days, list):
-        for raw_day in raw_days:
-            if not isinstance(raw_day, dict):
-                continue
-            date = raw_day.get("date")
-            count = raw_day.get("total")
-            if (
-                isinstance(date, str)
-                and isinstance(count, int)
-                and not isinstance(count, bool)
-            ):
-                by_day.append({"date": date, "total": count})
-
-    return {
-        "total": total,
-        "by_status": _int_map(payload.get("by_status")),
-        "by_type": _int_map(payload.get("by_type")),
-        "by_pipeline": _int_map(payload.get("by_pipeline")),
-        "by_day": by_day,
-        "from_ms": from_ms,
-        "to_ms": to_ms,
-        "truncated": payload.get("truncated") is True,
-        "warnings": warnings,
-    }
-
-
 # ---------------------------------------------------------------------------
 # Tool handlers
 # ---------------------------------------------------------------------------
@@ -251,7 +113,7 @@ async def _query_alerts(args: dict, ctx: ToolContext) -> ToolResult:
     if not isinstance(args, dict):
         args = {}
     try:
-        from_ms, to_ms, warnings = _range_ms(
+        from_ms, to_ms, warnings = resolve_range(
             args, ctx.config.tz, source=ALERTS_PATH
         )
     except _ArgError as exc:
@@ -319,7 +181,7 @@ async def _get_alert_stats(args: dict, ctx: ToolContext) -> ToolResult:
     if not isinstance(args, dict):
         args = {}
     try:
-        from_ms, to_ms, warnings = _range_ms(
+        from_ms, to_ms, warnings = resolve_range(
             args, ctx.config.tz, source=HISTORY_STATS_PATH
         )
     except _ArgError as exc:
@@ -333,7 +195,7 @@ async def _get_alert_stats(args: dict, ctx: ToolContext) -> ToolResult:
     payload = await ctx.backend.get_json(
         HISTORY_STATS_PATH, ctx.token, params=params
     )
-    data = _normalize_stats(
+    data = normalize_history_stats(
         payload, from_ms=from_ms, to_ms=to_ms, warnings=warnings
     )
     return ToolResult(

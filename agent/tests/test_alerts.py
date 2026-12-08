@@ -429,6 +429,91 @@ async def test_list_evidence_marks_missing_and_keeps_all_when_retention_off() ->
     assert result.data["missing"] is False
     assert result.data["expired_count"] == 0
     assert [item["name"] for item in result.data["files"]] == ["ancient.mp4"]
+    assert not [
+        warning
+        for warning in result.data["warnings"]
+        if "retention_hours" in warning["error"]
+    ]
+
+
+async def test_list_evidence_marks_all_expired_without_calling_it_missing() -> None:
+    now = int(time.time() * 1000)
+    routes = {
+        EVIDENCE_PATH: {
+            "pipeline": "p1",
+            "total": 2,
+            "has_more": False,
+            "retention_hours": 24,
+            "files": [
+                {
+                    "dir_index": 0,
+                    "name": "old-1.jpg",
+                    "kind": "image",
+                    "size": 10,
+                    "mtime_ms": now - 3 * 86400 * 1000,
+                },
+                {
+                    "dir_index": 1,
+                    "name": "old-2.mp4",
+                    "kind": "video",
+                    "size": 20,
+                    "mtime_ms": now - 2 * 86400 * 1000,
+                },
+            ],
+        }
+    }
+
+    result = await tool("list_evidence").handler(
+        {"pipeline_id": "p1"}, make_ctx(route_handler(routes))
+    )
+
+    assert result.data["files"] == []
+    assert result.data["retained_count"] == 0
+    assert result.data["returned"] == 2
+    assert result.data["expired"] is True
+    assert result.data["expired_count"] == 2
+    assert result.data["missing"] is False
+    assert "已过期" in result.data["notice"]
+
+
+async def test_list_evidence_warns_when_retention_metadata_is_unusable() -> None:
+    now = int(time.time() * 1000)
+    file_entry = {
+        "dir_index": 0,
+        "name": "ancient.mp4",
+        "kind": "video",
+        "size": 1,
+        "mtime_ms": now - 90 * 86400 * 1000,
+    }
+
+    for raw_retention in ("missing", "24", True, -1):
+        payload = {
+            "pipeline": "p1",
+            "total": 1,
+            "has_more": False,
+            "files": [file_entry],
+        }
+        if raw_retention != "missing":
+            payload["retention_hours"] = raw_retention
+        routes = {EVIDENCE_PATH: payload}
+
+        result = await tool("list_evidence").handler(
+            {"pipeline_id": "p1"}, make_ctx(route_handler(routes))
+        )
+
+        # Retention is unknown/invalid, so expiry cannot be inferred; the old
+        # file is kept and the caller is warned rather than silently trusting
+        # "retention off".
+        assert result.data["retention_hours"] == 0
+        assert result.data["expired"] is False
+        assert [item["name"] for item in result.data["files"]] == [
+            "ancient.mp4"
+        ]
+        assert any(
+            warning["source"] == EVIDENCE_PATH
+            and "retention_hours" in warning["error"]
+            for warning in result.data["warnings"]
+        )
 
 
 async def test_list_evidence_requires_a_pipeline_id() -> None:

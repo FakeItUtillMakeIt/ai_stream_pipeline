@@ -11,11 +11,10 @@ list itself is required.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from ..cards import card, role_actions
+from ..ranges import today_range_ms
 from ..redact import redact_text
 from .base import ALL_ROLES, ToolContext, ToolResult, ToolSpec
 from .pipelines import (
@@ -45,20 +44,6 @@ _NUMERIC_SYSTEM_KEYS = (
     "uptime_s",
     "cpu_cores",
 )
-
-
-def _today_range_ms(tz_name: str) -> tuple[int, int]:
-    """Return [today 00:00, now] in epoch milliseconds for ``tz_name``."""
-
-    try:
-        zone = ZoneInfo(tz_name)
-    except Exception:
-        zone = timezone.utc
-    now = datetime.now(zone)
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    from_ms = int(start.timestamp() * 1000)
-    to_ms = max(from_ms, int(now.timestamp() * 1000))
-    return from_ms, to_ms
 
 
 def _health_summary(payload: Any) -> dict[str, Any] | None:
@@ -181,7 +166,7 @@ def _recent_alerts(payload: Any, limit: int = 5) -> list[dict[str, Any]]:
 
 
 async def _get_situation(args: dict, ctx: ToolContext) -> ToolResult:
-    from_ms, to_ms = _today_range_ms(ctx.config.tz)
+    from_ms, to_ms = today_range_ms(ctx.config.tz)
     warnings: list[dict] = []
 
     results = await asyncio.gather(

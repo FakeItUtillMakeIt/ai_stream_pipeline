@@ -4,6 +4,10 @@ Only the retention-aware metadata from ``/api/v1/evidence/list`` is exposed:
 frontend links are built from ``{pipeline, dir, name}`` and file bytes/content
 are never fetched or embedded. Files older than the server-reported retention
 window are marked expired and excluded from the card's retained-file links.
+
+Retention metadata is authoritative: when ``retention_hours`` is absent or not
+an integer, the tool warns and keeps all returned files rather than silently
+pretending that retention is disabled.
 """
 
 from __future__ import annotations
@@ -11,7 +15,9 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from ..backend import BackendClient
 from ..cards import card, role_actions
+from ..ranges import RangeError as _ArgError, resolve_optional_range
 from ..redact import redact_text
 from .base import ALL_ROLES, ToolContext, ToolResult, ToolSpec
 
@@ -19,12 +25,7 @@ EVIDENCE_PATH = "/api/v1/evidence/list"
 
 DEFAULT_EVIDENCE_LIMIT = 50
 MAX_EVIDENCE_LIMIT = 200
-MAX_RANGE_MS = 31 * 86400 * 1000
 _EVIDENCE_KINDS = {"all", "image", "video", "other"}
-
-
-class _ArgError(ValueError):
-    """An invalid tool argument that should become an error tool result."""
 
 
 def _require_pipeline_id(args: Any) -> str | None:
@@ -42,34 +43,6 @@ def _bounded_limit(args: dict, default: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         return default
     return max(1, min(value, maximum))
-
-
-def _epoch_ms(value: Any, name: str) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise _ArgError(f"{name} 必须是 epoch 毫秒整数")
-    if value <= 0:
-        raise _ArgError(f"{name} 必须大于 0")
-    return value
-
-
-def _range_ms(args: dict) -> tuple[int | None, int | None, list[dict]]:
-    from_ms = _epoch_ms(args.get("from"), "from")
-    to_ms = _epoch_ms(args.get("to"), "to")
-    warnings: list[dict] = []
-    if from_ms is not None and to_ms is not None:
-        if to_ms < from_ms:
-            raise _ArgError("to 必须大于等于 from")
-        if to_ms - from_ms > MAX_RANGE_MS:
-            from_ms = to_ms - MAX_RANGE_MS
-            warnings.append(
-                {
-                    "source": EVIDENCE_PATH,
-                    "error": "时间范围超过 31 天，已截取最近 31 天",
-                }
-            )
-    return from_ms, to_ms, warnings
 
 
 def _int(value: Any, default: int = 0) -> int:
@@ -115,53 +88,52 @@ def _link(item: dict) -> dict:
     }
 
 
-async def _list_evidence(args: dict, ctx: ToolContext) -> ToolResult:
-    if not isinstance(args, dict):
-        args = {}
-    pipeline_id = _require_pipeline_id(args)
-    if pipeline_id is None:
-        return ToolResult(data={"error": "需要提供有效的 pipeline_id"})
+def _retention_hours(payload: Any, warnings: list[dict]) -> int:
+    """Read ``retention_hours``, warning when it cannot be trusted."""
 
-    try:
-        from_ms, to_ms, warnings = _range_ms(args)
-    except _ArgError as exc:
-        return ToolResult(data={"error": str(exc)})
-
-    kind = args.get("kind")
-    if isinstance(kind, str) and kind.strip():
-        kind = kind.strip().lower()
-        if kind not in _EVIDENCE_KINDS:
-            return ToolResult(
-                data={"error": "kind 必须是 all|image|video|other"}
+    raw = payload.get("retention_hours") if isinstance(payload, dict) else None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if raw < 0:
+            warnings.append(
+                {
+                    "source": EVIDENCE_PATH,
+                    "error": (
+                        "invalid retention_hours（负数），"
+                        "无法判断证据是否过期"
+                    ),
+                }
             )
-        if kind == "all":
-            kind = None
+            return 0
+        return raw
+    if raw is None:
+        message = "missing retention_hours，无法判断证据是否过期"
     else:
-        kind = None
+        message = "invalid retention_hours，无法判断证据是否过期"
+    warnings.append({"source": EVIDENCE_PATH, "error": message})
+    return 0
 
-    limit = _bounded_limit(
-        args, DEFAULT_EVIDENCE_LIMIT, MAX_EVIDENCE_LIMIT
-    )
-    params: dict[str, Any] = {"pipeline": pipeline_id, "limit": limit}
-    if kind:
-        params["kind"] = kind
-    if from_ms is not None:
-        params["from"] = from_ms
-    if to_ms is not None:
-        params["to"] = to_ms
 
-    payload = await ctx.backend.get_json(EVIDENCE_PATH, ctx.token, params=params)
+def normalize_evidence(
+    payload: Any,
+    pipeline_id: str,
+    *,
+    kind: str | None = None,
+    warnings: list[dict] | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Normalize one evidence-list response into retained links and counts."""
+
+    if warnings is None:
+        warnings = []
     raw_files = payload.get("files") if isinstance(payload, dict) else None
     if not isinstance(raw_files, list):
         warnings.append({"source": EVIDENCE_PATH, "error": "missing files"})
         raw_files = []
 
-    retention = payload.get("retention_hours") if isinstance(payload, dict) else 0
-    retention_hours = _int(retention)
-    if retention_hours < 0:
-        retention_hours = 0
+    retention_hours = _retention_hours(payload, warnings)
+    cutoff_now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     cutoff_ms = (
-        int(time.time() * 1000) - retention_hours * 3600 * 1000
+        cutoff_now_ms - retention_hours * 3600 * 1000
         if retention_hours > 0
         else None
     )
@@ -212,7 +184,7 @@ async def _list_evidence(args: dict, ctx: ToolContext) -> ToolResult:
     else:
         notice = ""
 
-    data: dict[str, Any] = {
+    return {
         "pipeline": pipeline_id,
         "files": retained,
         "returned": len(normalized),
@@ -226,6 +198,83 @@ async def _list_evidence(args: dict, ctx: ToolContext) -> ToolResult:
         "notice": notice,
         "warnings": warnings,
     }
+
+
+async def fetch_evidence(
+    backend: BackendClient,
+    token: str,
+    pipeline_id: str,
+    *,
+    from_ms: int | None = None,
+    to_ms: int | None = None,
+    kind: str | None = None,
+    limit: int = DEFAULT_EVIDENCE_LIMIT,
+    warnings: list[dict] | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Fetch and normalize one pipeline's evidence list.
+
+    Shared by ``list_evidence`` and the report builder so report links and
+    expiry detection use exactly the same rules.
+    """
+
+    params: dict[str, Any] = {"pipeline": pipeline_id, "limit": limit}
+    if kind:
+        params["kind"] = kind
+    if from_ms is not None:
+        params["from"] = from_ms
+    if to_ms is not None:
+        params["to"] = to_ms
+
+    payload = await backend.get_json(EVIDENCE_PATH, token, params=params)
+    return normalize_evidence(
+        payload,
+        pipeline_id,
+        kind=kind,
+        warnings=warnings,
+        now_ms=now_ms,
+    )
+
+
+async def _list_evidence(args: dict, ctx: ToolContext) -> ToolResult:
+    if not isinstance(args, dict):
+        args = {}
+    pipeline_id = _require_pipeline_id(args)
+    if pipeline_id is None:
+        return ToolResult(data={"error": "需要提供有效的 pipeline_id"})
+
+    try:
+        from_ms, to_ms, warnings = resolve_optional_range(
+            args, source=EVIDENCE_PATH
+        )
+    except _ArgError as exc:
+        return ToolResult(data={"error": str(exc)})
+
+    kind = args.get("kind")
+    if isinstance(kind, str) and kind.strip():
+        kind = kind.strip().lower()
+        if kind not in _EVIDENCE_KINDS:
+            return ToolResult(
+                data={"error": "kind 必须是 all|image|video|other"}
+            )
+        if kind == "all":
+            kind = None
+    else:
+        kind = None
+
+    limit = _bounded_limit(
+        args, DEFAULT_EVIDENCE_LIMIT, MAX_EVIDENCE_LIMIT
+    )
+    data = await fetch_evidence(
+        ctx.backend,
+        ctx.token,
+        pipeline_id,
+        from_ms=from_ms,
+        to_ms=to_ms,
+        kind=kind,
+        limit=limit,
+        warnings=warnings,
+    )
     return ToolResult(
         data=data,
         card=card(
