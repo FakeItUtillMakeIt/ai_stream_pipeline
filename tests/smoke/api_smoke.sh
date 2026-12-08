@@ -21,5 +21,10 @@ chk alerts 200 '/api/v1/alerts?limit=1'
 now=$(date +%s%3N); from=$((now - 86400000))
 chk history_stats 200 "/api/v1/alerts/history/stats?from=$from&to=$now"
 chk history_stats_bad 400 '/api/v1/alerts/history/stats?from=100&to=1'
-chk history_stats_range_bad 400 '/api/v1/alerts/history/stats?from=0&to=2678400001'
+chk history_stats_range_bad 400 '/api/v1/alerts/history/stats?from=1&to=2678400002'
+chk history_stats_range_31d 200 '/api/v1/alerts/history/stats?from=1&to=2678400001'
+chk logs_dev_global 200 '/api/v1/logs?limit=1'
+chk logs_impl_pipeline 200 '/api/v1/logs?pipeline=media_ai_demo&limit=1' -T shishi
+chk logs_impl_empty_pipeline 403 '/api/v1/logs?pipeline=&limit=1' -T shishi
+chk logs_impl_global 403 '/api/v1/logs?limit=1' -T shishi
 exit $fail

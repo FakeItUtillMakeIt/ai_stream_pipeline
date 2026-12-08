@@ -1640,10 +1640,13 @@ void ApiServer::handlePipelineStatusAsync(const httplib::Request& req, httplib::
 // ==============================================================================
 
 void ApiServer::handleLogs(const httplib::Request& req, httplib::Response& res) {
-    if (roleOf(req) != "dev") {
-        res.status = 403;
-        res.set_content(R"({"error":"需要研发权限"})", "application/json");
-        return;
+    const std::string role = roleOf(req);
+    if (role != "dev") {
+        if (role != "impl" || req.get_param_value("pipeline").empty()) {
+            res.status = 403;
+            res.set_content(R"({"error":"需要研发权限，或实施角色必须指定 pipeline"})", "application/json");
+            return;
+        }
     }
 
     const std::string pipeline = req.has_param("pipeline") ? req.get_param_value("pipeline") : std::string();
