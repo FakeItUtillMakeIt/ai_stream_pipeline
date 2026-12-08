@@ -1,0 +1,297 @@
+import { build } from 'esbuild';
+import { createRequire } from 'module';
+import assert from 'assert';
+import { readFileSync } from 'fs';
+import path from 'path';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+// 组件源码/CSS 静态断言 + 纯函数（健康门禁、取消、确认、报告导出）单测。
+// 不渲染 React、不访问 DOM/网络；esbuild 只用于把 TS 打包成 node 可加载的 CJS。
+const SRC = 'src';
+const read = (rel) => readFileSync(path.join(SRC, rel), 'utf8');
+
+const css = read('components/agent.css');
+const ball = read('components/AgentBall.tsx');
+const panel = read('components/AgentPanel.tsx');
+const cards = read('components/AgentCards.tsx');
+const app = read('App.tsx');
+const theme = read('styles/theme.css');
+
+// ===== CSS 合同：固定悬浮球 + 420px 抽屉 + 窄屏全宽 =====
+assert.match(
+  css,
+  /\.agent-ball\s*\{\s*position:\s*fixed;\s*right:\s*24px;\s*bottom:\s*24px;/,
+  '悬浮球必须固定在右下角 24px',
+);
+assert.match(
+  css,
+  /\.agent-drawer\s*\{\s*width:\s*420px;/,
+  '抽屉桌面宽度必须是 420px',
+);
+assert.match(
+  css,
+  /@media\s*\(max-width:\s*(?:719|720)px\)\s*\{[\s\S]*?\.agent-drawer\s*\{[^}]*width:\s*100%/,
+  '<720px 时抽屉必须全宽',
+);
+
+// agent.css 只允许引用 theme.css 已定义的 token（防止暗色主题漏变量）。
+const definedTokens = new Set(
+  [...theme.matchAll(/(--[a-z0-9-]+)\s*:/g)].map((m) => m[1]),
+);
+const usedTokens = [...css.matchAll(/var\((--[a-z0-9-]+)/g)].map((m) => m[1]);
+const missingTokens = [...new Set(usedTokens)].filter((t) => !definedTokens.has(t));
+assert.deepStrictEqual(missingTokens, [], `agent.css 引用了未定义 token: ${missingTokens}`);
+
+// ===== 安全：任何地方都不允许注入 HTML =====
+for (const [name, source] of [
+  ['AgentBall.tsx', ball],
+  ['AgentPanel.tsx', panel],
+  ['AgentCards.tsx', cards],
+]) {
+  assert.ok(
+    !/dangerouslySetInnerHTML|\.innerHTML\s*=|insertAdjacentHTML/.test(source),
+    `${name} 不能使用 HTML 注入`,
+  );
+}
+
+// ===== 标题 / 角色 / 会话 / 上下文 / 快捷提示 =====
+assert.ok(panel.includes('Sevnce AI Pipe 助手'), '抽屉标题必须精确');
+assert.ok(panel.includes('sessionStorage'), '会话 id 必须保存在 sessionStorage');
+assert.ok(/removeItem\([^)]*SESSION/i.test(panel), '新对话必须清除 sessionStorage 会话');
+assert.ok(panel.includes('QUICK_PROMPTS'), '缺少角色化快捷提示');
+assert.ok(panel.includes('contextForView'), '必须用 contextForView 生成上下文');
+assert.ok(panel.includes('expires_at'), '确认卡必须按 expires_at 计时');
+assert.ok(cards.includes('剩余'), '确认卡必须显示到期倒计时');
+
+// Esc / close / focus trap
+assert.ok(panel.includes('Escape'), '必须支持 Esc 关闭');
+assert.ok(panel.includes("'Tab'"), '必须实现 Tab 焦点陷阱');
+assert.ok(panel.includes('role="dialog"'), '抽屉必须有 dialog 语义');
+
+// ===== 健康门禁 + 挂载点 =====
+assert.ok(ball.includes('healthUsable'), '悬浮球必须使用 healthUsable 失败关闭');
+assert.ok(ball.includes("role === 'anon'"), '匿名角色不得渲染悬浮球');
+assert.ok(app.includes('const agentBall'), 'App 必须共享一个 agentBall');
+assert.equal(
+  (app.match(/\{agentBall\}/g) || []).length,
+  5,
+  '悬浮球必须挂载到 wall/impl/alerts/preview/editor 五个业务视图',
+);
+const loginReturn = app.slice(app.indexOf('authEnabled && role'));
+assert.ok(
+  !loginReturn.slice(0, 160).includes('agentBall'),
+  '登录页不得挂载悬浮球',
+);
+
+// ===== 卡片类型 / 链接安全 / 客户端报告导出 =====
+for (const type of [
+  'situation',
+  'pipelines',
+  'pipeline_detail',
+  'selfcheck',
+  'health',
+  'alerts',
+  'alert_stats',
+  'evidence',
+  'logs',
+  'algorithms',
+  'templates',
+  'report',
+  'confirm',
+  'action_result',
+]) {
+  assert.ok(
+    cards.includes(`case '${type}':`),
+    `缺少卡片类型渲染: ${type}`,
+  );
+}
+assert.ok(cards.includes('safeCardLinks'), '卡片链接必须经过 safeHref');
+assert.ok(cards.includes('safeHref'), '卡片链接必须经过 safeHref');
+assert.ok(cards.includes('reportMarkdown'), '报告卡必须提供 Markdown 导出');
+assert.ok(cards.includes('reportCsv'), '报告卡必须提供 CSV 导出');
+assert.ok(cards.includes('Blob'), '报告导出必须在前端生成');
+assert.ok(!cards.includes('dangerouslySetInnerHTML'));
+
+// 未知类型必须有安全兜底
+assert.ok(cards.includes('default:'), '未知卡片类型必须有 default 兜底');
+
+// ===== AbortError：用户取消不能显示错误 =====
+assert.ok(panel.includes('isAbortError'), '面板必须识别 AbortError');
+assert.ok(!/err\.message|error\.message/.test(panel), '不能直接显示原始错误 message');
+
+// ===== 打包纯函数并执行断言 =====
+await build({
+  entryPoints: ['src/components/agentState.ts'],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  outfile: '/tmp/opencode/agentUiState.test.cjs',
+  logLevel: 'silent',
+});
+await build({
+  entryPoints: ['src/components/AgentCards.tsx'],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  jsx: 'automatic',
+  outfile: '/tmp/opencode/agentUiCards.test.cjs',
+  logLevel: 'silent',
+});
+
+const require = createRequire(import.meta.url);
+const state = require('/tmp/opencode/agentUiState.test.cjs');
+const cardsMod = require('/tmp/opencode/agentUiCards.test.cjs');
+
+// healthUsable：必须同时 ok/enabled/tool_calling，缺失/未知一律失败关闭。
+const usable = (over = {}) => ({
+  ok: true,
+  version: '0.1.0',
+  enabled: true,
+  backend: 'ok',
+  llm: 'configured',
+  model: 'm',
+  tool_calling: true,
+  ...over,
+});
+assert.equal(state.healthUsable(usable()), true);
+assert.equal(state.healthUsable(null), false);
+assert.equal(state.healthUsable(undefined), false);
+assert.equal(state.healthUsable(usable({ ok: false })), false);
+assert.equal(state.healthUsable(usable({ enabled: false })), false);
+assert.equal(state.healthUsable(usable({ tool_calling: false })), false);
+assert.equal(state.healthUsable(usable({ tool_calling: null })), false);
+assert.equal(
+  state.healthUsable({
+    ok: true,
+    enabled: true,
+    version: '',
+    backend: 'ok',
+    llm: 'configured',
+    model: '',
+  }),
+  false,
+  'tool_calling 缺失必须视为不可用',
+);
+
+// AbortError = 用户取消：uiErrorText 返回 null，不显示任何错误文案。
+assert.equal(state.isAbortError({ name: 'AbortError' }), true);
+assert.equal(state.isAbortError(new Error('x')), false);
+assert.equal(state.isAbortError(null), false);
+assert.equal(state.uiErrorText({ name: 'AbortError' }), null);
+assert.equal(
+  state.uiErrorText({ name: 'AgentRequestError', code: 'rate_limited' }),
+  '请求过于频繁，请稍后重试',
+);
+const unknownCodeText = state.uiErrorText({ code: 'future_unknown_code' });
+assert.ok(unknownCodeText.length > 0);
+assert.ok(!unknownCodeText.includes('future_unknown_code'));
+
+// 确认状态机新增 failed；终态不回退。
+assert.equal(state.confirmTransition({ status: 'pending' }, 'fail').status, 'failed');
+assert.equal(state.confirmTransition({ status: 'failed' }, 'confirm').status, 'failed');
+assert.equal(state.confirmTransition({ status: 'pending', busy: true }, 'fail').busy, false);
+
+// 确认结果同时看 ok 与 card.data.status（HTTP 200 + ok:false 必须失败）。
+assert.equal(state.confirmEventForResult(true, 'ok'), 'confirm');
+assert.equal(state.confirmEventForResult(true, 'noop'), 'confirm');
+assert.equal(state.confirmEventForResult(true, ''), 'confirm');
+assert.equal(state.confirmEventForResult(false, 'failed'), 'fail');
+assert.equal(state.confirmEventForResult(true, 'failed'), 'fail');
+assert.equal(state.confirmEventForResult(false, 'ok'), 'fail');
+assert.equal(state.confirmEventForResult(false, 'expired'), 'expire');
+assert.equal(state.confirmEventForResult(true, 'expired'), 'expire');
+
+// 到期倒计时由 expires_at 驱动。
+assert.equal(state.remainingSeconds(10_000, 4_000), 6);
+assert.equal(state.remainingSeconds(10_000, 10_000), 0);
+assert.equal(state.remainingSeconds(10_000, 12_000), 0);
+assert.equal(state.remainingSeconds(10_000, 9_500), 1);
+assert.equal(state.remainingSeconds(Number.NaN, 0), 0);
+
+// 卡片链接过滤：危险/相对地址被丢弃，安全地址保留。
+assert.deepStrictEqual(
+  cardsMod.safeCardLinks([
+    { label: '实施台', href: ' #/impl ' },
+    { label: 'bad', href: 'javascript:alert(1)' },
+    { label: 'ext', href: 'https://example.com/a' },
+    { label: 'rel', href: '/api/v1/pipeline/list' },
+  ]),
+  [
+    { label: '实施台', href: '#/impl' },
+    { label: 'ext', href: 'https://example.com/a' },
+  ],
+);
+
+// Markdown/CSV 从结构化报告数据客户端生成，不回显 HTML。
+const report = {
+  kind: 'report',
+  pipeline_id: 'p1',
+  group_by: 'type',
+  from_ms: 1_700_000_000_000,
+  to_ms: 1_700_086_400_000,
+  total: 3,
+  by_status: { new: 2, resolve: 1 },
+  by_type: { person_intrusion: 3 },
+  by_pipeline: { p1: 3 },
+  by_day: [{ date: '2026-12-08', total: 3 }],
+  warnings: [],
+};
+const markdown = cardsMod.reportMarkdown(report);
+assert.ok(markdown.startsWith('# 告警统计报告'));
+assert.ok(markdown.includes('- 总计：3'));
+assert.ok(markdown.includes('| new | 2 |'));
+assert.ok(markdown.includes('| person_intrusion | 3 |'));
+assert.ok(!markdown.includes('<script'));
+
+const csv = cardsMod.reportCsv(report);
+const csvLines = csv.trim().split('\n');
+assert.equal(csvLines[0], '"分组","键","值"');
+assert.ok(csvLines.includes('"总计","","3"'));
+assert.ok(csvLines.includes('"状态","new","2"'));
+assert.ok(csvLines.includes('"类型","person_intrusion","3"'));
+assert.ok(csvLines.includes('"管线","p1","3"'));
+assert.ok(csvLines.includes('"日期","2026-12-08","3"'));
+
+// 空/坏数据也要能安全导出（不抛异常、不渲染 HTML）。
+assert.ok(cardsMod.reportMarkdown(null).includes('# 告警统计报告'));
+assert.ok(cardsMod.reportCsv(undefined).includes('"总计"'));
+
+// 所有已知卡片 + 未知未来类型都能静态渲染；未知卡片降级为安全 key/value，
+// 危险链接被丢弃，服务端文本不会被当作 HTML。
+const now = Date.now();
+const rendered = renderToStaticMarkup(
+  cardsMod.default({
+    cards: [
+      { type: 'situation', title: '在线态势', data: { total: 1, running: 1, pipelines: [{ id: 'p1', state: 'running' }] } },
+      { type: 'pipelines', data: { total: 1, pipelines: [{ id: 'p1', state: 'running' }] } },
+      { type: 'pipeline_detail', data: { id: 'p1', state: 'running', sources: [{ node: 'n1', type: 'rtsp_source' }] } },
+      { type: 'selfcheck', data: { counts: { ok: 1 }, checks: [{ label: 'x', level: 'ok' }] } },
+      { type: 'health', data: { status: 'ok', hls: true, rtmp: true } },
+      { type: 'alerts', data: { total: 0, items: [] } },
+      { type: 'alert_stats', data: { total: 0, by_status: {} } },
+      { type: 'evidence', data: { files: [{ pipeline: 'p1', dir: 1, name: 'a.jpg' }] } },
+      { type: 'logs', data: { lines: ['line'] } },
+      { type: 'algorithms', data: { summary: { rule_count: 1 }, models: [] } },
+      { type: 'templates', data: { total: 0, templates: [] } },
+      { type: 'report', data: report },
+      { type: 'confirm', title: '确认', data: { action_id: 'a1', tool: 'stop_pipeline', target: 'p1', title: '停止 p1', detail: 'd', expires_at: now + 60_000 } },
+      { type: 'action_result', data: { status: 'failed', message: '失败', target: 'p1' } },
+      {
+        type: 'future_unknown',
+        title: '未来卡片',
+        data: { answer: 42, nested: [{ name: 'x' }], raw: '<script>alert(1)</script>' },
+        actions: [
+          { label: '实施台', href: '#/impl' },
+          { label: '危险', href: 'javascript:alert(1)' },
+        ],
+      },
+    ],
+  }),
+);
+assert.ok(rendered.includes('未来卡片'), '未知类型必须有安全兜底卡片');
+assert.ok(rendered.includes('answer'), '未知对象必须以 key/value 呈现');
+assert.ok(!rendered.includes('javascript:'), '危险卡片链接不得进入 DOM');
+assert.ok(rendered.includes('href="#/impl"'), '安全卡片链接应保留');
+assert.ok(!rendered.includes('<script>alert(1)</script>'), '卡片文本不得变成 HTML');
+
+console.log('agentUi tests passed');

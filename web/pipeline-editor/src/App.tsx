@@ -16,6 +16,7 @@ import ImplConsole from './components/ImplConsole';
 import AlertsView from './components/AlertsView';
 import WallView from './components/WallView';
 import LoginView from './components/LoginView';
+import AgentBall from './components/AgentBall';
 import { defaultParams } from './schema/nodeSchema';
 import { toFlow, fromFlow } from './graph/flow';
 import { layoutDAG } from './graph/layout';
@@ -509,13 +510,31 @@ function Editor() {
 
   const shownLog = log.filter((l) => levels[l.level]);
 
+  // 悬浮助手：共享一个节点挂到所有业务视图；登录/校验页不渲染。
+  const agentActiveId =
+    view === 'preview'
+      ? previewId || activeId
+      : view === 'alerts'
+        ? previewId || hashParams().get('pipeline') || ''
+        : activeId;
+  const agentAlertUid = view === 'alerts' ? hashParams().get('uid') || '' : '';
+  const agentBall = (
+    <AgentBall settings={settings} role={role} view={view}
+      activeId={agentActiveId} alertUid={agentAlertUid} />
+  );
+
   // 登录 gate：未校验完不渲染任何业务界面；服务启用鉴权且未登录 → 登录页
   if (!checked) return <div className="app"><div className="login-splash">正在校验登录状态…</div></div>;
   if (authEnabled && role !== 'dev' && role !== 'impl')
     return <div className="app"><LoginView settings={settings} setSettings={setSettings} /></div>;
 
   if (view === 'wall') {
-    return <WallView settings={settings} onBack={() => { setView('impl'); refreshStatus(); }} />;
+    return (
+      <>
+        <WallView settings={settings} onBack={() => { setView('impl'); refreshStatus(); }} />
+        {agentBall}
+      </>
+    );
   }
 
   if (view === 'impl') {
@@ -526,6 +545,7 @@ function Editor() {
           onOpenPreview={(id, tab) => { setPreviewId(id); setPreviewTab(tab || 'preview'); setPreviewFrom('impl'); setView('preview'); }}
           onOpenAlerts={(id) => { setPreviewId(id || ''); setPreviewFrom('impl'); setView('alerts'); }}
           onBackToDev={() => { setView('editor'); refreshStatus(); }} />
+        {agentBall}
       </div>
     );
   }
@@ -537,6 +557,7 @@ function Editor() {
         <AlertsView settings={settings} initialPipeline={previewId}
           backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
           onBack={() => { setView(previewFrom); refreshStatus(); }} />
+        {agentBall}
       </div>
     );
   }
@@ -548,6 +569,7 @@ function Editor() {
         <PreviewView settings={settings} initialId={previewId} initialTab={previewTab}
           backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
           onBack={() => { setView(previewFrom); setPreviewId(''); setPreviewTab(undefined); refreshStatus(); }} />
+        {agentBall}
       </div>
     );
   }
@@ -682,6 +704,8 @@ function Editor() {
           </div>
         </>
       )}
+
+      {agentBall}
     </div>
   );
 }
