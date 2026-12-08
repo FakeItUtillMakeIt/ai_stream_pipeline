@@ -361,7 +361,7 @@
   class ToolContext:
       session: Session; role: Role; token: str
       backend: BackendClient; config: AgentConfig
-      actions: object | None = None
+      actions: "ActionStore | None" = None   # TYPE_CHECKING forward ref; no runtime import cycle
   @dataclass
   class ChatResult:
       reply: str; cards: list[dict]; trace: list[dict]
@@ -407,6 +407,7 @@
 
 **Interfaces:**
 - Tools: `get_situation`, `get_system_health`, `list_pipelines`, `get_pipeline_detail(pipeline_id)`, `selfcheck_pipeline(pipeline_id)`.
+- Each module exports `TOOLS: list[ToolSpec]` (name/description/JSON schema/roles/read_only/handler); Task 13 assembles them into the registry.
 - Cards: `card(type, title, data, actions=None)`; types `situation`, `pipelines`, `pipeline_detail`, `selfcheck`, `health`.
 - `get_pipeline_detail` returns role-scoped data: impl omits `model_path`/raw graph; dev includes rule/model details but never keys.
 
@@ -437,6 +438,7 @@
 
 **Interfaces:**
 - Tools: `query_alerts`, `get_alert_stats`, `list_evidence`, `get_logs`.
+- Each module exports `TOOLS: list[ToolSpec]`; Task 13 assembles.
 - `get_logs` rejects impl without `pipeline_id`; `query_alerts`/stats use `/api/v1/alerts` and `/api/v1/alerts/history/stats`.
 - `redact_text(text)` masks `sk-...`, `Bearer ...`, `password=...`, `token=...`, `user:pass@`.
 - `redact_obj(obj)` recursive.
@@ -459,6 +461,7 @@
 
 **Interfaces:**
 - Tools: `list_alert_catalog`, `list_algorithms`, `list_templates`.
+- Each module exports `TOOLS: list[ToolSpec]`; Task 13 assembles.
 - `list_algorithms` merges `/api/v1/alert-catalog`, `/api/v1/models?category=detect|pose|action|relation`, `/api/v1/backends`; classifies available/missing. `list_templates` impl returns names/descriptions only.
 
 - [ ] **Step 1: Write failing tests** with mock responses: card groups by category; missing model marked unavailable; impl template card lacks doc; dev contains doc summary; no absolute model path in impl output.
@@ -488,6 +491,7 @@
                          role: Role, req: ReportRequest) -> dict
   ```
 - `build_alert_report(from,to,pipeline_id?,group_by?)` calls `/api/v1/alerts/history/stats`, then `list_evidence` for retained files; returns `report` card data with `total/by_status/by_type/by_pipeline/by_day/as_of/truncated/evidence_expired`.
+- Each module exports `TOOLS: list[ToolSpec]`; Task 13 assembles.
 - No LLM-side counting.
 
 - [ ] **Step 1: Write failing tests**: mock history JSON; card matches numbers; `truncated=true` propagates; old evidence marks `evidence_expired`; >500 case still uses endpoint total (not 500); empty range returns zeros.
@@ -504,6 +508,7 @@
 
 **Files:**
 - Create: `agent/chat.py`
+- Create: `agent/tools/__init__.py` (assemble read-tool `TOOLS` into a `ToolRegistry`; action tools added in Task 14)
 - Modify: `agent/main.py`
 - Create: `agent/tests/test_chat.py`
 
@@ -525,7 +530,7 @@
 
 - [ ] **Step 1: Write failing tests** with fake deps: happy path; missing/invalid token; session reuse and token mismatch; rate limit; empty message 400; no pending action execution.
 - [ ] **Step 2: Run to fail.**
-- [ ] **Step 3: Implement** the route and wire the app factory with `BackendClient`, `LLMClient`, `SessionStore`, `ToolRegistry`, `ActionStore`, `AuditLogger`. On startup, if LLM configured, run `probe_tools()` and cache the result; do not block health if the probe fails.
+- [ ] **Step 3: Implement** the route and wire the app factory with `BackendClient`, `LLMClient`, `SessionStore`, `ToolRegistry`, `ActionStore`, `AuditLogger`. Create `agent/tools/__init__.py` that imports each module's `TOOLS` (system/pipelines/alerts/evidence/logs/catalog/report) into one `ToolRegistry`; Task 14 adds the action tools. On startup, if LLM configured, run `probe_tools()` and cache the result; do not block health if the probe fails.
 - [ ] **Step 4: Run tests; PASS.**
 - [ ] **Step 5: Commit**
   ```bash
@@ -539,6 +544,7 @@
 - Create: `agent/actions.py`
 - Create: `agent/audit.py`
 - Create: `agent/tools/actions.py`
+- Modify: `agent/tools/__init__.py` (include action `TOOLS`)
 - Modify: `agent/main.py`
 - Create: `agent/tests/test_actions.py`
 - Create: `agent/tests/test_audit.py`
@@ -573,7 +579,7 @@
 - [ ] **Step 4: Run tests; PASS.**
 - [ ] **Step 5: Commit**
   ```bash
-  git add agent/actions.py agent/audit.py agent/tools/actions.py agent/main.py agent/tests/test_actions.py agent/tests/test_audit.py
+  git add agent/actions.py agent/audit.py agent/tools/actions.py agent/tools/__init__.py agent/main.py agent/tests/test_actions.py agent/tests/test_audit.py
   git commit -m "feat(agent): add confirmed actions and audit"
   ```
 
@@ -661,7 +667,7 @@
 - `<AgentBall settings={settings} role={role} view={view} activeId={activeId} alertUid={...} />`.
 - Health on mount; if not ok/role anon → render nothing.
 - Drawer: header, context chip, quick prompts, messages, tool trace, cards, confirm, composer, error; Esc/close; 420px desktop, full width <720px.
-- Cards: `situation`, `alerts`, `report`, `algorithms`, `logs`, `confirm`, `action_result`; links via `safeHref`.
+- Cards: known types `situation`, `pipelines`, `pipeline_detail`, `selfcheck`, `health`, `alerts`, `alert_stats`, `evidence`, `logs`, `algorithms`, `templates`, `report`, `confirm`, `action_result`; unknown/future types render a safe generic card (title + key/value or table), never raw HTML. Links via `safeHref`.
 - Confirm: calls `agentApi.confirm`; disabled while busy; cancel local; expired state.
 
 - [ ] **Step 1: Write CSS/source tests** asserting `.agent-ball { position: fixed; right: 24px; bottom: 24px; }`, `.agent-drawer { width: 420px; }`, and the panel has no `dangerouslySetInnerHTML`.
@@ -711,6 +717,7 @@
   # run container with AGENT_ENABLED=0 then with a test key; curl localhost:8080/agent/health
   ```
   Expected: 8080 + 8090 processes; health responds; restart preserves `agent_state`.
+  If this host is not JP72/aarch64, run `bash -n` on the scripts and the static packaging checks, and record the image smoke as **deferred to the JP72 host** in the report; do not claim the image was built/run here.
 - [ ] **Step 5: Commit**
   ```bash
   git add docker/Dockerfile.jp72 docker/Dockerfile.jp72-runtime docker/assets/start-ai-stream.sh docker/run-jp72.sh docker/agent-smoke.sh docker/README.md .gitignore
