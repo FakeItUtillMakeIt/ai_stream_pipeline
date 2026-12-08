@@ -73,3 +73,11 @@ docker/assets/mediamtx
 # mediamtx 运行时自动生成的自签证书
 auto.crt
 auto.key
+
+# Agent 服务本地开发产物
+.venv-agent/
+agent_state/
+.pytest_cache/
+*.egg-info/
+agent/build/
+agent/dist/

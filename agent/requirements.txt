@@ -1,0 +1,7 @@
+# Runtime dependencies for the Sevnce AI Pipe assistant service.
+# Keep these pins Python 3.10 compatible (JP72 Ubuntu 24.04 runs 3.12).
+fastapi==0.162.5
+httpx==0.29.0
+pydantic==2.14.4
+starlette==1.7.0
+uvicorn==0.54.0
