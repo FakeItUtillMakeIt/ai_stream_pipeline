@@ -740,6 +740,28 @@ void ApiServer::handleAlertsStats(const httplib::Request& req, httplib::Response
     res.set_content(core::AlertStore::instance().stats(req.get_param_value("pipeline")).dump(), "application/json");
 }
 
+void ApiServer::handleAlertsHistoryStats(const httplib::Request& req, httplib::Response& res) {
+    const int64_t from = std::atoll(req.get_param_value("from").c_str());
+    const int64_t to = std::atoll(req.get_param_value("to").c_str());
+    constexpr int64_t kMaxSpanMs = 31LL * 86400 * 1000;   // 31 天
+    if (from <= 0 || to <= 0) {
+        res.status = 400;
+        res.set_content(R"({"error":"from/to required and must be > 0"})", "application/json");
+        return;
+    }
+    if (to < from || to - from > kMaxSpanMs) {
+        res.status = 400;
+        res.set_content(R"({"error":"to must be >= from and span must be <= 31 days"})",
+                        "application/json");
+        return;
+    }
+    bool truncated = false;
+    json out = core::AlertStore::instance().statsRange(
+        from, to, req.get_param_value("pipeline"), req.get_param_value("type"),
+        truncated, 200000);
+    res.set_content(out.dump(), "application/json");
+}
+
 void ApiServer::handleAlertsFile(const httplib::Request& req, httplib::Response& res) {
     const std::string p = req.get_param_value("path");
     if (p.empty()) { res.status = 400; res.set_content(R"({"error":"Missing path"})", "application/json"); return; }
@@ -881,6 +903,9 @@ void ApiServer::setupRoutes() {
     });
     server_.Get("/api/v1/alerts/stats", [this](const auto& req, auto& res) {
         handleAlertsStats(req, res);
+    });
+    server_.Get("/api/v1/alerts/history/stats", [this](const auto& req, auto& res) {
+        handleAlertsHistoryStats(req, res);
     });
     server_.Get("/api/v1/alerts/recent", [](const auto&, auto& res) {
         res.set_content(core::AlertStore::instance().recent().dump(), "application/json");

@@ -1,6 +1,8 @@
 // 告警历史 JSONL 聚合回归测试
 #include <gtest/gtest.h>
 #include <unistd.h>
+#include <chrono>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -116,5 +118,42 @@ TEST_F(AlertHistory, BadLinesSkipped) {
 
     // 坏行被 try/catch 跳过，不应减少有效记录数
     EXPECT_EQ(s.at("total").get<int>(), 3);
+    EXPECT_FALSE(truncated);
+}
+
+// Task 1 审查遗留：aggregateAlertHistory 已被直接覆盖，但 statsRange 包装器
+// 尚未走过真实的 alert_proc.json -> proc_ 路径。单例只初始化一次，因此用
+// 独立状态目录并写入当天的 JSONL，避免固定夹具日期日后被保留期清理。
+TEST_F(AlertHistory, StoreStatsRangeMergesProcFile) {
+    const fs::path store = dir_ / "store";
+    fs::create_directories(store);
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::time_t tt = static_cast<std::time_t>(now / 1000);
+    std::tm lt{};
+    localtime_r(&tt, &lt);
+    char day[16];
+    std::strftime(day, sizeof(day), "%Y%m%d", &lt);
+    {
+        std::ofstream out(store / ("alerts-" + std::string(day) + ".jsonl"));
+        ASSERT_TRUE(out.is_open());
+        out << json{{"uid", "s#a"}, {"pipeline", "s"}, {"type", "fall"}, {"ts", now}}.dump()
+            << "\n";
+    }
+    {
+        std::ofstream out(store / "alert_proc.json");
+        ASSERT_TRUE(out.is_open());
+        out << R"({"s#a":{"proc":"ack"}})";
+    }
+
+    AlertStore::instance().init(store.string());
+
+    bool truncated = true;
+    const json s = AlertStore::instance().statsRange(now - 1000, now + 1000, "", "", truncated,
+                                                     200000);
+    EXPECT_EQ(s.at("total").get<int>(), 1);
+    EXPECT_EQ(s.at("by_status").at("ack").get<int>(), 1);
+    EXPECT_EQ(s.at("by_status").at("new").get<int>(), 0);
+    EXPECT_EQ(s.at("by_pipeline").at("s").get<int>(), 1);
     EXPECT_FALSE(truncated);
 }

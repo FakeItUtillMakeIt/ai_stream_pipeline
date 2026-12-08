@@ -89,6 +89,8 @@ private:
     void handleAlertsList(const httplib::Request& req, httplib::Response& res);
     void handleAlertsAck(const httplib::Request& req, httplib::Response& res);
     void handleAlertsStats(const httplib::Request& req, httplib::Response& res);
+    // 历史区间统计：跨天 JSONL 聚合（from/to 毫秒，最多 31 天，20 万条上限）
+    void handleAlertsHistoryStats(const httplib::Request& req, httplib::Response& res);
     void handleAlertsFile(const httplib::Request& req, httplib::Response& res);  // 取告警快照(限 CWD 内 + Range)
     // 证据查看（预览页）：列目录 / 取文件（限制在该管道 evidence 目录内）
     void handleEvidenceList(const httplib::Request& req, httplib::Response& res);
