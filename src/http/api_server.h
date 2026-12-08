@@ -119,6 +119,10 @@ private:
     // 健康检查
     void handleHealth(const httplib::Request& req, httplib::Response& res);
 
+    // Agent 反向代理：仅 /agent/chat、/agent/confirm、/agent/health 白名单
+    void handleAgentProxy(const httplib::Request& req, httplib::Response& res,
+                          const std::string& upstream_path);
+
     // ===== 请求持久化 / 掉线重启恢复 =====
     // 记录一次平台请求。build 会把请求体存成配置文件，其余动作复用同一路径。
     void recordRequest(const std::string& action, const std::string& pipeline_id,
@@ -162,6 +166,8 @@ private:
     std::string api_token_;
     // 实施角色 token（AI_STREAM_IMPL_TOKEN）：受限，禁改模板/保存配置
     std::string impl_token_;
+    // Agent 服务地址（AI_STREAM_AGENT_URL）；空表示不启用 /agent/* 代理
+    std::string agent_url_;
     // 角色判定：无 token 配置=dev(开放)；匹配 admin=dev；匹配 impl=impl；否则 anon
     std::string roleOf(const httplib::Request& req) const;
     void handleWhoami(const httplib::Request& req, httplib::Response& res);

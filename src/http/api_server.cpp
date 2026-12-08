@@ -98,6 +98,10 @@ ApiServer::ApiServer(bool async_mode) : async_mode_(async_mode) {
     }
     if (const char* t = std::getenv("AI_STREAM_IMPL_TOKEN")) impl_token_ = t;
     if (!impl_token_.empty()) LOG_WARN("Impl-role token enabled (AI_STREAM_IMPL_TOKEN)");
+    if (const char* url = std::getenv("AI_STREAM_AGENT_URL")) {
+        agent_url_ = url;
+        if (!agent_url_.empty()) LOG_INFO_FMT("Proxying /agent/* -> {}", agent_url_);
+    }
     // 请求持久化状态目录（默认 ./api_state，可用 AI_STREAM_STATE_DIR 覆盖）
     {
         const char* sd = std::getenv("AI_STREAM_STATE_DIR");
@@ -932,6 +936,30 @@ void ApiServer::setupRoutes() {
     // 健康检查
     server_.Get("/health", [this](const auto& req, auto& res) {
         handleHealth(req, res);
+    });
+
+    // ===== Agent 反向代理：/agent/* -> AI_STREAM_AGENT_URL =====
+    // 只放行白名单路径；/agent 不在 /api/ 前置鉴权中间件覆盖范围内，
+    // chat/confirm 的角色校验在 handleAgentProxy 内完成（health 匿名）。
+    server_.Get("/agent/health", [this](const auto& req, auto& res) {
+        handleAgentProxy(req, res, "/agent/health");
+    });
+    server_.Post("/agent/chat", [this](const auto& req, auto& res) {
+        handleAgentProxy(req, res, "/agent/chat");
+    });
+    server_.Post("/agent/confirm", [this](const auto& req, auto& res) {
+        handleAgentProxy(req, res, "/agent/confirm");
+    });
+    // 其余 /agent/* 一律 404（含未配置 AI_STREAM_AGENT_URL 时的白名单路径）
+    server_.Get(R"(/agent/.*)", [](const auto&, auto& res) {
+        res.status = 404;
+        res.set_content(R"({"error":{"code":"not_found","message":"not found"}})",
+                        "application/json");
+    });
+    server_.Post(R"(/agent/.*)", [](const auto&, auto& res) {
+        res.status = 404;
+        res.set_content(R"({"error":{"code":"not_found","message":"not found"}})",
+                        "application/json");
     });
 
     // 指标监控
@@ -1834,6 +1862,88 @@ void ApiServer::handleHealth(const httplib::Request& /*req*/, httplib::Response&
     catch (const std::exception& e) {
         res.status = 500;
         res.set_content(json{{"error", e.what()}}.dump(), "application/json");
+    }
+}
+
+void ApiServer::handleAgentProxy(const httplib::Request& req, httplib::Response& res,
+                                 const std::string& upstream_path) {
+    auto sendError = [&res](int status, const char* code, const char* message) {
+        res.status = status;
+        json err = {{"error", {{"code", code}, {"message", message}}}};
+        res.set_content(err.dump(), "application/json");
+    };
+
+    // 未配置上游时整个 /agent/* 保持 404（不做探测，也不报 503）。
+    if (agent_url_.empty()) {
+        sendError(404, "agent_not_configured", "agent service not configured");
+        return;
+    }
+    // health 匿名；chat/confirm 在启用鉴权时要求 dev/impl。
+    // 未启用任何 token 时 roleOf 按既有约定返回 dev。
+    if (upstream_path != "/agent/health") {
+        const std::string role = roleOf(req);
+        if (role != "dev" && role != "impl") {
+            sendError(401, "unauthorized", "dev or impl role required");
+            return;
+        }
+    }
+    // 上游 body 上限 1MB（早于任何网络 IO 拒绝）。
+    if (req.body.size() > 1024 * 1024) {
+        sendError(413, "payload_too_large", "request body exceeds 1MB");
+        return;
+    }
+
+    // 生成上游追踪 ID：req_<毫秒时间戳>_<进程内递增序号>
+    static std::atomic<unsigned long long> request_seq{0};
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string request_id = "req_" + std::to_string(now_ms) + "_" +
+                                   std::to_string(request_seq.fetch_add(1));
+
+    httplib::Headers headers;
+    if (req.has_header("Authorization")) {
+        headers.emplace("Authorization", req.get_header_value("Authorization"));
+    }
+    if (req.has_header("Content-Type")) {
+        headers.emplace("Content-Type", req.get_header_value("Content-Type"));
+    }
+    headers.emplace("X-Request-Id", request_id);
+
+    try {
+        httplib::Client cli(agent_url_);
+        cli.set_connection_timeout(2, 0);   // 连接上游最多 2s
+        cli.set_read_timeout(90, 0);        // 上游（含 LLM）最多 90s
+        cli.set_write_timeout(90, 0);
+
+        httplib::Result result;
+        if (req.method == "GET") {
+            result = cli.Get(upstream_path, headers);
+        } else {
+            // content_type 传空：已转发的 Content-Type 头不再重复设置
+            result = cli.Post(upstream_path, headers, req.body, "");
+        }
+        if (!result) {
+            sendError(503, "agent_unavailable", "agent service unavailable");
+            return;
+        }
+
+        std::string content_type = "application/json";
+        for (const auto& h : result->headers) {
+            std::string key = h.first;
+            std::transform(key.begin(), key.end(), key.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            if (key == "content-type") {
+                content_type = h.second;
+                break;
+            }
+        }
+        // 上游已响应：原样回传状态码 / Content-Type / body（含非 2xx）。
+        res.status = result->status;
+        res.set_content(result->body, content_type);
+    } catch (const std::exception&) {
+        // 地址配置非法 / 客户端构造失败等，统一按上游不可用处理。
+        sendError(503, "agent_unavailable", "agent service unavailable");
     }
 }
 
