@@ -52,6 +52,7 @@ private:
     void trimRing(int64_t newest_ts_ms);
     bool startClip(int64_t event_ms, const std::string& alert_name);
     void finishClip();
+    void flushPendingAlert();
     void failAndDisable(const std::string& reason);
     int64_t postRollMs() const;
 
@@ -88,6 +89,8 @@ private:
     int snapshot_delay_frames_ = 3;   // 告警→draw→encode 链路延迟，等面板入流再截
     int snapshot_pending_ = 0;
     std::string pending_snapshot_path_;
+    bool alert_pending_ = false;                              // 本包触发了延迟快照
+    std::shared_ptr<core::BasePacket> pending_alert_packet_;  // 等快照落盘后再广播
     std::string last_snapshot_path_;
 
     // FTP 上传（复用 FtpUploader：异步队列/重试/TLS/传后删除）
