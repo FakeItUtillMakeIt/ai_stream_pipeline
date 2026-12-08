@@ -16,13 +16,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..cards import card, role_actions
+from ..redact import redact_text
 from .base import ALL_ROLES, ToolContext, ToolResult, ToolSpec
 from .pipelines import (
     LIST_PATH,
     METRICS_PATH,
     fetch_optional,
     pipeline_overview,
-    sanitize_text,
     unpack_optional,
 )
 
@@ -167,10 +167,10 @@ def _recent_alerts(payload: Any, limit: int = 5) -> list[dict[str, Any]]:
             {
                 "pipeline": pipeline_id,
                 "ts": ts,
-                "type": sanitize_text(alert_type)
+                "type": redact_text(alert_type)
                 if isinstance(alert_type, str)
                 else "",
-                "level": sanitize_text(level) if isinstance(level, str) else "",
+                "level": redact_text(level) if isinstance(level, str) else "",
                 "count24h": count24h
                 if isinstance(count24h, int) and not isinstance(count24h, bool)
                 else 0,

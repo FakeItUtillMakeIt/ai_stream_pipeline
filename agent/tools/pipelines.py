@@ -10,13 +10,12 @@ call per chat turn and ten seconds.
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Awaitable
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..backend import BackendError
 from ..cards import card, role_actions
+from ..redact import redact_obj, redact_text, sanitize_url
 from .base import ALL_ROLES, ToolContext, ToolResult, ToolSpec
 
 LIST_PATH = "/api/v1/pipeline/list"
@@ -30,110 +29,6 @@ SELFCHECK_TURN_FLAG = "selfcheck_pipeline_used"
 
 _LEVELS = ("ok", "warn", "err", "idle")
 _PROBLEM_SEVERITY = {"load_failed": 0, "last_error": 1, "fps_zero": 2, "stopped": 3}
-
-_SECRET_KEY_RE = re.compile(
-    r"(?i)^(?:.*[_-])?(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
-    r"token|password|passwd|secret)$"
-)
-_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
-_BEARER_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/-]+=*")
-_SK_RE = re.compile(r"sk-[A-Za-z0-9_-]{6,}")
-_URL_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&])(t|sig|signature|apikey|api[_-]?key|access[_-]?token|"
-    r"auth[_-]?token|token|password|passwd|secret)=([^&\s]+)"
-)
-_KV_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|token|"
-    r"password|passwd|secret)\s*([=:])\s*([^\s&,;]+)"
-)
-
-
-# ---------------------------------------------------------------------------
-# Sanitization: no credential ever leaves a tool result or card.
-# ---------------------------------------------------------------------------
-
-
-def _is_secret_key(key: str) -> bool:
-    return bool(_SECRET_KEY_RE.match(key.strip()))
-
-
-def sanitize_text(text: str) -> str:
-    """Mask bearer tokens, API keys, query credentials, and URL userinfo."""
-
-    if not isinstance(text, str):
-        return ""
-    text = _BEARER_RE.sub("Bearer [redacted]", text)
-    text = _SK_RE.sub("[redacted]", text)
-    text = _URL_USERINFO_RE.sub(r"\1***@", text)
-    text = _URL_QUERY_SECRET_RE.sub(
-        lambda match: f"{match.group(1)}{match.group(2)}=[redacted]", text
-    )
-    text = _KV_SECRET_RE.sub(
-        lambda match: f"{match.group(1)}{match.group(2)}[redacted]", text
-    )
-    return text
-
-
-def sanitize_url(url: Any) -> str:
-    """Return a URL with userinfo and secret query values masked."""
-
-    if not isinstance(url, str) or not url.strip():
-        return ""
-    text = url.strip()
-    try:
-        parts = urlsplit(text)
-    except ValueError:
-        return sanitize_text(text)
-    if not parts.scheme and not parts.netloc:
-        return sanitize_text(text)
-
-    host = parts.hostname
-    if host:
-        try:
-            port = parts.port
-        except ValueError:
-            port = None
-        host_text = f"[{host}]" if ":" in host and not host.startswith("[") else host
-        if parts.username is not None or parts.password is not None:
-            host_text = "***@" + host_text
-        if port is not None:
-            host_text += f":{port}"
-        netloc = host_text
-    else:
-        netloc = sanitize_text(parts.netloc)
-
-    pairs = parse_qsl(parts.query, keep_blank_values=True)
-    query = urlencode(
-        [
-            (
-                key,
-                "***"
-                if _is_secret_key(key)
-                or key.strip().lower() in {"t", "sig", "signature"}
-                else value,
-            )
-            for key, value in pairs
-        ],
-        doseq=True,
-        safe="*",
-    )
-    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
-
-
-def _scrub_value(value: Any) -> Any:
-    """Recursively drop secret keys and sanitize string values."""
-
-    if isinstance(value, dict):
-        return {
-            key: _scrub_value(item)
-            for key, item in value.items()
-            if isinstance(key, str) and not _is_secret_key(key)
-        }
-    if isinstance(value, (list, tuple)):
-        return [_scrub_value(item) for item in value]
-    if isinstance(value, str):
-        return sanitize_text(value)
-    return value
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +159,7 @@ def normalize_pipeline_item(
     play_url = sanitize_url(raw_play_url)
     raw_last_error = item.get("last_error")
     last_error = (
-        sanitize_text(raw_last_error) if isinstance(raw_last_error, str) else ""
+        redact_text(raw_last_error) if isinstance(raw_last_error, str) else ""
     )
 
     fps_value: float | None = None
@@ -613,8 +508,8 @@ async def _get_pipeline_detail(args: dict, ctx: ToolContext) -> ToolResult:
                         {
                             "node": node_id,
                             "type": rule_type,
-                            "name": sanitize_text(name),
-                            "params": _scrub_value(rule_params),
+                            "name": redact_text(name),
+                            "params": redact_obj(rule_params),
                         }
                     )
         for model_path in _find_model_paths(params):
@@ -622,7 +517,7 @@ async def _get_pipeline_detail(args: dict, ctx: ToolContext) -> ToolResult:
                 {
                     "node": node_id,
                     "type": node_type,
-                    "model_path": sanitize_text(model_path),
+                    "model_path": redact_text(model_path),
                 }
             )
 
@@ -688,7 +583,7 @@ def normalize_selfcheck_checks(raw_checks: Any, role: str) -> list[dict]:
                 "key": key,
                 "label": label,
                 "level": level,
-                "detail": sanitize_text(detail),
+                "detail": redact_text(detail),
             }
         )
     return checks

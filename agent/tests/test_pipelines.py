@@ -12,6 +12,7 @@ import httpx
 from agent.auth import hash_token
 from agent.backend import BackendClient
 from agent.config import AgentConfig
+from agent.redact import redact_text, sanitize_url
 from agent.sessions import Session
 from agent.tools import pipelines as pipeline_tools
 from agent.tools.base import ToolContext, ToolResult
@@ -595,11 +596,11 @@ async def test_selfcheck_requires_a_pipeline_id() -> None:
 
 
 def test_sanitizers_mask_userinfo_tokens_and_api_keys() -> None:
-    url = pipeline_tools.sanitize_url(
+    url = sanitize_url(
         "rtsp://admin:pw@cam.local:554/live?token=abc&t=media-token&mode=1"
     )
     assert url == "rtsp://***@cam.local:554/live?token=***&t=***&mode=1"
-    text = pipeline_tools.sanitize_text(
+    text = redact_text(
         "Bearer abc.def password=hunter2 sk-live-SECRET123"
     )
     assert "abc.def" not in text
