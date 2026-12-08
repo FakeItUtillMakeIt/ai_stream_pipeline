@@ -727,6 +727,13 @@ async def test_chat_posts_openai_compatible_request_and_parses_response() -> Non
         "completion_tokens": 3,
         "total_tokens": 14,
     }
+    # Usage also travels with the turn so concurrent requests do not need to
+    # share ``LLMClient.last_usage``.
+    assert turn.usage == {
+        "prompt_tokens": 11,
+        "completion_tokens": 3,
+        "total_tokens": 14,
+    }
 
 
 async def test_chat_keeps_plain_content_and_empty_tool_calls() -> None:

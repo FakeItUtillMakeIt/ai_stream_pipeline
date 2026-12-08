@@ -56,10 +56,16 @@ class ToolCall:
 
 @dataclass
 class AssistantTurn:
-    """One assistant message: final text and/or tool calls to execute."""
+    """One assistant message: final text and/or tool calls to execute.
+
+    ``usage`` is the token usage of this specific completion. Carrying it on
+    the turn (instead of only on ``LLMClient.last_usage``) keeps attribution
+    correct when one client instance serves concurrent requests.
+    """
 
     content: str | None
     tool_calls: list[ToolCall] = field(default_factory=list)
+    usage: dict[str, Any] | None = None
 
 
 def _redact(text: str, secret: str) -> str:
@@ -114,7 +120,9 @@ class LLMClient:
                 and isinstance(value, (int, float))
                 and not isinstance(value, bool)
             }
-        return self._parse_turn(payload)
+        turn = self._parse_turn(payload)
+        turn.usage = dict(self.last_usage)
+        return turn
 
     async def probe_tools(self) -> bool:
         """Send a tiny tool schema; ``True`` iff the gateway accepts tools.

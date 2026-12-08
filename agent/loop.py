@@ -153,7 +153,11 @@ class AgentLoop:
             if _now() - started >= LOOP_TIMEOUT_S:
                 reply = APOLOGY_REPLY
                 break
-            self._merge_usage(usage, getattr(self.llm, "last_usage", None))
+            turn_usage = getattr(turn, "usage", None)
+            if not isinstance(turn_usage, dict):
+                # Older/fake clients may only expose the shared last_usage.
+                turn_usage = getattr(self.llm, "last_usage", None)
+            self._merge_usage(usage, turn_usage)
 
             assistant_message: dict = {
                 "role": "assistant",

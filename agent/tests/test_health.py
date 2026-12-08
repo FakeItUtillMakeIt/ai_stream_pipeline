@@ -1,8 +1,11 @@
 """Tests for the agent service health endpoint and environment config."""
 
+from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
 
+from agent.backend import BackendError
 from agent.config import AgentConfig, load_config
 from agent.main import create_app
 
@@ -26,6 +29,62 @@ def make_config(**overrides) -> AgentConfig:
     return AgentConfig(**values)
 
 
+class FakeHealthBackend:
+    """Backend /health stub that records calls and can fail."""
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error
+        self.calls: list[dict[str, Any]] = []
+
+    async def get_json(
+        self,
+        path: str,
+        token: str,
+        params: dict | None = None,
+        timeout_s: float | None = None,
+    ) -> dict:
+        self.calls.append(
+            {"path": path, "token": token, "params": params, "timeout_s": timeout_s}
+        )
+        if self.error is not None:
+            raise self.error
+        return {"status": "healthy"}
+
+
+class FakeProbeLLM:
+    """LLM stub with a controllable ``probe_tools`` result."""
+
+    def __init__(
+        self,
+        result: bool = True,
+        error: BaseException | None = None,
+    ) -> None:
+        self.result = result
+        self.error = error
+        self.probe_calls = 0
+
+    async def probe_tools(self) -> bool:
+        self.probe_calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def make_app(
+    config: AgentConfig | None = None,
+    *,
+    backend: FakeHealthBackend | None = None,
+    llm: FakeProbeLLM | None = None,
+    **overrides: Any,
+):
+    return create_app(
+        config if config is not None else make_config(),
+        backend=backend if backend is not None else FakeHealthBackend(),
+        llm=llm if llm is not None else FakeProbeLLM(),
+        **overrides,
+    )
+
+
 def health_body(app) -> dict:
     with TestClient(app) as client:
         response = client.get("/agent/health")
@@ -34,21 +93,21 @@ def health_body(app) -> dict:
 
 
 def test_health_returns_exact_contract() -> None:
-    body = health_body(create_app(make_config()))
+    body = health_body(make_app())
 
     assert body == {
         "ok": True,
         "version": "0.1.0",
         "enabled": True,
-        "backend": "unknown",
+        "backend": "ok",
         "llm": "configured",
         "model": "tool-capable-test-model",
-        "tool_calling": None,
+        "tool_calling": True,
     }
 
 
 def test_health_never_exposes_api_key_or_tokens() -> None:
-    with TestClient(create_app(make_config())) as client:
+    with TestClient(make_app()) as client:
         response = client.get("/agent/health")
 
     assert response.status_code == 200
@@ -66,7 +125,7 @@ def test_agent_disabled_via_env() -> None:
     config = load_config({**CONFIGURED_ENV, "AGENT_ENABLED": "0"})
 
     assert config.enabled is False
-    body = health_body(create_app(config))
+    body = health_body(make_app(config))
     assert body["enabled"] is False
     assert body["ok"] is True
 
@@ -85,8 +144,9 @@ def test_llm_unconfigured_when_required_setting_missing(missing: str) -> None:
         "AGENT_LLM_MODEL": "llm_model",
     }[missing]) == ""
 
-    body = health_body(create_app(config))
+    body = health_body(make_app(config))
     assert body["llm"] == "unconfigured"
+    assert body["tool_calling"] is None
     assert body["enabled"] is True
 
 
@@ -159,7 +219,7 @@ def test_load_config_rejects_invalid_values(name: str, value: str) -> None:
 
 
 def test_create_app_overrides_config_values() -> None:
-    app = create_app(make_config(), enabled=False, llm_model="override-model")
+    app = make_app(enabled=False, llm_model="override-model")
     body = health_body(app)
 
     assert body["enabled"] is False
@@ -168,7 +228,12 @@ def test_create_app_overrides_config_values() -> None:
 
 def test_create_app_rejects_unknown_override() -> None:
     with pytest.raises(TypeError, match="not_a_setting"):
-        create_app(make_config(), not_a_setting=True)
+        create_app(
+            make_config(),
+            backend=FakeHealthBackend(),
+            llm=FakeProbeLLM(),
+            not_a_setting=True,
+        )
 
 
 def test_create_app_without_config_reads_environment(
@@ -178,7 +243,69 @@ def test_create_app_without_config_reads_environment(
     monkeypatch.setenv("AGENT_LLM_API_KEY", SECRET)
     monkeypatch.setenv("AGENT_LLM_MODEL", CONFIGURED_ENV["AGENT_LLM_MODEL"])
 
-    body = health_body(create_app())
+    body = health_body(
+        create_app(backend=FakeHealthBackend(), llm=FakeProbeLLM())
+    )
 
     assert body["llm"] == "configured"
     assert body["model"] == CONFIGURED_ENV["AGENT_LLM_MODEL"]
+
+
+def test_health_reports_backend_reachability_from_anonymous_health() -> None:
+    backend = FakeHealthBackend()
+    body = health_body(make_app(backend=backend))
+
+    assert body["backend"] == "ok"
+    assert backend.calls == [
+        {"path": "/health", "token": "", "params": None, "timeout_s": 2.0}
+    ]
+
+
+def test_health_reports_backend_unreachable_without_failing() -> None:
+    backend = FakeHealthBackend(
+        BackendError(503, "backend_unreachable", "backend request failed")
+    )
+
+    body = health_body(make_app(backend=backend))
+
+    assert body["ok"] is True
+    assert body["backend"] == "unreachable"
+    assert body["tool_calling"] is True
+
+
+def test_health_caches_the_tool_probe_and_false_never_enables_the_ball() -> None:
+    llm = FakeProbeLLM(result=False)
+    app = make_app(llm=llm)
+
+    with TestClient(app) as client:
+        first = client.get("/agent/health")
+        # Even if the gateway later changes, the cached probe result is served.
+        llm.result = True
+        second = client.get("/agent/health")
+
+    assert first.status_code == second.status_code == 200
+    assert first.json()["tool_calling"] is False
+    assert second.json()["tool_calling"] is False
+    assert llm.probe_calls == 1
+
+
+def test_health_probe_failure_does_not_block_health() -> None:
+    llm = FakeProbeLLM(error=RuntimeError("probe exploded"))
+
+    body = health_body(make_app(llm=llm))
+
+    assert body["ok"] is True
+    assert body["tool_calling"] is False
+    assert body["backend"] == "ok"
+    assert llm.probe_calls == 1
+
+
+def test_health_skips_the_probe_when_llm_is_unconfigured() -> None:
+    config = make_config(llm_api_key="")
+    llm = FakeProbeLLM(result=True)
+
+    body = health_body(make_app(config, llm=llm))
+
+    assert body["llm"] == "unconfigured"
+    assert body["tool_calling"] is None
+    assert llm.probe_calls == 0

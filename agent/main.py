@@ -2,25 +2,109 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import fields, replace
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from . import __version__
+from .backend import BackendClient
+from .chat import (
+    SessionLocks,
+    SessionRateLimiter,
+    error_response,
+    router as chat_router,
+)
 from .config import AgentConfig, load_config
+from .llm import LLMClient
+from .sessions import SessionStore
+from .tools import build_read_registry
+from .tools.base import ToolRegistry
+
+BACKEND_HEALTH_TIMEOUT_S = 2.0
+PROBE_TIMEOUT_S = 10.0
 
 
 def _llm_status(config: AgentConfig) -> str:
     return "configured" if config.llm_configured else "unconfigured"
 
 
-def create_app(config: AgentConfig | None = None, **overrides: Any) -> FastAPI:
+def _make_llm_factory(
+    llm: Any | None, config: AgentConfig
+) -> Callable[[], Any]:
+    """Resolve an injected LLM instance/factory, defaulting to one per request.
+
+    A fresh :class:`LLMClient` per request keeps ``last_usage`` isolated even
+    when requests run concurrently; the loop also reads per-turn usage when the
+    client provides it.
+    """
+
+    if llm is None:
+        return lambda: LLMClient(config)
+    if isinstance(llm, type) or (
+        callable(llm)
+        and not hasattr(llm, "chat")
+        and not hasattr(llm, "probe_tools")
+    ):
+        return llm
+    if hasattr(llm, "chat") or hasattr(llm, "probe_tools"):
+        return lambda: llm
+    raise TypeError("llm must be an LLM client instance or a zero-arg factory")
+
+
+async def _backend_status(backend: Any) -> str:
+    """Probe the C++ backend's anonymous ``/health`` endpoint."""
+
+    try:
+        await asyncio.wait_for(
+            backend.get_json(
+                "/health", "", timeout_s=BACKEND_HEALTH_TIMEOUT_S
+            ),
+            timeout=BACKEND_HEALTH_TIMEOUT_S,
+        )
+    except Exception:
+        return "unreachable"
+    return "ok"
+
+
+async def _probe_tool_calling(llm_factory: Callable[[], Any]) -> bool:
+    """Run the tiny gateway/tool-acceptance probe; failures mean ``False``."""
+
+    try:
+        llm = llm_factory()
+        return bool(
+            await asyncio.wait_for(llm.probe_tools(), timeout=PROBE_TIMEOUT_S)
+        )
+    except Exception:
+        return False
+
+
+def create_app(
+    config: AgentConfig | None = None,
+    *,
+    backend: Any | None = None,
+    llm: Any | None = None,
+    sessions: SessionStore | None = None,
+    registry: ToolRegistry | None = None,
+    actions: Any | None = None,
+    audit: Any | None = None,
+    rate_limiter: SessionRateLimiter | None = None,
+    **overrides: Any,
+) -> FastAPI:
     """Create the agent app.
 
     ``config`` is normally built by :func:`agent.config.load_config`. Keyword
-    arguments replace individual :class:`AgentConfig` fields so tests and
-    later wiring can inject settings without touching the environment.
+    arguments replace individual :class:`AgentConfig` fields so tests and later
+    wiring can inject settings without touching the environment. Dependency
+    overrides (``backend``, ``llm``, ``sessions``, ``registry``, ``actions``,
+    ``audit``, ``rate_limiter``) let tests substitute fakes; everything except
+    ``llm`` is used as-is, while ``llm`` may be an instance or a zero-argument
+    factory called once per request.
     """
 
     if config is None:
@@ -38,21 +122,62 @@ def create_app(config: AgentConfig | None = None, **overrides: Any) -> FastAPI:
             )
         config = replace(config, **overrides)
 
-    app = FastAPI(title="Sevnce AI Pipe Agent", version=__version__)
+    backend = backend if backend is not None else BackendClient(config.backend_url)
+    sessions = (
+        sessions
+        if sessions is not None
+        else SessionStore(ttl_s=config.session_ttl_min * 60)
+    )
+    registry = registry if registry is not None else build_read_registry()
+    rate_limiter = (
+        rate_limiter if rate_limiter is not None else SessionRateLimiter()
+    )
+    llm_factory = _make_llm_factory(llm, config)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # Probe only when a model is configured; a failed probe is health data,
+        # never a startup failure.
+        if config.llm_configured:
+            app.state.tool_calling = await _probe_tool_calling(llm_factory)
+        yield
+
+    app = FastAPI(
+        title="Sevnce AI Pipe Agent",
+        version=__version__,
+        lifespan=lifespan,
+    )
     app.state.config = config
+    app.state.backend = backend
+    app.state.llm_factory = llm_factory
+    app.state.sessions = sessions
+    app.state.registry = registry
+    app.state.actions = actions
+    app.state.audit = audit
+    app.state.rate_limiter = rate_limiter
+    app.state.session_locks = SessionLocks()
+    app.state.tool_calling = None
+
+    @app.exception_handler(RequestValidationError)
+    async def _invalid_request(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return error_response(400, "invalid_request", "请求参数不合法")
 
     @app.get("/agent/health")
-    def health() -> dict[str, Any]:
+    async def health() -> dict[str, Any]:
         # Build the response explicitly: never dump config, which holds secrets.
         return {
             "ok": True,
             "version": __version__,
             "enabled": config.enabled,
-            "backend": "unknown",
+            "backend": await _backend_status(backend),
             "llm": _llm_status(config),
             "model": config.llm_model,
-            "tool_calling": None,
+            "tool_calling": app.state.tool_calling,
         }
+
+    app.include_router(chat_router)
 
     return app
 
