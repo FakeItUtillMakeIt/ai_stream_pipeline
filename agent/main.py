@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from . import __version__
 from .backend import BackendClient
 from .chat import (
+    CONCURRENCY_LIMIT,
     SessionLocks,
     SessionRateLimiter,
     error_response,
@@ -94,6 +95,7 @@ def create_app(
     actions: Any | None = None,
     audit: Any | None = None,
     rate_limiter: SessionRateLimiter | None = None,
+    concurrency: asyncio.Semaphore | None = None,
     **overrides: Any,
 ) -> FastAPI:
     """Create the agent app.
@@ -102,7 +104,8 @@ def create_app(
     arguments replace individual :class:`AgentConfig` fields so tests and later
     wiring can inject settings without touching the environment. Dependency
     overrides (``backend``, ``llm``, ``sessions``, ``registry``, ``actions``,
-    ``audit``, ``rate_limiter``) let tests substitute fakes; everything except
+    ``audit``, ``rate_limiter``, ``concurrency``) let tests substitute fakes;
+    ``concurrency`` defaults to one app-wide ``Semaphore(4)``; everything except
     ``llm`` is used as-is, while ``llm`` may be an instance or a zero-argument
     factory called once per request.
     """
@@ -132,6 +135,11 @@ def create_app(
     rate_limiter = (
         rate_limiter if rate_limiter is not None else SessionRateLimiter()
     )
+    concurrency = (
+        concurrency
+        if concurrency is not None
+        else asyncio.Semaphore(CONCURRENCY_LIMIT)
+    )
     llm_factory = _make_llm_factory(llm, config)
 
     @asynccontextmanager
@@ -155,6 +163,7 @@ def create_app(
     app.state.actions = actions
     app.state.audit = audit
     app.state.rate_limiter = rate_limiter
+    app.state.concurrency = concurrency
     app.state.session_locks = SessionLocks()
     app.state.tool_calling = None
 

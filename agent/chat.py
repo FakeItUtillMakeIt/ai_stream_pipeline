@@ -33,10 +33,13 @@ CHAT_DEADLINE_S = LOOP_TIMEOUT_S
 #: Per-session request cap (sliding one-minute window).
 RATE_LIMIT_MAX = 20
 RATE_LIMIT_WINDOW_S = 60.0
+#: App-wide cap on turns simultaneously inside the LLM/tool loop.
+CONCURRENCY_LIMIT = 4
 #: Input bound from the design (4k characters).
 MAX_MESSAGE_CHARS = 4000
 
 _RETRY_MESSAGE = "请求过于频繁，请稍后重试。"
+_CONCURRENCY_MESSAGE = "当前请求过多，请稍后重试。"
 _TIMEOUT_MESSAGE = "AI 请求处理超时，请稍后重试。"
 _MODEL_ERROR_MESSAGE = "AI 服务暂时不可用，请稍后重试。"
 _INVALID_SESSION_MESSAGE = "会话不存在或已过期，请开始新对话。"
@@ -100,6 +103,25 @@ def _bearer_token(request: Request) -> str | None:
         return None
     token = token.strip()
     return token or None
+
+
+async def _acquire_concurrency_slot(
+    semaphore: asyncio.Semaphore, timeout: float
+) -> bool:
+    """Wait at most ``timeout`` for an app-wide turn slot.
+
+    ``Semaphore.acquire`` is cancellation-safe: when ``wait_for`` cancels a
+    queued waiter no permit is consumed, so callers only call ``release`` when
+    this helper returns ``True``.
+    """
+
+    if timeout <= 0:
+        return False
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=timeout)
+    except asyncio.TimeoutError:
+        return False
+    return True
 
 
 class SessionRateLimiter:
@@ -231,7 +253,6 @@ async def chat(request: Request, payload: ChatRequest):
             return error_response(403, "invalid_session", _INVALID_SESSION_MESSAGE)
     else:
         session = state.sessions.get_or_create(None, token_hash, role)
-    session.role = role
 
     allowed, retry_after = state.rate_limiter.check(session.session_id)
     if not allowed:
@@ -242,21 +263,7 @@ async def chat(request: Request, payload: ChatRequest):
             headers={"Retry-After": str(max(1, int(retry_after + 0.999)))},
         )
 
-    try:
-        llm = state.llm_factory()
-    except Exception:
-        return error_response(503, "model_error", _MODEL_ERROR_MESSAGE)
-    if llm is None or not hasattr(llm, "chat"):
-        return error_response(503, "model_error", _MODEL_ERROR_MESSAGE)
-
     request_id = _request_id(request)
-    loop = AgentLoop(
-        llm=llm,
-        registry=state.registry,
-        config=config,
-        backend=state.backend,
-        actions=state.actions,
-    )
 
     async with state.session_locks.hold(session.session_id):
         # The session may have expired while this request waited for the lock.
@@ -264,6 +271,9 @@ async def chat(request: Request, payload: ChatRequest):
         if live is None:
             return error_response(403, "invalid_session", _INVALID_SESSION_MESSAGE)
         session = live
+        # Re-read the role on the lock-owned session; a cached role may have
+        # been refreshed by a concurrent request.
+        session.role = role
 
         snapshot_messages = list(session.messages)
         snapshot_context = dict(session.context)
@@ -271,22 +281,53 @@ async def chat(request: Request, payload: ChatRequest):
         if remaining <= 0:
             return error_response(503, "request_timeout", _TIMEOUT_MESSAGE)
 
-        try:
-            result = await asyncio.wait_for(
-                loop.run(
-                    session,
-                    message,
-                    payload.context.model_dump(),
-                    token,
-                ),
-                timeout=remaining,
+        if not await _acquire_concurrency_slot(state.concurrency, remaining):
+            return error_response(
+                429,
+                "concurrency_limited",
+                _CONCURRENCY_MESSAGE,
+                headers={"Retry-After": "1"},
             )
-        except asyncio.TimeoutError:
-            _restore_session(session, snapshot_messages, snapshot_context)
-            return error_response(503, "request_timeout", _TIMEOUT_MESSAGE)
-        except Exception:
-            _restore_session(session, snapshot_messages, snapshot_context)
-            return error_response(502, "model_error", _MODEL_ERROR_MESSAGE)
+
+        try:
+            try:
+                llm = state.llm_factory()
+            except Exception:
+                return error_response(503, "model_error", _MODEL_ERROR_MESSAGE)
+            if llm is None or not hasattr(llm, "chat"):
+                return error_response(503, "model_error", _MODEL_ERROR_MESSAGE)
+
+            loop = AgentLoop(
+                llm=llm,
+                registry=state.registry,
+                config=config,
+                backend=state.backend,
+                actions=state.actions,
+            )
+
+            remaining = deadline - _now()
+            if remaining <= 0:
+                return error_response(503, "request_timeout", _TIMEOUT_MESSAGE)
+
+            try:
+                result = await asyncio.wait_for(
+                    loop.run(
+                        session,
+                        message,
+                        payload.context.model_dump(),
+                        token,
+                    ),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                _restore_session(session, snapshot_messages, snapshot_context)
+                return error_response(503, "request_timeout", _TIMEOUT_MESSAGE)
+            except Exception:
+                _restore_session(session, snapshot_messages, snapshot_context)
+                return error_response(502, "model_error", _MODEL_ERROR_MESSAGE)
+        finally:
+            # Covers success, model/factory errors, timeouts, and cancellation.
+            state.concurrency.release()
 
     return {
         "session_id": session.session_id,
@@ -301,6 +342,7 @@ async def chat(request: Request, payload: ChatRequest):
 
 __all__ = [
     "CHAT_DEADLINE_S",
+    "CONCURRENCY_LIMIT",
     "MAX_MESSAGE_CHARS",
     "RATE_LIMIT_MAX",
     "RATE_LIMIT_WINDOW_S",

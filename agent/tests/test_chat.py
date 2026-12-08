@@ -18,7 +18,12 @@ from fastapi.testclient import TestClient
 from agent import auth
 from agent.auth import hash_token
 from agent.backend import BackendError
-from agent.chat import CHAT_DEADLINE_S, RATE_LIMIT_MAX, SessionRateLimiter
+from agent.chat import (
+    CHAT_DEADLINE_S,
+    CONCURRENCY_LIMIT,
+    RATE_LIMIT_MAX,
+    SessionRateLimiter,
+)
 from agent.config import AgentConfig
 from agent.llm import AssistantTurn, ToolCall
 from agent.main import create_app
@@ -343,6 +348,7 @@ def test_create_app_injects_fake_dependencies_and_keeps_config_overrides() -> No
     registry = build_read_registry()
     actions = object()
     audit = object()
+    concurrency = asyncio.Semaphore(CONCURRENCY_LIMIT)
 
     app = create_app(
         make_config(),
@@ -352,6 +358,7 @@ def test_create_app_injects_fake_dependencies_and_keeps_config_overrides() -> No
         registry=registry,
         actions=actions,
         audit=audit,
+        concurrency=concurrency,
         enabled=False,
         llm_model="override-model",
     )
@@ -362,6 +369,7 @@ def test_create_app_injects_fake_dependencies_and_keeps_config_overrides() -> No
     assert app.state.registry is registry
     assert app.state.actions is actions
     assert app.state.audit is audit
+    assert app.state.concurrency is concurrency
     assert app.state.config.enabled is False
     assert app.state.config.llm_model == "override-model"
 
@@ -897,6 +905,257 @@ async def test_different_sessions_can_run_concurrently() -> None:
 
     assert [response.status_code for response in responses] == [200, 200]
     assert llm.max_active == 2
+
+
+# --------------------------------------------------------------------------- #
+# app-wide concurrency cap
+# --------------------------------------------------------------------------- #
+
+
+class CapBlockingLLM:
+    """Blocks turns until released and records the maximum overlap."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.active = 0
+        self.max_active = 0
+        self.four_started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def probe_tools(self) -> bool:
+        return True
+
+    async def chat(self, messages: list[dict], tools: list[dict]) -> AssistantTurn:
+        self.calls += 1
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        if self.active >= CONCURRENCY_LIMIT:
+            self.four_started.set()
+        await self.release.wait()
+        self.active -= 1
+        return text_turn(f"回答 {self.calls}")
+
+
+async def test_global_concurrency_cap_runs_four_turns_and_queues_the_fifth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent.chat.CHAT_DEADLINE_S", 5.0)
+    sessions = SessionStore(ttl_s=60)
+    session_ids = [
+        sessions.get_or_create(None, hash_token(TOKEN_DEV), "dev").session_id
+        for _ in range(CONCURRENCY_LIMIT + 1)
+    ]
+    llm = CapBlockingLLM()
+    app, _, _ = make_app(llm=llm, sessions=sessions)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as client:
+        headers = {"Authorization": f"Bearer {TOKEN_DEV}"}
+        requests = [
+            asyncio.create_task(
+                client.post(
+                    "/agent/chat",
+                    json=_chat_body(session_id),
+                    headers=headers,
+                )
+            )
+            for session_id in session_ids
+        ]
+
+        await asyncio.wait_for(llm.four_started.wait(), timeout=1)
+        await asyncio.sleep(0.05)
+        assert llm.calls == CONCURRENCY_LIMIT
+        assert llm.max_active == CONCURRENCY_LIMIT
+
+        llm.release.set()
+        responses = await asyncio.gather(*requests)
+
+    assert [response.status_code for response in responses] == [200] * (
+        CONCURRENCY_LIMIT + 1
+    )
+    assert llm.calls == CONCURRENCY_LIMIT + 1
+    assert llm.max_active == CONCURRENCY_LIMIT
+
+
+async def test_global_concurrency_429_when_no_slot_within_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent.chat.CHAT_DEADLINE_S", 0.1)
+    sessions = SessionStore(ttl_s=60)
+    session = sessions.get_or_create(None, hash_token(TOKEN_DEV), "dev")
+    semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
+    for _ in range(CONCURRENCY_LIMIT):
+        await semaphore.acquire()
+
+    llm = FakeLLM([text_turn("允许执行")])
+    app, _, _ = make_app(
+        llm=llm, sessions=sessions, concurrency=semaphore
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as client:
+        headers = {"Authorization": f"Bearer {TOKEN_DEV}"}
+        started = time.monotonic()
+        blocked = await client.post(
+            "/agent/chat",
+            json=_chat_body(session.session_id),
+            headers=headers,
+        )
+        elapsed = time.monotonic() - started
+
+        assert blocked.status_code == 429
+        assert blocked.json()["error"]["code"] == "concurrency_limited"
+        assert blocked.headers.get("Retry-After") is not None
+        assert 0.05 <= elapsed < 1.0
+        assert llm.calls == []
+
+        # Releasing a slot must let the next request through (gate not stuck).
+        semaphore.release()
+        allowed = await client.post(
+            "/agent/chat",
+            json=_chat_body(session.session_id),
+            headers=headers,
+        )
+
+    assert allowed.status_code == 200
+    assert allowed.json()["reply"] == "允许执行"
+    assert len(llm.calls) == 1
+
+
+class FlakyLLMFactory:
+    """Raises on the first route call, then returns a scripted LLM."""
+
+    def __init__(self, llm: Any) -> None:
+        self.llm = llm
+        self.calls = 0
+
+    def __call__(self) -> Any:
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("factory exploded")
+        return self.llm
+
+
+async def test_global_concurrency_slot_released_after_factory_error() -> None:
+    sessions = SessionStore(ttl_s=60)
+    session = sessions.get_or_create(None, hash_token(TOKEN_DEV), "dev")
+    fake = FakeLLM([text_turn("第二次成功")])
+    factory = FlakyLLMFactory(fake)
+    semaphore = asyncio.Semaphore(1)
+    app, _, _ = make_app(
+        llm=factory, sessions=sessions, concurrency=semaphore
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as client:
+        headers = {"Authorization": f"Bearer {TOKEN_DEV}"}
+        first = await client.post(
+            "/agent/chat",
+            json=_chat_body(session.session_id),
+            headers=headers,
+        )
+        second = await client.post(
+            "/agent/chat",
+            json=_chat_body(session.session_id),
+            headers=headers,
+        )
+
+    assert first.status_code == 503
+    assert first.json()["error"]["code"] == "model_error"
+    assert factory.calls == 2
+    assert second.status_code == 200
+    assert second.json()["reply"] == "第二次成功"
+
+
+class SlowOnceLLM:
+    """The first chat turn blocks; later turns answer immediately."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def probe_tools(self) -> bool:
+        return True
+
+    async def chat(self, messages: list[dict], tools: list[dict]) -> AssistantTurn:
+        self.calls += 1
+        if self.calls == 1:
+            await asyncio.sleep(5)
+        return text_turn(f"回答 {self.calls}")
+
+
+def test_global_concurrency_slot_released_after_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent.chat.CHAT_DEADLINE_S", 0.1)
+    sessions = SessionStore(ttl_s=60)
+    session = sessions.get_or_create(None, hash_token(TOKEN_DEV), "dev")
+    llm = SlowOnceLLM()
+    semaphore = asyncio.Semaphore(1)
+    app, _, _ = make_app(
+        llm=llm, sessions=sessions, concurrency=semaphore
+    )
+
+    with TestClient(app) as client:
+        first = chat(client, session_id=session.session_id, message="超时")
+        second = chat(client, session_id=session.session_id, message="重试")
+
+    assert first.status_code == 503
+    assert first.json()["error"]["code"] == "request_timeout"
+    assert second.status_code == 200
+    assert second.json()["reply"] == "回答 2"
+    assert llm.calls == 2
+
+
+class CancellableLLM:
+    """The first chat turn blocks until cancelled; later turns answer at once."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.started = asyncio.Event()
+
+    async def probe_tools(self) -> bool:
+        return True
+
+    async def chat(self, messages: list[dict], tools: list[dict]) -> AssistantTurn:
+        self.calls += 1
+        if self.calls == 1:
+            self.started.set()
+            await asyncio.sleep(5)
+        return text_turn(f"回答 {self.calls}")
+
+
+async def test_global_concurrency_slot_released_on_cancellation() -> None:
+    sessions = SessionStore(ttl_s=60)
+    session = sessions.get_or_create(None, hash_token(TOKEN_DEV), "dev")
+    llm = CancellableLLM()
+    semaphore = asyncio.Semaphore(1)
+    app, _, _ = make_app(
+        llm=llm, sessions=sessions, concurrency=semaphore
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as client:
+        headers = {"Authorization": f"Bearer {TOKEN_DEV}"}
+        task = asyncio.create_task(
+            client.post(
+                "/agent/chat",
+                json=_chat_body(session.session_id),
+                headers=headers,
+            )
+        )
+        await asyncio.wait_for(llm.started.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        second = await client.post(
+            "/agent/chat",
+            json=_chat_body(session.session_id),
+            headers=headers,
+        )
+
+    assert second.status_code == 200
+    assert second.json()["reply"] == "回答 2"
 
 
 class SharedUsageLLM:
