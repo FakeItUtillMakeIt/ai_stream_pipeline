@@ -119,6 +119,20 @@ assert.ok(cards.includes('default:'), '未知卡片类型必须有 default 兜�
 assert.ok(panel.includes('isAbortError'), '面板必须识别 AbortError');
 assert.ok(!/err\.message|error\.message/.test(panel), '不能直接显示原始错误 message');
 
+// ===== 修复项源码断言：IME、服务端取消、竞态守卫、健康重试、上下文 =====
+assert.ok(panel.includes('nativeEvent.isComposing'), 'IME 组合态 Enter 不能发送');
+assert.ok(panel.includes('keyCode === 229'), '必须兼容 keyCode 229 的 IME Enter');
+assert.ok(panel.includes('runAction(false)'), '取消必须走服务端 confirm(approve:false)');
+assert.ok(panel.includes('cancelEventForResult'), '取消结果必须检查 ok/card.status');
+assert.ok(panel.includes('confirmActionMatches'), '确认更新必须按 action_id 守卫');
+assert.ok(panel.includes('disabled={confirmBusy}'), '确认 busy 时必须禁用输入框');
+assert.ok(panel.includes('disabled={busy || confirmBusy}'), '确认 busy 时必须禁用新对话');
+assert.ok(app.includes('agentTargetFromContext'), 'App 必须用纯 helper 合并上下文');
+assert.ok(app.includes('onSelectionChange'), '预览/告警必须回传实时选中项');
+assert.ok(ball.includes('HEALTH_RECHECK_MS'), '健康检查必须有界重试');
+assert.ok(ball.includes("addEventListener('focus'"), '窗口聚焦时必须重查健康');
+assert.ok(ball.includes('visibilitychange'), '回到可见页面时必须重查健康');
+
 // ===== 打包纯函数并执行断言 =====
 await build({
   entryPoints: ['src/components/agentState.ts'],
@@ -173,6 +187,47 @@ assert.equal(
   'tool_calling 缺失必须视为不可用',
 );
 
+// 上下文目标：live 选中项 > 导航 fallback > hash 深链接；告警同时取 uid。
+assert.deepStrictEqual(
+  state.agentTargetFromContext('preview', '#/preview?id=p1&tab=metrics'),
+  { pipelineId: 'p1', alertUid: '' },
+  '深链接 #/preview?id= 必须进入上下文',
+);
+assert.deepStrictEqual(
+  state.agentTargetFromContext('preview', '#/preview?id=old', 'p2', '', ''),
+  { pipelineId: 'p2', alertUid: '' },
+  'live selection 必须覆盖旧 hash',
+);
+assert.deepStrictEqual(
+  state.agentTargetFromContext('preview', '#/preview?id=old', '', '', 'p3'),
+  { pipelineId: 'p3', alertUid: '' },
+  '导航目标必须覆盖旧 hash',
+);
+assert.deepStrictEqual(
+  state.agentTargetFromContext('alerts', '#/alerts?pipeline=p1&uid=a1'),
+  { pipelineId: 'p1', alertUid: 'a1' },
+);
+assert.deepStrictEqual(
+  state.agentTargetFromContext('alerts', '#/alerts?pipeline=p1&uid=a1', 'p2', 'a2'),
+  { pipelineId: 'p2', alertUid: 'a2' },
+  '告警实时选中项必须优先',
+);
+assert.deepStrictEqual(
+  state.agentTargetFromContext('alerts', '#/alerts?pipeline=p1&uid=a1', 'p2', ''),
+  { pipelineId: 'p2', alertUid: 'a1' },
+  '告警管道 live + uid 深链接可混合使用',
+);
+assert.deepStrictEqual(
+  state.agentTargetFromContext('preview', '#/preview?id=p%201'),
+  { pipelineId: 'p 1', alertUid: '' },
+  'hash 参数必须解码',
+);
+assert.deepStrictEqual(
+  state.agentTargetFromContext('editor', '#/preview?id=p1', '', '', '  p9  '),
+  { pipelineId: 'p9', alertUid: '' },
+  '非预览/告警视图使用导航目标',
+);
+
 // AbortError = 用户取消：uiErrorText 返回 null，不显示任何错误文案。
 assert.equal(state.isAbortError({ name: 'AbortError' }), true);
 assert.equal(state.isAbortError(new Error('x')), false);
@@ -200,6 +255,22 @@ assert.equal(state.confirmEventForResult(true, 'failed'), 'fail');
 assert.equal(state.confirmEventForResult(false, 'ok'), 'fail');
 assert.equal(state.confirmEventForResult(false, 'expired'), 'expire');
 assert.equal(state.confirmEventForResult(true, 'expired'), 'expire');
+
+// 取消结果同样看 ok/card.status；失败不得标成 cancelled。
+assert.equal(state.cancelEventForResult(true, 'cancelled'), 'cancel');
+assert.equal(state.cancelEventForResult(true, 'ok'), 'cancel');
+assert.equal(state.cancelEventForResult(false, 'cancelled'), 'fail');
+assert.equal(state.cancelEventForResult(true, 'failed'), 'fail');
+assert.equal(state.cancelEventForResult(false, 'expired'), 'expire');
+assert.equal(state.cancelEventForResult(true, 'expired'), 'expire');
+
+// 旧确认请求返回时不能覆盖新 action 的确认状态。
+const pendingA = { status: 'pending', pending: { action_id: 'a1' } };
+assert.equal(state.confirmActionMatches(pendingA, 'a1'), true);
+assert.equal(state.confirmActionMatches(pendingA, 'a2'), false);
+assert.equal(state.confirmActionMatches(null, 'a1'), false);
+assert.equal(state.confirmActionMatches({ status: 'pending' }, 'a1'), false);
+assert.equal(state.confirmActionMatches(pendingA, ''), false);
 
 // 到期倒计时由 expires_at 驱动。
 assert.equal(state.remainingSeconds(10_000, 4_000), 6);
@@ -240,10 +311,12 @@ const markdown = cardsMod.reportMarkdown(report);
 assert.ok(markdown.startsWith('# 告警统计报告'));
 assert.ok(markdown.includes('- 总计：3'));
 assert.ok(markdown.includes('| new | 2 |'));
-assert.ok(markdown.includes('| person_intrusion | 3 |'));
+assert.ok(markdown.includes('| person\\_intrusion | 3 |'));
 assert.ok(!markdown.includes('<script'));
 
-const csv = cardsMod.reportCsv(report);
+const csvRaw = cardsMod.reportCsv(report);
+assert.equal(csvRaw.charCodeAt(0), 0xfeff, 'CSV 必须带 UTF-8 BOM');
+const csv = csvRaw.slice(1);
 const csvLines = csv.trim().split('\n');
 assert.equal(csvLines[0], '"分组","键","值"');
 assert.ok(csvLines.includes('"总计","","3"'));
@@ -252,8 +325,28 @@ assert.ok(csvLines.includes('"类型","person_intrusion","3"'));
 assert.ok(csvLines.includes('"管线","p1","3"'));
 assert.ok(csvLines.includes('"日期","2026-12-08","3"'));
 
+// CSV 公式注入：= + - @ 开头加单引号；Markdown 名称转义 | 与 Markdown 语法。
+const hardening = {
+  total: 1,
+  by_type: { '=1+1': 2, '-cmd': 3, '@x': 4, '+x': 5, 'safe': 6 },
+  by_status: { 'a|b': 1 },
+  top_evidence: [{ pipeline: 'p|1', dir: 1, name: '<b>|x' }],
+};
+const hardCsv = cardsMod.reportCsv(hardening).slice(1);
+assert.ok(hardCsv.includes('"类型","\'=1+1","2"'));
+assert.ok(hardCsv.includes('"类型","\'-cmd","3"'));
+assert.ok(hardCsv.includes('"类型","\'@x","4"'));
+assert.ok(hardCsv.includes('"类型","\'+x","5"'));
+assert.ok(hardCsv.includes('"类型","safe","6"'));
+const hardMarkdown = cardsMod.reportMarkdown(hardening);
+assert.ok(hardMarkdown.includes('| a\\|b | 1 |'), 'Markdown 表格必须转义竖线');
+assert.ok(hardMarkdown.includes('p\\|1'), '证据管线名必须转义竖线');
+assert.ok(hardMarkdown.includes('\\<b\\>\\|x'), '证据名必须转义 Markdown 特殊字符');
+assert.ok(!hardMarkdown.includes('<b>'), 'Markdown 导出不能输出原始 HTML 标签');
+
 // 空/坏数据也要能安全导出（不抛异常、不渲染 HTML）。
 assert.ok(cardsMod.reportMarkdown(null).includes('# 告警统计报告'));
+assert.ok(cardsMod.reportCsv(undefined).startsWith('\uFEFF"分组"'));
 assert.ok(cardsMod.reportCsv(undefined).includes('"总计"'));
 
 // 所有已知卡片 + 未知未来类型都能静态渲染；未知卡片降级为安全 key/value，

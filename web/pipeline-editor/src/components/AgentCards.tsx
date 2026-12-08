@@ -647,7 +647,9 @@ function TemplatesCard({ data }: { data: unknown }) {
 // ===== 报告导出（纯前端，从结构化数据生成 Markdown/CSV） =====
 
 function csvCell(value: string): string {
-  return `"${value.replace(/"/g, '""')}"`;
+  // Excel/Sheets 公式注入：首字符为 = + - @ 或制表/回车时加单引号前缀。
+  const text = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return `"${text.replace(/"/g, '""')}"`;
 }
 
 function mapEntries(value: unknown): Array<[string, number]> {
@@ -661,7 +663,12 @@ function mapEntries(value: unknown): Array<[string, number]> {
 }
 
 function markdownCell(value: unknown): string {
-  return textValue(value).replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();
+  return textValue(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/([`*_{}\[\]()#+!<>])/g, '\\$1')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export function reportMarkdown(data: unknown): string {
@@ -669,10 +676,10 @@ export function reportMarkdown(data: unknown): string {
   const lines: string[] = ['# 告警统计报告', ''];
   lines.push(`- 总计：${numberValue(d.total) ?? 0}`);
   if (typeof d.pipeline_id === 'string' && d.pipeline_id) {
-    lines.push(`- 管线：${d.pipeline_id}`);
+    lines.push(`- 管线：${markdownCell(d.pipeline_id)}`);
   }
   if (typeof d.group_by === 'string' && d.group_by) {
-    lines.push(`- 分组：${d.group_by}`);
+    lines.push(`- 分组：${markdownCell(d.group_by)}`);
   }
   if (numberValue(d.from_ms) !== null && numberValue(d.to_ms) !== null) {
     lines.push(`- 时间范围：${formatTime(d.from_ms)} ~ ${formatTime(d.to_ms)}`);
@@ -746,7 +753,8 @@ export function reportCsv(data: unknown): string {
   for (const day of records(d.by_day)) {
     add('日期', textValue(day.date), day.total);
   }
-  return `${rows.map((row) => row.map((cell) => csvCell(String(cell))).join(',')).join('\n')}\n`;
+  // UTF-8 BOM 让 Excel 正确识别中文表头/名称。
+  return `\uFEFF${rows.map((row) => row.map((cell) => csvCell(String(cell))).join(',')).join('\n')}\n`;
 }
 
 function downloadText(filename: string, text: string, mime: string): void {

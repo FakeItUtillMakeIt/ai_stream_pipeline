@@ -7,6 +7,10 @@ import './agent.css';
 
 type AgentRole = 'dev' | 'impl' | 'anon' | 'unknown';
 
+// 启动时 agent/LLM 可能尚未就绪；60s 一次 + 窗口重新聚焦时重试即可，
+// 单飞 inFlight 防止并发/抖动时刷屏请求。
+const HEALTH_RECHECK_MS = 60_000;
+
 interface Props {
   settings: ApiSettings;
   role: AgentRole;
@@ -32,23 +36,42 @@ export default function AgentBall({
 
   useEffect(() => {
     let alive = true;
+    let inFlight = false;
     setChecked(false);
-    agentApi
-      .health(settings)
-      .then((result) => {
+
+    const check = async () => {
+      if (!alive || inFlight) return;
+      inFlight = true;
+      try {
+        const result = await agentApi.health(settings);
         if (!alive) return;
         setHealth(result);
         setChecked(true);
         if (!healthUsable(result)) setOpen(false);
-      })
-      .catch(() => {
+      } catch {
         if (!alive) return;
         setHealth(null);
         setChecked(true);
         setOpen(false);
-      });
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void check();
+    // agent 服务/LLM 可能晚于页面启动；有界重试，不轮询轰炸。
+    const timer = window.setInterval(() => { void check(); }, HEALTH_RECHECK_MS);
+    const onFocus = () => { void check(); };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void check();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [settings.baseUrl, settings.token]);
 

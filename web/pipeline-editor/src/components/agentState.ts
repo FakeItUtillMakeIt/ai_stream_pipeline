@@ -33,6 +33,55 @@ export function contextForView(view: string, pipelineId: string, alertUid?: stri
   return ctx;
 }
 
+export interface AgentTarget {
+  pipelineId: string;
+  alertUid: string;
+}
+
+function cleanTarget(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function hashQuery(hash: string): URLSearchParams {
+  const raw = (typeof hash === 'string' ? hash : '').replace(/^#\/?/, '');
+  return new URLSearchParams(raw.split('?')[1] || '');
+}
+
+/**
+ * 解析助手上下文目标。预览/告警的选中项由子视图回传（live），
+ * 同时以当前 hash 作为深链接/首帧兜底，避免父组件拿不到
+ * history.replaceState 之后的 ?id= / ?pipeline= / ?uid=。
+ */
+export function agentTargetFromContext(
+  view: string,
+  hash: string,
+  livePipelineId = '',
+  liveAlertUid = '',
+  fallbackPipelineId = '',
+): AgentTarget {
+  const params = hashQuery(hash);
+  const livePipeline = cleanTarget(livePipelineId);
+  const liveAlert = cleanTarget(liveAlertUid);
+  const fallback = cleanTarget(fallbackPipelineId);
+  const hashPipeline = cleanTarget(params.get('pipeline'));
+  const hashAlert = cleanTarget(params.get('uid') || params.get('alert'));
+
+  if (view === 'preview') {
+    return {
+      pipelineId:
+        livePipeline || fallback || cleanTarget(params.get('id')),
+      alertUid: '',
+    };
+  }
+  if (view === 'alerts') {
+    return {
+      pipelineId: livePipeline || fallback || hashPipeline,
+      alertUid: liveAlert || hashAlert,
+    };
+  }
+  return { pipelineId: livePipeline || fallback, alertUid: '' };
+}
+
 /**
  * 确认卡状态机：只有 pending 能迁移到终态；已确认/已取消/已过期/失败
  * 不可回退，重复事件保持原状态（幂等）。
@@ -88,6 +137,31 @@ export function confirmEventForResult(
     return 'confirm';
   }
   return 'fail';
+}
+
+/** 取消请求同样看 ok/card.status；只有确认取消成功才进入 cancelled。 */
+export function cancelEventForResult(
+  ok: boolean,
+  cardStatus: string,
+): 'cancel' | 'expire' | 'fail' {
+  if (cardStatus === 'expired') return 'expire';
+  if (
+    ok === true &&
+    cardStatus !== 'failed' &&
+    cardStatus !== 'error'
+  ) {
+    return 'cancel';
+  }
+  return 'fail';
+}
+
+/** 异步确认/取消返回时，只允许更新仍指向同一个 action_id 的确认卡。 */
+export function confirmActionMatches(
+  state: AgentUiState | null,
+  actionId: string,
+): boolean {
+  if (!state || !actionId) return false;
+  return state.pending?.action_id === actionId;
 }
 
 const HTTP_HREF = /^https?:\/\/[^\s]+$/i;

@@ -17,6 +17,7 @@ import AlertsView from './components/AlertsView';
 import WallView from './components/WallView';
 import LoginView from './components/LoginView';
 import AgentBall from './components/AgentBall';
+import { agentTargetFromContext } from './components/agentState';
 import { defaultParams } from './schema/nodeSchema';
 import { toFlow, fromFlow } from './graph/flow';
 import { layoutDAG } from './graph/layout';
@@ -93,6 +94,15 @@ function Editor() {
   const [previewId, setPreviewId] = useState('');
   const [previewTab, setPreviewTab] = useState<PreviewTab | undefined>(undefined);
   const [previewFrom, setPreviewFrom] = useState<'editor' | 'impl'>('editor');
+  // 子视图（预览/告警）回传的实时选中项；URL 查询串用 replaceState 更新，
+  // 父组件收不到 hashchange，因此需要显式回调。每次切换视图换一个 token，
+  // 防止上次访问残留的选中项覆盖本次导航目标/深链接。
+  const agentViewToken = useMemo(() => Symbol('agent-view'), [view]);
+  const agentViewTokenRef = useRef(agentViewToken);
+  agentViewTokenRef.current = agentViewToken;
+  const [agentSelection, setAgentSelection] = useState<{
+    token: symbol | null; view: string; pipelineId: string; alertUid: string;
+  }>({ token: null, view: '', pipelineId: '', alertUid: '' });
   const [role, setRole] = useState<'dev' | 'impl' | 'anon' | 'unknown'>('unknown');
   const [authEnabled, setAuthEnabled] = useState(false);
   const [checked, setChecked] = useState(false);
@@ -197,6 +207,25 @@ function Editor() {
     }
     setView(next);
   };
+
+  const onPreviewSelection = useCallback((id: string) => {
+    const token = agentViewTokenRef.current;
+    setAgentSelection((prev) => (
+      prev.token === token && prev.view === 'preview'
+        && prev.pipelineId === id && prev.alertUid === ''
+        ? prev
+        : { token, view: 'preview', pipelineId: id, alertUid: '' }
+    ));
+  }, []);
+  const onAlertsSelection = useCallback((pipelineId: string, uid: string) => {
+    const token = agentViewTokenRef.current;
+    setAgentSelection((prev) => (
+      prev.token === token && prev.view === 'alerts'
+        && prev.pipelineId === pipelineId && prev.alertUid === uid
+        ? prev
+        : { token, view: 'alerts', pipelineId, alertUid: uid }
+    ));
+  }, []);
 
   const switchTo = (id: string) => { if (id === activeId) return; commitActive(); const doc = store[id]; if (doc) loadDoc(doc); };
 
@@ -511,16 +540,23 @@ function Editor() {
   const shownLog = log.filter((l) => levels[l.level]);
 
   // 悬浮助手：共享一个节点挂到所有业务视图；登录/校验页不渲染。
-  const agentActiveId =
-    view === 'preview'
-      ? previewId || activeId
-      : view === 'alerts'
-        ? previewId || hashParams().get('pipeline') || ''
-        : activeId;
-  const agentAlertUid = view === 'alerts' ? hashParams().get('uid') || '' : '';
+  // 预览/告警优先用子视图回传的实时选中项，其次用导航目标，最后用 hash
+  // 兜底（覆盖 #/preview?id= / #/alerts?pipeline=&uid= 深链接）。
+  const liveSelection =
+    agentSelection.token === agentViewToken && agentSelection.view === view
+      ? agentSelection
+      : null;
+  const fallbackPipeline = view === 'preview' || view === 'alerts' ? previewId : activeId;
+  const agentTarget = agentTargetFromContext(
+    view,
+    location.hash,
+    liveSelection?.pipelineId || '',
+    liveSelection?.alertUid || '',
+    fallbackPipeline,
+  );
   const agentBall = (
     <AgentBall settings={settings} role={role} view={view}
-      activeId={agentActiveId} alertUid={agentAlertUid} />
+      activeId={agentTarget.pipelineId} alertUid={agentTarget.alertUid} />
   );
 
   // 登录 gate：未校验完不渲染任何业务界面；服务启用鉴权且未登录 → 登录页
@@ -555,6 +591,7 @@ function Editor() {
       <div className="app">
         <GlobalNav settings={settings} view="alerts" role={role} onNavigate={navigate} />
         <AlertsView settings={settings} initialPipeline={previewId}
+          onSelectionChange={onAlertsSelection}
           backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
           onBack={() => { setView(previewFrom); refreshStatus(); }} />
         {agentBall}
@@ -567,6 +604,7 @@ function Editor() {
       <div className="app">
         <GlobalNav settings={settings} view="preview" role={role} onNavigate={navigate} />
         <PreviewView settings={settings} initialId={previewId} initialTab={previewTab}
+          onSelectionChange={onPreviewSelection}
           backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
           onBack={() => { setView(previewFrom); setPreviewId(''); setPreviewTab(undefined); refreshStatus(); }} />
         {agentBall}

@@ -8,6 +8,8 @@ import {
   type AgentTrace,
 } from '../api/agent';
 import {
+  cancelEventForResult,
+  confirmActionMatches,
   confirmEventForResult,
   confirmTransition,
   contextForView,
@@ -118,6 +120,8 @@ export default function AgentPanel({
   const [sessionId, setSessionId] = useState<string>(readSession);
   const [pending, setPending] = useState<AgentPendingAction | null>(null);
   const [confirmState, setConfirmState] = useState<AgentUiState | null>(null);
+  // 独立于 confirmState：新 pending 覆盖状态时，旧请求在途仍应锁住输入。
+  const [actionBusy, setActionBusy] = useState(false);
   const [now, setNow] = useState<number>(() => Date.now());
 
   const panelRef = useRef<HTMLElement>(null);
@@ -210,10 +214,11 @@ export default function AgentPanel({
   const roleLabel = role === 'dev' ? '研发' : role === 'impl' ? '实施' : '助手';
   const prompts = QUICK_PROMPTS[role === 'dev' ? 'dev' : 'impl'];
   const chip = contextLabel(view, activeId, alertUid);
+  const confirmBusy = actionBusy || confirmState?.busy === true;
 
   const send = async (raw: string) => {
     const message = raw.trim();
-    if (!message || busy) return;
+    if (!message || busy || confirmBusy) return;
     setError('');
     setInput('');
     pushMessage({ role: 'user', text: message });
@@ -263,6 +268,7 @@ export default function AgentPanel({
   };
 
   const newChat = () => {
+    if (busy || confirmBusy) return;
     abortRef.current?.abort();
     abortRef.current = null;
     persistSession('');
@@ -276,74 +282,128 @@ export default function AgentPanel({
     setNow(Date.now());
   };
 
-  const doConfirm = async () => {
-    if (!pending || confirmState?.status !== 'pending' || confirmState.busy) return;
+  // 异步确认/取消回来时只更新仍指向同一 action_id 的卡片，避免旧请求
+  // 把后来出现的新 pending action 标成确认/失败。
+  const applyActionState = (
+    actionId: string,
+    update: (state: AgentUiState) => AgentUiState,
+  ) => {
+    setConfirmState((state) => {
+      if (!state || !confirmActionMatches(state, actionId)) return state;
+      return update(state);
+    });
+  };
+
+  const runAction = async (approve: boolean) => {
+    if (
+      !pending
+      || confirmState?.status !== 'pending'
+      || confirmState.busy
+      || actionBusy
+    ) return;
+    const action = pending;
+    const actionId = action.action_id;
     if (!sessionId) {
-      setConfirmState((state) => ({
-        ...(state || { status: 'pending' }),
+      applyActionState(actionId, (state) => ({
+        ...state,
         busy: false,
         error: '会话已过期，请开始新对话',
       }));
       return;
     }
-    setConfirmState((state) =>
-      state ? { ...state, busy: true, error: undefined, result: undefined } : state,
-    );
+    setActionBusy(true);
+    applyActionState(actionId, (state) => ({
+      ...state,
+      busy: true,
+      error: undefined,
+      result: undefined,
+    }));
     try {
       const result = await agentApi.confirm(
         settings,
         sessionId,
-        pending.action_id,
-        true,
+        actionId,
+        approve,
       );
-      const event = confirmEventForResult(result.ok, cardStatus(result.card));
-      const summary =
-        result.message ||
-        (event === 'confirm' ? '操作已执行' : '操作未成功');
-      setConfirmState((state) =>
-        state
-          ? {
-              ...confirmTransition(state, event),
-              result: summary,
-            }
-          : state,
-      );
-      pushMessage({
-        role: 'assistant',
-        text: summary,
-        cards: [result.card],
-      });
+      const status = cardStatus(result.card);
+      if (approve) {
+        const event = confirmEventForResult(result.ok, status);
+        const summary =
+          result.message || (event === 'confirm' ? '操作已执行' : '操作未成功');
+        applyActionState(actionId, (state) => ({
+          ...confirmTransition(state, event),
+          result: summary,
+        }));
+        pushMessage({
+          role: 'assistant',
+          text: summary,
+          cards: [result.card],
+        });
+        return;
+      }
+      // 取消必须先经服务端确认；只有 cancelled/expired 才进入终态。
+      const event = cancelEventForResult(result.ok, status);
+      if (event === 'cancel') {
+        const summary = result.message || '已取消操作';
+        applyActionState(actionId, (state) => ({
+          ...confirmTransition(state, 'cancel'),
+          result: summary,
+        }));
+        pushMessage({
+          role: 'assistant',
+          text: summary,
+          cards: [result.card],
+        });
+      } else if (event === 'expire') {
+        const summary = result.message || '操作已过期，请重新发起';
+        applyActionState(actionId, (state) => ({
+          ...confirmTransition(state, 'expire'),
+          result: summary,
+        }));
+        pushMessage({
+          role: 'assistant',
+          text: summary,
+          cards: [result.card],
+        });
+      } else {
+        applyActionState(actionId, (state) => ({
+          ...state,
+          busy: false,
+          error: result.message || '取消失败，请稍后重试',
+        }));
+      }
     } catch (err) {
       if (isAbortError(err)) return;
       const code = errorCode(err);
       if (code === 'action_expired') {
-        setConfirmState((state) =>
-          state ? confirmTransition(state, 'expire') : state,
+        applyActionState(actionId, (state) =>
+          confirmTransition(state, 'expire'),
         );
         return;
       }
       if (code === 'action_cancelled') {
-        setConfirmState((state) =>
-          state ? confirmTransition(state, 'cancel') : state,
+        applyActionState(actionId, (state) =>
+          confirmTransition(state, 'cancel'),
         );
         return;
       }
       const text = uiErrorText(err);
-      setConfirmState((state) =>
-        state
-          ? { ...state, busy: false, error: text || '操作失败，请稍后重试' }
-          : state,
-      );
+      applyActionState(actionId, (state) => ({
+        ...state,
+        busy: false,
+        error:
+          text ||
+          (approve ? '操作失败，请稍后重试' : '取消失败，请稍后重试'),
+      }));
+    } finally {
+      setActionBusy(false);
     }
   };
 
-  const doCancel = () => {
-    setConfirmState((state) =>
-      state ? confirmTransition(state, 'cancel') : state,
-    );
-  };
+  const doConfirm = () => void runAction(true);
+  const doCancel = () => void runAction(false);
 
-  const canSend = input.trim().length > 0 && !busy;
+  const canSend = input.trim().length > 0 && !busy && !confirmBusy;
 
   return (
     <>
@@ -367,7 +427,7 @@ export default function AgentPanel({
               type="button"
               className="btn tiny ghost"
               onClick={newChat}
-              disabled={busy}
+              disabled={busy || confirmBusy}
               title="清空会话并重新开始"
             >
               新对话
@@ -454,7 +514,7 @@ export default function AgentPanel({
           {pending && (
             <AgentConfirmCard
               pending={pending}
-              state={confirmState}
+              state={confirmState ? { ...confirmState, busy: confirmBusy } : null}
               now={now}
               onConfirm={() => void doConfirm()}
               onCancel={doCancel}
@@ -469,7 +529,7 @@ export default function AgentPanel({
               type="button"
               className="agent-quick-btn"
               onClick={() => void send(prompt)}
-              disabled={busy}
+              disabled={busy || confirmBusy}
             >
               {prompt}
             </button>
@@ -488,14 +548,16 @@ export default function AgentPanel({
             value={input}
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault();
-                if (canSend) void send(input);
-              }
+              if (event.key !== 'Enter' || event.shiftKey) return;
+              // 中文输入法组合阶段的 Enter 只用于选词，不能发送。
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              event.preventDefault();
+              if (canSend) void send(input);
             }}
             placeholder="描述你想查询或执行的操作…（Enter 发送，Shift+Enter 换行）"
             aria-label="给助手发送消息"
             rows={3}
+            disabled={confirmBusy}
           />
           <div className="agent-compose-actions">
             {busy && (
