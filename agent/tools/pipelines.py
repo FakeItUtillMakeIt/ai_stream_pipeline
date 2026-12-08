@@ -181,15 +181,33 @@ def pipeline_metric_maps(
         for pipeline_id, nodes in pipelines.items():
             if not isinstance(pipeline_id, str) or not isinstance(nodes, list):
                 continue
-            values: list[float] = []
+            node_fps: list[float] = []
+            sink_fps: list[float] = []
+            sink_seen = False
             for node in nodes:
                 if not isinstance(node, dict):
                     continue
+                node_type = node.get("type")
+                if not isinstance(node_type, str):
+                    node_type = node.get("node_type")
+                is_sink = (
+                    isinstance(node_type, str)
+                    and node_type.strip().lower() == "rtmp_sink"
+                )
+                if is_sink:
+                    sink_seen = True
                 value = node.get("fps")
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    values.append(float(value))
-            if values:
-                fps_map[pipeline_id] = round(max(values), 2)
+                    node_fps.append(float(value))
+                    if is_sink:
+                        sink_fps.append(float(value))
+            # The wall UI cares about the encoder/sink rate: a live source with
+            # a dead RTMP sink is a problem, so prefer the sink node's FPS.
+            if sink_seen:
+                if sink_fps:
+                    fps_map[pipeline_id] = round(max(sink_fps), 2)
+            elif node_fps:
+                fps_map[pipeline_id] = round(max(node_fps), 2)
 
     encoder = metrics.get("encoder")
     if isinstance(encoder, dict):
@@ -411,6 +429,27 @@ def _find_string(value: Any, keys: tuple[str, ...], depth: int = 0) -> str:
     return ""
 
 
+def _find_pipeline_item(payload: Any, pipeline_id: str) -> dict | None:
+    """Return the matching item from a `/pipeline/list` payload, if any."""
+
+    if not isinstance(payload, dict):
+        return None
+    items = payload.get("pipelines")
+    if not isinstance(items, list):
+        return None
+    for item in items:
+        if isinstance(item, dict) and item.get("id") == pipeline_id:
+            return item
+    return None
+
+
+def _add_evidence_dir(values: list[str], candidate: Any) -> None:
+    if isinstance(candidate, str) and candidate.strip():
+        directory = candidate.strip()
+        if directory not in values:
+            values.append(directory)
+
+
 def _find_model_paths(value: Any, depth: int = 0) -> list[str]:
     if depth > 8:
         return []
@@ -432,19 +471,46 @@ async def _get_pipeline_detail(args: dict, ctx: ToolContext) -> ToolResult:
     if pipeline_id is None:
         return ToolResult(data={"error": "需要提供有效的 pipeline_id"})
 
+    warnings: list[dict] = []
     results = await asyncio.gather(
         ctx.backend.post_json(STATUS_PATH, ctx.token, {"id": pipeline_id}),
         ctx.backend.get_json(CONFIG_PATH, ctx.token, params={"id": pipeline_id}),
+        ctx.backend.get_json(LIST_PATH, ctx.token),
         return_exceptions=True,
     )
-    status_result, config_result = results
+    status_result, config_result, list_result = results
     if isinstance(status_result, BaseException):
         raise status_result
-    if isinstance(config_result, BaseException):
+    if isinstance(config_result, BackendError):
+        if config_result.status == 404:
+            # A saved pipeline may exist without a config file (e.g. runtime
+            # created); still return its live status with a warning.
+            warnings.append(
+                {"source": CONFIG_PATH, "error": config_result.message}
+            )
+            config_result = None
+        else:
+            raise config_result
+    elif isinstance(config_result, BaseException):
         raise config_result
+    if isinstance(list_result, BackendError):
+        warnings.append({"source": LIST_PATH, "error": list_result.message})
+        list_result = None
+    elif isinstance(list_result, BaseException):
+        raise list_result
+
+    list_item = _find_pipeline_item(list_result, pipeline_id)
+    if list_result is not None and list_item is None:
+        warnings.append(
+            {"source": LIST_PATH, "error": "pipeline not found in list"}
+        )
 
     status_item = dict(status_result)
     status_item.setdefault("id", pipeline_id)
+    if list_item is not None:
+        list_play_url = list_item.get("play_url")
+        if isinstance(list_play_url, str) and list_play_url.strip():
+            status_item["play_url"] = list_play_url
     normalized = normalize_pipeline_item(status_item) or {
         "id": pipeline_id,
         "state": "unknown",
@@ -456,25 +522,38 @@ async def _get_pipeline_detail(args: dict, ctx: ToolContext) -> ToolResult:
         "problem_reasons": [],
     }
 
-    warnings: list[dict] = []
-    graph = config_result.get("graph")
-    if isinstance(graph, dict):
-        raw_nodes = graph.get("nodes")
-        nodes = raw_nodes if isinstance(raw_nodes, list) else []
-        raw_edges = graph.get("edges")
-        edges = raw_edges if isinstance(raw_edges, list) else []
-        if not isinstance(raw_nodes, list):
-            warnings.append({"source": CONFIG_PATH, "error": "missing graph.nodes"})
-    else:
+    if config_result is None:
         nodes = []
         edges = []
-        warnings.append({"source": CONFIG_PATH, "error": "missing graph"})
+    else:
+        graph = config_result.get("graph")
+        if isinstance(graph, dict):
+            raw_nodes = graph.get("nodes")
+            nodes = raw_nodes if isinstance(raw_nodes, list) else []
+            raw_edges = graph.get("edges")
+            edges = raw_edges if isinstance(raw_edges, list) else []
+            if not isinstance(raw_nodes, list):
+                warnings.append(
+                    {"source": CONFIG_PATH, "error": "missing graph.nodes"}
+                )
+        else:
+            nodes = []
+            edges = []
+            warnings.append({"source": CONFIG_PATH, "error": "missing graph"})
 
     sources: list[dict] = []
     push_urls: list[str] = []
     evidence_dirs: list[str] = []
     rules: list[dict] = []
     models: list[dict] = []
+
+    # The runtime list already extracted evidence directories; prefer it and
+    # fall back to the saved config (both legacy and standard node shapes).
+    if list_item is not None:
+        raw_dirs = list_item.get("evidence_dirs")
+        if isinstance(raw_dirs, list):
+            for candidate in raw_dirs:
+                _add_evidence_dir(evidence_dirs, candidate)
 
     for raw_node in nodes:
         if not isinstance(raw_node, dict):
@@ -501,17 +580,14 @@ async def _get_pipeline_detail(args: dict, ctx: ToolContext) -> ToolResult:
             output_url = _find_string(params, ("output_url", "url"))
             if output_url:
                 push_urls.append(output_url)
-        if node_type == "evidence_recorder":
-            for candidate in (
-                params.get("output_dir"),
-                (params.get("snapshot") or {}).get("output_dir")
-                if isinstance(params.get("snapshot"), dict)
-                else None,
-            ):
-                if isinstance(candidate, str) and candidate.strip():
-                    directory = candidate.strip()
-                    if directory not in evidence_dirs:
-                        evidence_dirs.append(directory)
+        if node_type in {"evidence", "evidence_recorder"}:
+            video = params.get("video")
+            if isinstance(video, dict):
+                _add_evidence_dir(evidence_dirs, video.get("output_dir"))
+            _add_evidence_dir(evidence_dirs, params.get("output_dir"))
+            snapshot = params.get("snapshot")
+            if isinstance(snapshot, dict):
+                _add_evidence_dir(evidence_dirs, snapshot.get("output_dir"))
         if node_type == "alert":
             raw_rules = params.get("rules")
             if isinstance(raw_rules, list):

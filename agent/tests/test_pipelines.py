@@ -214,6 +214,29 @@ async def test_list_pipelines_normalizes_sync_items_and_metrics() -> None:
     assert {"实施台", "大屏", "告警"} <= set(labels)
 
 
+async def test_list_pipelines_prefers_rtmp_sink_fps_over_source_max() -> None:
+    routes = {
+        LIST_PATH: {"pipelines": [{"id": "p1", "running": True}]},
+        METRICS_PATH: {
+            "pipelines": {
+                "p1": [
+                    {"node_name": "src1", "type": "file_source", "fps": 25.0},
+                    {"node_name": "sink1", "type": "rtmp_sink", "fps": 0.0},
+                ]
+            }
+        },
+    }
+
+    result = await tool("list_pipelines").handler(
+        {}, make_ctx(route_handler(routes))
+    )
+
+    item = result.data["pipelines"][0]
+    assert item["fps"] == 0.0
+    assert item["problem_reasons"] == ["fps_zero"]
+    assert result.data["problem_pipelines"] == ["p1"]
+
+
 async def test_list_pipelines_async_load_failed_keeps_sanitized_last_error() -> None:
     routes = {
         LIST_PATH: {
@@ -368,6 +391,92 @@ async def test_pipeline_detail_dev_includes_rules_and_model_paths_without_keys()
     assert "graph" not in result.data
     labels = [action["label"] for action in result.card["actions"]]
     assert "在编辑器打开" in labels
+
+
+async def test_pipeline_detail_uses_standard_evidence_node_and_list_play_url() -> None:
+    config = {
+        "id": "p1",
+        "graph": {
+            "nodes": [
+                {
+                    "id": "src1",
+                    "type": "file_source",
+                    "params": {"url": "file:///data/input.mp4"},
+                },
+                {
+                    "id": "evid1",
+                    "type": "evidence",
+                    "params": {
+                        "video": {"output_dir": "./evidence/videos"},
+                        "snapshot": {"output_dir": "./evidence/snapshots"},
+                    },
+                },
+            ],
+            "edges": [],
+        },
+    }
+    routes = {
+        STATUS_PATH: {"id": "p1", "running": True},
+        CONFIG_PATH: config,
+        LIST_PATH: {
+            "pipelines": [
+                {
+                    "id": "p1",
+                    "running": True,
+                    "play_url": "http://host/live/p1.m3u8",
+                    "evidence_dirs": ["./evidence", "./evidence/videos"],
+                }
+            ]
+        },
+    }
+
+    result = await tool("get_pipeline_detail").handler(
+        {"pipeline_id": "p1"}, make_ctx(route_handler(routes))
+    )
+
+    # /pipeline/status does not carry play_url; the list is the real source.
+    assert result.data["play_url"] == "http://host/live/p1.m3u8"
+    # Standard `evidence` nodes store video.output_dir/snapshot.output_dir.
+    # List-provided dirs come first and duplicates are removed.
+    assert result.data["evidence_dirs"] == [
+        "./evidence",
+        "./evidence/videos",
+        "./evidence/snapshots",
+    ]
+
+
+async def test_pipeline_detail_degrades_when_config_is_missing() -> None:
+    routes = {
+        STATUS_PATH: {"id": "p1", "running": True},
+        CONFIG_PATH: httpx.Response(
+            404, json={"error": "config not found", "id": "p1"}
+        ),
+        LIST_PATH: {
+            "pipelines": [
+                {
+                    "id": "p1",
+                    "running": True,
+                    "play_url": "http://host/live/p1.m3u8",
+                    "evidence_dirs": ["./evidence"],
+                }
+            ]
+        },
+    }
+
+    result = await tool("get_pipeline_detail").handler(
+        {"pipeline_id": "p1"}, make_ctx(route_handler(routes))
+    )
+
+    assert result.card is not None
+    assert result.data["id"] == "p1"
+    assert result.data["running"] is True
+    assert result.data["state"] == "running"
+    assert result.data["play_url"] == "http://host/live/p1.m3u8"
+    assert result.data["sources"] == []
+    assert result.data["evidence_dirs"] == ["./evidence"]
+    assert any(
+        warning["source"] == CONFIG_PATH for warning in result.data["warnings"]
+    )
 
 
 async def test_pipeline_detail_requires_a_pipeline_id() -> None:
