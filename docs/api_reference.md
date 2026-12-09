@@ -30,7 +30,7 @@
 - **可选鉴权**：`AI_STREAM_API_TOKEN`=研发/管理员 token；`AI_STREAM_IMPL_TOKEN`=实施 token。设置任一即启用；所有 `/api/` 接口需带 `Authorization: Bearer <token>`，否则 `401`。都不设置则视为开放（角色=dev，向后兼容）。
 - **角色判定**：`GET /api/v1/whoami` → `{role: dev|impl|anon, auth_enabled}`。匹配 admin token→`dev`，匹配 impl token→`impl`。
 - **权限矩阵**：
-  - `impl` 允许：`pipeline/build|start|stop|delete|list|status|get-config`、`alerts/*`、`evidence/*`、`selfcheck`、`templates`(list/get)。即实施可实例化/启停/查历史，但**不能改模板与保存配置**。
+  - `impl` 允许：`pipeline/build|start|stop|delete|list|status|get-config`、`alerts/*`、`evidence/*`、`logs`（必须带 `pipeline`）、`selfcheck`、`templates`(list/get)。即实施可实例化/启停/查历史，但**不能改模板与保存配置**，也不能查全局日志。
   - **dev-only（impl 调用返回 403）**：`pipeline/save-config`、`templates/save`、`templates/delete`。
 - 前端：`whoami` 返回非 dev 时，界面锁在实施台（进不去 `#/editor`，隐藏"发布为模板/保存到服务器"）；后端 403 为最终防线。
 - 请求体上限 **16 MB**，读超时 10s，写超时 60s。
@@ -542,6 +542,44 @@ video_target = min_fps
 > 前端 `#/alerts`：时间线 + 过滤(管道/类型/处理状态/**闸门判决**/时间/搜索) + 每行显示「① 触发(证据) / ② 闸门(PUSH/HOLD/DROP+conf)」前后对比 + 缩略图 + 确认/误报/已解决 + 详情 JSON。
 > 注：需 `evidence` 节点记录闸门之前；有 `vlm_gate` 才有 `post_gate`。这样即使闸门 HOLD/DROP（report 收不到）也能在历史里看到并对比。
 
+### GET /api/v1/alerts/history/stats — 历史告警聚合（JSONL）
+
+只读，`dev`/`impl` 均可访问（仍受全局 token 鉴权保护）。用于长区间报告和
+“总数必须准确”的统计；数据源是落盘的 `alerts-*.jsonl`，不是内存明细缓存。
+
+查询参数（均为 query string）：
+
+| 参数 | 必填 | 说明 |
+|---|---|---|
+| `from` | 是 | epoch 毫秒，必须 `> 0` |
+| `to` | 是 | epoch 毫秒，必须 `>= from`；`to - from <= 31 天` |
+| `pipeline` | 否 | 管线 id；空表示全部 |
+| `type` | 否 | 告警类型；空表示全部 |
+
+```json
+{"total":123,"by_status":{"new":40,"ack":50,"dismiss":3,"resolve":30},
+ "by_type":{"person_intrusion":80},"by_pipeline":{"media_ai_demo":123},
+ "by_day":[{"date":"2026-12-08","total":123}],
+ "from_ms":1796600000000,"to_ms":1796686400000,"truncated":false}
+```
+
+- 扫描 `<AI_STREAM_STATE_DIR>/alerts-YYYYMMDD[.N].jsonl`，按 `uid` 去重（同一告警的
+  多次 append 以最新记录为准），并合并 `alert_proc.json` 的当前处理状态；没有处理
+  记录时按 `new` 计。
+- 仅返回聚合，不含告警明细、描述、快照或证据路径。
+- `by_status` 四个键始终存在；`by_day` 按服务器本地时区（C++ 进程 `TZ`）的自然日统计。
+- JSONL 坏行跳过，不影响其它记录；超过 200000 条去重记录时停止累加并返回
+  `truncated=true`，调用方应标注“部分数据”。
+- 缺少/非法 `from`、`to`，或 `to < from`、跨度超过 31 天：`400`。
+
+```json
+400 {"error":"from/to required and must be > 0"}
+400 {"error":"to must be >= from and span must be <= 31 days"}
+```
+
+> 与 `GET /api/v1/alerts/stats` 的区别：后者统计当前内存中的告警缓存，适合 UI 当前
+> 状态；历史总数/31 天报告必须用本接口，避免内存裁剪导致静默少算。
+
 ## 证据与预览（预览页专用）
 
 实时预览（方案 A）：浏览器不能直接播 RTMP。`rtmp_sink` 推到外部媒体服务器（mediamtx / nginx-rtmp），由其转成 **HLS(.m3u8) 或 WebRTC**；把该播放地址填进 sink 节点的 `play_url`，前端预览页用 hls.js 播放。后端不转码，仅提供播放地址来源与证据文件。
@@ -565,6 +603,142 @@ video_target = min_fps
 - 安全：`name` 不得含 `/ \ ..`，且解析后必须仍位于该 `dir_index` 对应目录内，否则 `400/403`；文件不存在 `404`。
 - `Content-Type` 按扩展名给出（image/jpeg、image/png、video/mp4、video/webm）。
 - 支持 **HTTP Range**（`Accept-Ranges: bytes` + `206 Partial Content`），`<video>` 播放/拖动定位正常。
+
+## GET /api/v1/logs — 服务日志
+
+读取最新的 `logs/*.log` 尾部（最多 4 MB），按级别/管线过滤，返回结构化行。
+启用 token 鉴权时需要 Bearer token；未启用鉴权时按 `dev` 处理。
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `pipeline` | 空 | 管线 id。**`impl` 必须提供、非空且为已知运行时管线，否则 403**；`dev` 可省略查全局 |
+| `levels` | `info,warn,error` | 逗号分隔；支持 `info/warn/error`（`warning`、`err`、`critical` 做别名） |
+| `since` | 空 | spdlog 时间戳字符串，只返回 `ts >= since` 的行 |
+| `limit` | `500` | 返回行数；`<=0` 按 500，最大 5000 |
+
+```json
+{
+  "file": "ai_stream_20261208.log",
+  "dir": "/app/logs",
+  "pipeline": "media_ai_demo",
+  "levels": "info,warn,error",
+  "since": "",
+  "matched": 128,
+  "lines": [
+    {"ts": "2026-12-08 14:03:11.123", "level": "info", "src": "api_server.cpp:42",
+     "pipeline": "media_ai_demo", "node": "http", "msg": "pipeline built"}
+  ]
+}
+```
+
+- 有 MDC `[pipeline=...][node=...]` 标签时按管线精确匹配；旧日志无标签时 `dev` 仍按
+  token 边界匹配。`impl` 只接受精确 `[pipeline=<id>]` 标签，不会用 `[info]`/`[node=http]`
+  等 spdlog 片段回退匹配，也不会返回无标签的全局行。
+- `impl` 的 `pipeline` 必须是当前运行时已知管线（`/api/v1/pipeline/list` 或异步管理器中的
+  id）；未知/保留 token（如 `info`、`http`）返回 `403`。
+- 未找到日志文件：`404 {"error":"log file not found","dir":"..."}`。
+- `impl` 的响应会脱敏凭据形状（`sk-*`、Bearer、`password=`、URL userinfo 等）；直接调用
+  本接口的客户端也应做同等保护，不要把原始日志转发到不可信系统。
+
+## Agent 助手代理（`/agent/*`）
+
+Agent 是与主服务同容器的 Python FastAPI 服务，生产只监听 `127.0.0.1:8090`。
+浏览器**只访问 C++ 8080**，由 C++ 反向代理，不需要暴露 8090。
+
+- 代理目标：环境变量 `AI_STREAM_AGENT_URL`（如 `http://127.0.0.1:8090`）。
+  为空时只有白名单的三个 `/agent/*` 路径返回
+  `404 {"error":{"code":"agent_not_configured",...}}`；其他 `/agent/*` 始终返回
+  `404 not_found`。
+- 白名单只有三个路径：`GET /agent/health`、`POST /agent/chat`、`POST /agent/confirm`；
+  其余 `/agent/*` 一律 404。
+- `health` 匿名；启用 token 鉴权时，`chat`/`confirm` 要求 `dev` 或 `impl`，否则
+  `401 {"error":{"code":"unauthorized",...}}`。未启用鉴权时按 `dev` 处理；鉴权启用时
+  空/缺失 Bearer 在 C++ `whoami` 返回 `anon`，Agent 仍失败关闭。
+- 代理转发 `Authorization` 和 `Content-Type`，但 `X-Request-Id` 始终由代理生成并覆盖
+  （格式 `req_<ms>_<seq>`，不接受客户端传入值）；请求体上限 **1 MB**（超出 413），
+  连接超时 2s、读写超时 **90s**。
+- 上游不可达/超时：`503 {"error":{"code":"agent_unavailable",...}}`；上游返回的
+  状态码、`Content-Type`、body 原样透传（包括非 2xx）。
+- 代理只透传/生成请求 ID 与业务响应，不记录请求体或 token；启动时仅记录一次上游地址。
+- 错误统一为 `{"error":{"code":"...","message":"..."}}`。
+
+### GET /agent/health
+
+无需登录。用于前端决定是否显示悬浮球：
+
+```json
+{"ok":true,"version":"0.1.0","enabled":true,"backend":"ok",
+ "llm":"configured","model":"<tool-capable-model>","tool_calling":true}
+```
+
+- `backend`：`ok|unreachable`（对 C++ `/health` 的探测）；
+- `llm`：`configured|unconfigured`；
+- `tool_calling`：配置了 LLM 时为工具调用探测结果 `true/false`，未配置时为 `null`；
+- 不返回 API key、token 或配置对象。
+
+### POST /agent/chat
+
+请求（`context` 必填；`session_id` 首次可省略）：
+
+```json
+{"session_id":"optional","message":"现在哪几路没跑？",
+ "context":{"view":"impl","pipeline_id":"media_ai_demo","alert_uid":null}}
+```
+
+响应（v1 非流式，完成后一次性返回）：
+
+```json
+{"session_id":"s_...","request_id":"r_...",
+ "reply":"当前 16 路中 14 路运行，2 路停止：...",
+ "cards":[{"type":"situation","title":"在线态势","data":{},"actions":[]}],
+ "pending_action":null,
+ "trace":[{"tool":"get_situation","status":"ok","ms":42}],
+ "usage":{"prompt_tokens":1234,"completion_tokens":210}}
+```
+
+- 消息 trim 后不能为空，最长 4000 字符；`session_id` 必须属于当前 token，否则 403。
+- 每会话限 20 次/分钟、全局并发 4、单轮硬超时 45s；超限返回 429，
+  超时返回 503 `request_timeout`。
+- 写操作只会返回 `pending_action`（不执行）：
+  `{"action_id":"act_...","tool":"stop_pipeline","target":"media_ai_demo",
+  "title":"停止管线 media_ai_demo","detail":"...","expires_at":1796697000000}`。
+  聊天文字里的“确认/可以”不算确认。
+- 常见错误（非穷举）：400 `invalid_request`、401 `unauthorized`、
+  403 `agent_disabled|invalid_session`、429 `rate_limited|concurrency_limited`、
+  502 `model_error`（工具循环内的意外失败）、
+  503 `model_error|tool_calling_unsupported|request_timeout`；单个工具失败通常由助手
+  在回复中解释，不改变 HTTP 状态。
+
+### POST /agent/confirm
+
+只接受以下三个字段（`extra="forbid"`，不能改动作参数/目标）：
+
+```json
+{"session_id":"s_...","action_id":"act_...","approve":true}
+```
+
+成功/取消响应：
+
+```json
+{"ok":true,"card":{"type":"action_result","title":"操作结果：...","data":{}},
+ "message":"已发送停止指令"}
+```
+
+- `approve:false` 取消动作，返回 `ok:true`、状态 `cancelled`。
+- 动作 120s 过期、单次使用，绑定会话 + token hash + 角色；确认时重新检查目标当前
+  状态，已是目标状态则返回 `noop`，不重复调用后端。
+- 执行失败时 `ok:false`，结果卡 `card.data.status=failed`；过期/已取消/越权等
+  请求级拒绝直接返回下面的 4xx/5xx，不返回结果卡。请求级错误：
+  `401 unauthorized`、`403 invalid_session|action_forbidden`、`404 action_not_found`、
+  `409 action_expired|action_cancelled|action_in_progress|action_already_used`、
+  `503 action_unavailable|audit_failed`。`audit_failed` 表示执行前审计记录无法落盘，
+  操作不会调用任何后端写接口。
+- Agent 未启用（`AGENT_ENABLED=0`）时 chat/confirm 返回 403 `agent_disabled`；
+  若容器入口因此根本没有启动 Agent 进程，经 8080 `/agent/*` 则是 503
+  `agent_unavailable`（见 `agent/README.md`）。
+
+> 工具清单、角色矩阵、审计格式、数据出域与 mock 测试见 `agent/README.md`；
+> Docker 环境变量与持久化见 `docker/README.md`。
 
 ## 异步模式典型调用序列
 

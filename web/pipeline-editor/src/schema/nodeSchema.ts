@@ -288,6 +288,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     label: 'VLM告警闸门', category: 'gate', color: '#939',
     fields: {
       enabled: { type: 'bool', label: '启用', default: true },
+      passthrough: { type: 'bool', label: '全局透传', default: false, hint: '不调用VLM，所有告警直接进入report；等同关闭闸门，用于灰度回退' },
       url: { type: 'string', label: 'OpenAI兼容基址', required: true, hint: 'http://ip:port/v1' },
       api_key: { type: 'string', label: 'API Key', hint: '支持 ${ENV}' },
       model: { type: 'string', label: '模型名', required: true },
@@ -298,7 +299,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       max_side: { type: 'int', label: '送图最长边', default: 1024 },
       confidence_threshold: { type: 'number', label: '置信阈值τ', default: 0.6, min: 0, max: 1, step: 0.05 },
       cooldown_s: { type: 'int', label: '冷却(s)', default: 30 },
-      unmatched_policy: { type: 'enum', label: '未配模板策略', values: ['auto', 'passthrough', 'hold'], default: 'auto' },
+      unmatched_policy: { type: 'enum', label: '未匹配告警处理', values: ['auto', 'passthrough', 'hold'], default: 'auto', hint: '仅对“各告警提示词”里没有配置的告警类型生效；已配提示词的告警仍走VLM核验' },
       review_dir: { type: 'string', label: '审计目录', default: './vlm_review' },
       prompts: { type: 'map', mapValue: 'question', label: '各告警提示词', hint: '键=告警名，值=question 文本' },
     },

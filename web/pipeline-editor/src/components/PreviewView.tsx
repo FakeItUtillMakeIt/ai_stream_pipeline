@@ -226,8 +226,9 @@ function dropText(row: MetricRow): string {
   return String(row.dropped);
 }
 
-export default function PreviewView({ settings, initialId, initialTab, onBack, backLabel = '← 返回编辑' }: {
+export default function PreviewView({ settings, initialId, initialTab, onBack, backLabel = '← 返回编辑', onSelectionChange }: {
   settings: ApiSettings; initialId?: string; initialTab?: PreviewTab; onBack: () => void; backLabel?: string;
+  onSelectionChange?: (pipelineId: string) => void;
 }) {
   const route = useRef(previewRouteParams()).current;
   const routeTab = route.get('tab');
@@ -310,6 +311,12 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
   }, [refreshPipelines]);
   useEffect(() => { if (initialId) setSel(initialId); }, [initialId]);
   useEffect(() => { if (initialTab) setTab(initialTab); }, [initialTab]);
+
+  // 把当前选中的管道回传给外层，供 AI 助手上下文使用（URL 用 replaceState
+  // 只改 hash 查询串，不会触发父组件的 hashchange）。
+  const selectionCb = useRef(onSelectionChange);
+  selectionCb.current = onSelectionChange;
+  useEffect(() => { selectionCb.current?.(sel); }, [sel]);
 
   // 预览页 tab/管道写入 URL，刷新或分享后能回到同一位置
   useEffect(() => {

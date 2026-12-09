@@ -64,8 +64,9 @@ function alertRouteParams(): URLSearchParams {
 
 const csvCell = (value: unknown) => `"${String(value ?? '').replace(/"/g, '""')}"`;
 
-export default function AlertsView({ settings, initialPipeline, onBack, backLabel = '← 返回' }: {
+export default function AlertsView({ settings, initialPipeline, onBack, backLabel = '← 返回', onSelectionChange }: {
   settings: ApiSettings; initialPipeline?: string; onBack: () => void; backLabel?: string;
+  onSelectionChange?: (pipeline: string, uid: string) => void;
 }) {
   const route = useRef(alertRouteParams()).current;
   const [pipes, setPipes] = useState<PipelineInfo[]>([]);
@@ -88,6 +89,15 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [bulkBusy, setBulkBusy] = useState(false);
   const [lightbox, setLightbox] = useState<{ url: string; name: string } | null>(null);
+
+  // 当前查看的管道/告警详情回传外层，供 AI 助手上下文使用。
+  const selectionCb = useRef(onSelectionChange);
+  selectionCb.current = onSelectionChange;
+  useEffect(() => {
+    // 详情 uid 必须仍属于当前筛选结果；切换筛选后不把旧 uid 带进上下文。
+    const selectedAlert = detail ? items.find((item) => item.uid === detail) : null;
+    selectionCb.current?.(selectedAlert?.pipeline || pipeline, selectedAlert?.uid || '');
+  }, [pipeline, detail, items]);
 
   const fromMs = () => {
     const now = Date.now();

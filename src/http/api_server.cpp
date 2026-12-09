@@ -20,6 +20,7 @@
 #include <deque>
 #include <iterator>
 #include <map>
+#include <regex>
 #include <cerrno>
 #include <sys/socket.h>
 #include <netdb.h>
@@ -83,6 +84,24 @@ bool containsWordToken(const std::string& text, const std::string& token) {
     }
     return false;
 }
+
+// 实施角色返回日志前的通用脱敏：凭据形状（Bearer/sk-/password=/URL userinfo）。
+// 研发角色保持原始日志，便于排障。
+std::string redactLogCredentials(const std::string& text) {
+    static const std::regex bearer(
+        R"((Bearer\s+)[A-Za-z0-9._~+/=-]+)", std::regex::icase);
+    static const std::regex api_key(
+        R"(\bsk-[A-Za-z0-9_-]{8,})", std::regex::icase);
+    static const std::regex password(
+        R"((password|passwd|pwd)(\s*=\s*)[^\s&]+)", std::regex::icase);
+    static const std::regex userinfo(
+        R"(([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@)", std::regex::icase);
+    std::string out = std::regex_replace(text, bearer, "$1[redacted]");
+    out = std::regex_replace(out, api_key, "[redacted]");
+    out = std::regex_replace(out, password, "$1$2[redacted]");
+    out = std::regex_replace(out, userinfo, "$1[redacted]@");
+    return out;
+}
 } // namespace
 
 ApiServer::ApiServer(bool async_mode) : async_mode_(async_mode) {
@@ -100,6 +119,10 @@ ApiServer::ApiServer(bool async_mode) : async_mode_(async_mode) {
     }
     if (const char* t = std::getenv("AI_STREAM_IMPL_TOKEN")) impl_token_ = t;
     if (!impl_token_.empty()) LOG_WARN("Impl-role token enabled (AI_STREAM_IMPL_TOKEN)");
+    if (const char* url = std::getenv("AI_STREAM_AGENT_URL")) {
+        agent_url_ = url;
+        if (!agent_url_.empty()) LOG_INFO_FMT("Proxying /agent/* -> {}", agent_url_);
+    }
     // 请求持久化状态目录（默认 ./api_state，可用 AI_STREAM_STATE_DIR 覆盖）
     {
         const char* sd = std::getenv("AI_STREAM_STATE_DIR");
@@ -886,6 +909,28 @@ void ApiServer::handleAlertsStats(const httplib::Request& req, httplib::Response
     res.set_content(core::AlertStore::instance().stats(req.get_param_value("pipeline")).dump(), "application/json");
 }
 
+void ApiServer::handleAlertsHistoryStats(const httplib::Request& req, httplib::Response& res) {
+    const int64_t from = std::atoll(req.get_param_value("from").c_str());
+    const int64_t to = std::atoll(req.get_param_value("to").c_str());
+    constexpr int64_t kMaxSpanMs = 31LL * 86400 * 1000;   // 31 天
+    if (from <= 0 || to <= 0) {
+        res.status = 400;
+        res.set_content(R"({"error":"from/to required and must be > 0"})", "application/json");
+        return;
+    }
+    if (to < from || to - from > kMaxSpanMs) {
+        res.status = 400;
+        res.set_content(R"({"error":"to must be >= from and span must be <= 31 days"})",
+                        "application/json");
+        return;
+    }
+    bool truncated = false;
+    json out = core::AlertStore::instance().statsRange(
+        from, to, req.get_param_value("pipeline"), req.get_param_value("type"),
+        truncated, 200000);
+    res.set_content(out.dump(), "application/json");
+}
+
 void ApiServer::handleAlertsFile(const httplib::Request& req, httplib::Response& res) {
     const std::string p = req.get_param_value("path");
     if (p.empty()) { res.status = 400; res.set_content(R"({"error":"Missing path"})", "application/json"); return; }
@@ -958,6 +1003,17 @@ std::string ApiServer::roleOf(const httplib::Request& req) const {
     if (!api_token_.empty() && auth == ("Bearer " + api_token_)) return "dev";
     if (!impl_token_.empty() && auth == ("Bearer " + impl_token_)) return "impl";
     return "anon";
+}
+
+bool ApiServer::isKnownPipeline(const std::string& pipeline_id) {
+    if (pipeline_id.empty()) return false;
+    if (async_mode_) {
+        if (!manager_) return false;
+        const auto ids = manager_->getAllPipelineIds();
+        return std::find(ids.begin(), ids.end(), pipeline_id) != ids.end();
+    }
+    std::lock_guard<std::mutex> lock(pipelines_mutex_);
+    return pipelines_.find(pipeline_id) != pipelines_.end();
 }
 
 void ApiServer::handleWhoami(const httplib::Request& req, httplib::Response& res) {
@@ -1075,6 +1131,9 @@ void ApiServer::setupRoutes() {
     server_.Get("/api/v1/alerts/stats", [this](const auto& req, auto& res) {
         handleAlertsStats(req, res);
     });
+    server_.Get("/api/v1/alerts/history/stats", [this](const auto& req, auto& res) {
+        handleAlertsHistoryStats(req, res);
+    });
     server_.Get("/api/v1/alerts/recent", [](const auto&, auto& res) {
         res.set_content(core::AlertStore::instance().recent().dump(), "application/json");
     });
@@ -1106,6 +1165,30 @@ void ApiServer::setupRoutes() {
     // 健康检查
     server_.Get("/health", [this](const auto& req, auto& res) {
         handleHealth(req, res);
+    });
+
+    // ===== Agent 反向代理：/agent/* -> AI_STREAM_AGENT_URL =====
+    // 只放行白名单路径；/agent 不在 /api/ 前置鉴权中间件覆盖范围内，
+    // chat/confirm 的角色校验在 handleAgentProxy 内完成（health 匿名）。
+    server_.Get("/agent/health", [this](const auto& req, auto& res) {
+        handleAgentProxy(req, res, "/agent/health");
+    });
+    server_.Post("/agent/chat", [this](const auto& req, auto& res) {
+        handleAgentProxy(req, res, "/agent/chat");
+    });
+    server_.Post("/agent/confirm", [this](const auto& req, auto& res) {
+        handleAgentProxy(req, res, "/agent/confirm");
+    });
+    // 其余 /agent/* 一律 404（含未配置 AI_STREAM_AGENT_URL 时的白名单路径）
+    server_.Get(R"(/agent/.*)", [](const auto&, auto& res) {
+        res.status = 404;
+        res.set_content(R"({"error":{"code":"not_found","message":"not found"}})",
+                        "application/json");
+    });
+    server_.Post(R"(/agent/.*)", [](const auto&, auto& res) {
+        res.status = 404;
+        res.set_content(R"({"error":{"code":"not_found","message":"not found"}})",
+                        "application/json");
     });
 
     // 指标监控
@@ -1814,13 +1897,23 @@ void ApiServer::handlePipelineStatusAsync(const httplib::Request& req, httplib::
 // ==============================================================================
 
 void ApiServer::handleLogs(const httplib::Request& req, httplib::Response& res) {
-    if (roleOf(req) != "dev") {
-        res.status = 403;
-        res.set_content(R"({"error":"需要研发权限"})", "application/json");
-        return;
+    const std::string role = roleOf(req);
+    const std::string pipeline = req.has_param("pipeline") ? req.get_param_value("pipeline") : std::string();
+    if (role != "dev") {
+        if (role != "impl" || pipeline.empty()) {
+            res.status = 403;
+            res.set_content(R"({"error":"需要研发权限，或实施角色必须指定 pipeline"})", "application/json");
+            return;
+        }
+        // impl 只能查询当前运行时确实存在的管线；未知/保留 token（info、http、
+        // node 等）不会进入后面的日志扫描。
+        if (!isKnownPipeline(pipeline)) {
+            res.status = 403;
+            res.set_content(R"({"error":"未知管线，或该管线不在运行实例中"})", "application/json");
+            return;
+        }
     }
 
-    const std::string pipeline = req.has_param("pipeline") ? req.get_param_value("pipeline") : std::string();
     const std::string levels = req.has_param("levels") ? req.get_param_value("levels")
                                                        : std::string("info,warn,error");
     // 增量拉取：只返回 ts >= since 的行（ts 格式固定，可按字符串比较）
@@ -1952,12 +2045,17 @@ void ApiServer::handleLogs(const httplib::Request& req, httplib::Response& res) 
         }
 
         if (!pipeline.empty()) {
-            if (!ctx_pipeline.empty()) {
+            if (role == "impl") {
+                // 实施角色只接受精确 MDC 标签；旧日志/无标签行可能含全局
+                // 系统内容，不能退回整行子串（[info]/[node=http] 会误命中）。
+                if (ctx_pipeline != pipeline) continue;
+            } else if (!ctx_pipeline.empty()) {
                 if (ctx_pipeline != pipeline) continue;     // 精确匹配
             } else if (!containsWordToken(line, pipeline)) {
                 continue;                                    // 兼容无标签的旧日志（按 token 边界）
             }
         }
+        if (role == "impl") msg = redactLogCredentials(msg);
         if (msg.size() > 4000) msg.resize(4000);  // 防止单行过大
 
         json e;
@@ -2005,6 +2103,88 @@ void ApiServer::handleHealth(const httplib::Request& /*req*/, httplib::Response&
     catch (const std::exception& e) {
         res.status = 500;
         res.set_content(json{{"error", e.what()}}.dump(), "application/json");
+    }
+}
+
+void ApiServer::handleAgentProxy(const httplib::Request& req, httplib::Response& res,
+                                 const std::string& upstream_path) {
+    auto sendError = [&res](int status, const char* code, const char* message) {
+        res.status = status;
+        json err = {{"error", {{"code", code}, {"message", message}}}};
+        res.set_content(err.dump(), "application/json");
+    };
+
+    // 未配置上游时整个 /agent/* 保持 404（不做探测，也不报 503）。
+    if (agent_url_.empty()) {
+        sendError(404, "agent_not_configured", "agent service not configured");
+        return;
+    }
+    // health 匿名；chat/confirm 在启用鉴权时要求 dev/impl。
+    // 未启用任何 token 时 roleOf 按既有约定返回 dev。
+    if (upstream_path != "/agent/health") {
+        const std::string role = roleOf(req);
+        if (role != "dev" && role != "impl") {
+            sendError(401, "unauthorized", "dev or impl role required");
+            return;
+        }
+    }
+    // 上游 body 上限 1MB（早于任何网络 IO 拒绝）。
+    if (req.body.size() > 1024 * 1024) {
+        sendError(413, "payload_too_large", "request body exceeds 1MB");
+        return;
+    }
+
+    // 生成上游追踪 ID：req_<毫秒时间戳>_<进程内递增序号>
+    static std::atomic<unsigned long long> request_seq{0};
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string request_id = "req_" + std::to_string(now_ms) + "_" +
+                                   std::to_string(request_seq.fetch_add(1));
+
+    httplib::Headers headers;
+    if (req.has_header("Authorization")) {
+        headers.emplace("Authorization", req.get_header_value("Authorization"));
+    }
+    if (req.has_header("Content-Type")) {
+        headers.emplace("Content-Type", req.get_header_value("Content-Type"));
+    }
+    headers.emplace("X-Request-Id", request_id);
+
+    try {
+        httplib::Client cli(agent_url_);
+        cli.set_connection_timeout(2, 0);   // 连接上游最多 2s
+        cli.set_read_timeout(90, 0);        // 上游（含 LLM）最多 90s
+        cli.set_write_timeout(90, 0);
+
+        httplib::Result result;
+        if (req.method == "GET") {
+            result = cli.Get(upstream_path, headers);
+        } else {
+            // content_type 传空：已转发的 Content-Type 头不再重复设置
+            result = cli.Post(upstream_path, headers, req.body, "");
+        }
+        if (!result) {
+            sendError(503, "agent_unavailable", "agent service unavailable");
+            return;
+        }
+
+        std::string content_type = "application/json";
+        for (const auto& h : result->headers) {
+            std::string key = h.first;
+            std::transform(key.begin(), key.end(), key.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            if (key == "content-type") {
+                content_type = h.second;
+                break;
+            }
+        }
+        // 上游已响应：原样回传状态码 / Content-Type / body（含非 2xx）。
+        res.status = result->status;
+        res.set_content(result->body, content_type);
+    } catch (const std::exception&) {
+        // 地址配置非法 / 客户端构造失败等，统一按上游不可用处理。
+        sendError(503, "agent_unavailable", "agent service unavailable");
     }
 }
 

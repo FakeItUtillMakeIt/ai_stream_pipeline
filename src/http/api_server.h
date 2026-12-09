@@ -89,6 +89,8 @@ private:
     void handleAlertsList(const httplib::Request& req, httplib::Response& res);
     void handleAlertsAck(const httplib::Request& req, httplib::Response& res);
     void handleAlertsStats(const httplib::Request& req, httplib::Response& res);
+    // 历史区间统计：跨天 JSONL 聚合（from/to 毫秒，最多 31 天，20 万条上限）
+    void handleAlertsHistoryStats(const httplib::Request& req, httplib::Response& res);
     void handleAlertsFile(const httplib::Request& req, httplib::Response& res);  // 取告警快照(限 CWD 内 + Range)
     // 证据查看（预览页）：列目录 / 取文件（限制在该管道 evidence 目录内）
     void handleEvidenceList(const httplib::Request& req, httplib::Response& res);
@@ -97,6 +99,8 @@ private:
     void handleEvidenceFile(const httplib::Request& req, httplib::Response& res);
     // 研发日志查看：读取最新日志文件尾部，按实例子串 + 等级过滤
     void handleLogs(const httplib::Request& req, httplib::Response& res);
+    // 当前运行时已知管线（sync: pipelines_ / async: manager）
+    bool isKnownPipeline(const std::string& pipeline_id);
     // 从 build 请求体抽取 play_url / evidence 目录，登记到 meta_
     void extractMeta(const std::string& pipeline_id, const nlohmann::json& body);
 
@@ -118,6 +122,10 @@ private:
 
     // 健康检查
     void handleHealth(const httplib::Request& req, httplib::Response& res);
+
+    // Agent 反向代理：仅 /agent/chat、/agent/confirm、/agent/health 白名单
+    void handleAgentProxy(const httplib::Request& req, httplib::Response& res,
+                          const std::string& upstream_path);
 
     // ===== 请求持久化 / 掉线重启恢复 =====
     // 记录一次平台请求。build 会把请求体存成配置文件，其余动作复用同一路径。
@@ -162,6 +170,8 @@ private:
     std::string api_token_;
     // 实施角色 token（AI_STREAM_IMPL_TOKEN）：受限，禁改模板/保存配置
     std::string impl_token_;
+    // Agent 服务地址（AI_STREAM_AGENT_URL）；空表示不启用 /agent/* 代理
+    std::string agent_url_;
     // 角色判定：无 token 配置=dev(开放)；匹配 admin=dev；匹配 impl=impl；否则 anon
     std::string roleOf(const httplib::Request& req) const;
     void handleWhoami(const httplib::Request& req, httplib::Response& res);

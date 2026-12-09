@@ -29,6 +29,7 @@ export default defineConfig(({ mode }) => {
       // dev 时把 API 代理到 http_server，避免跨域（生产同源无需代理）
       proxy: {
         '/api': apiTarget,
+        '/agent': apiTarget,   // 走 C++ /agent 代理，与生产同路径
         '/health': apiTarget,
         '/live': liveTarget,
       },

@@ -73,7 +73,7 @@ RUN printf 'Package: libopencv*\nPin: origin "ports.ubuntu.com"\nPin-Priority: 1
         libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
         gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-tools \
         libssl-dev libcurl4-openssl-dev \
-        ffmpeg python3 \
+        ffmpeg python3 python3-venv python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
 # EGL vendor 配置：L4T 39.2.2 的 gstreamer 包不再带 3d-core 的 10_nvidia.json，
@@ -134,10 +134,31 @@ RUN set -eux; \
 RUN set -eux; \
     cd /opt/ai_stream; \
     ln -sfn share/ai_stream_pipeline/config config; \
-    mkdir -p resources logs api_state evidence draw_snapshot alerts; \
+    mkdir -p resources logs api_state evidence draw_snapshot alerts agent_state; \
     cp -f /src/resources/ai.ttf resources/ 2>/dev/null || true; \
     cp -f /src/resources/logo.png resources/ 2>/dev/null || true; \
-    chmod -R a+rwX logs api_state evidence draw_snapshot alerts
+    chmod -R a+rwX logs api_state evidence draw_snapshot alerts agent_state
+
+# ---------------------------------------------------------------------------
+# 4b. Agent 服务（Python venv）
+#
+# 构建期装好 fastapi/uvicorn 等依赖，运行期不联网；venv 与 slim runtime
+# 镜像同为 Ubuntu 24.04，解释器路径 /usr/bin/python3 一致，可直接整体拷贝。
+# 只打包代码与依赖；LLM key 在运行期由环境变量注入，绝不写入镜像。
+# ---------------------------------------------------------------------------
+COPY agent/requirements.txt /opt/ai_stream/agent/requirements.txt
+RUN set -eux; \
+    python3 -m venv /opt/ai_stream/agent-venv; \
+    /opt/ai_stream/agent-venv/bin/pip install --no-cache-dir --upgrade pip; \
+    /opt/ai_stream/agent-venv/bin/pip install --no-cache-dir \
+        -r /opt/ai_stream/agent/requirements.txt
+
+COPY agent /opt/ai_stream/agent
+RUN set -eux; \
+    rm -rf /opt/ai_stream/agent/.pytest_cache \
+           /opt/ai_stream/agent/__pycache__ \
+           /opt/ai_stream/agent/*.egg-info; \
+    chmod -R a+rX /opt/ai_stream/agent
 
 # 镜像内编译辅助脚本
 COPY docker/build-in-container.sh /usr/local/bin/build-ai-stream
@@ -201,8 +222,10 @@ RUN set -eux; \
 
 WORKDIR /opt/ai_stream
 
-# 默认前端目录（同源托管）
-ENV AI_STREAM_WEB_ROOT=/opt/ai_stream/web
+# 默认前端目录（同源托管）与 Agent 代理目标（同容器 127.0.0.1:8090）
+ENV AI_STREAM_WEB_ROOT=/opt/ai_stream/web \
+    AI_STREAM_AGENT_URL=http://127.0.0.1:8090 \
+    AGENT_AUDIT_DIR=/opt/ai_stream/agent_state
 
 # 允许普通用户挂载源码后在容器内 cmake --install 到 /opt/ai_stream
 RUN chmod -R a+rwX /opt/ai_stream

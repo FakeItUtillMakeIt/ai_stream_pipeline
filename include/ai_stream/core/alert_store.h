@@ -46,6 +46,11 @@ public:
     // 各处理状态计数：{new, ack, dismiss, resolve}
     nlohmann::json stats(const std::string& pipeline);
 
+    // 历史区间统计：跨天 JSONL 聚合（from/to 毫秒，<=0 视为不限）
+    nlohmann::json statsRange(int64_t from_ms, int64_t to_ms,
+                              const std::string& pipeline, const std::string& type,
+                              bool& truncated, size_t max_records = 200000);
+
     // 每管道最近一条告警摘要：{ pipeline: {ts,type,level,count24h} }
     nlohmann::json recent();
 
@@ -70,6 +75,15 @@ private:
     int load_days_ = 90;                          // 启动加载最近 N 天（与保留期一致；内存由 cap 兜底）
     int retention_days_ = 90;                    // 保留天数
 };
+
+// 跨天 JSONL 告警历史聚合（不依赖单例，便于单测）：
+// 按 uid 去重、合并 alert_proc 状态，再按时间/pipeline/type 过滤统计。
+nlohmann::json aggregateAlertHistory(
+    const std::string& state_dir,
+    const nlohmann::json& proc_status,   // uid -> {proc: "new|ack|dismiss|resolve"}
+    int64_t from_ms, int64_t to_ms,
+    const std::string& pipeline, const std::string& type,
+    size_t max_records, bool& truncated);
 
 } // namespace core
 } // namespace ai_stream

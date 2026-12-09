@@ -8,7 +8,8 @@
 | `Dockerfile.jp72` | Ubuntu 24.04 + Jetson apt 源（CUDA 13.2 / TensorRT 10.16 / cuDNN）+ OpenCV 4.6 + FFmpeg + GStreamer，编译并安装到 `/opt/ai_stream` |
 | `build-jp72.sh` | 构建镜像的封装脚本（自动执行 stage-assets） |
 | `stage-assets.sh` | 把模型/mediamtx 暂存到 `docker/assets/`（不入库） |
-| `run-jp72.sh` | 启动容器（GPU、编解码设备、源码挂载） |
+| `run-jp72.sh` | 启动容器（GPU、编解码设备、源码挂载、Agent 环境变量与状态目录） |
+| `agent-smoke.sh` | JP72 上的 Agent 打包冒烟（镜像布局、health、持久化） |
 | `assets/` | 测试视频、demo 管道配置、mediamtx 配置、启动脚本 |
 | `build-in-container.sh` | 容器内 `build-ai-stream` 命令：对挂载的源码增量编译 |
 
@@ -67,7 +68,8 @@ WITH_RUNTIME=1 docker/build-jp72.sh
 ```
 
 - 镜像：`ai_stream_pipeline:jp72-runtime`
-- 包含：程序库、模型、前端 dist、mediamtx、运行库（CUDA Runtime/TensorRT/cuDNN/OpenCV/FFmpeg/GStreamer/L4T 插件）
+- 包含：程序库、模型、前端 dist、mediamtx、Agent 服务（`agent/` + 构建期
+  `agent-venv`，含 fastapi/uvicorn 等依赖）、运行库（CUDA Runtime/TensorRT/cuDNN/OpenCV/FFmpeg/GStreamer/L4T 插件）
 - 不含：编译器、CUDA Toolkit、TensorRT builder resources/静态库、源码 `/src`、node/npm
 - 因此 slim 镜像**不能在容器内编译，也不能用 trtexec 生成 engine**；
   这些操作请用 `ai_stream_pipeline:jp72`（dev 镜像）
@@ -91,8 +93,12 @@ NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
 - `mediamtx`（RTMP 1935 / HLS 8888；`http_server` 会在 8080 上把 `/live/*` 反向代理到它，
   浏览器只需访问 8080）
 - 前端 dist（`/opt/ai_stream/web`）
+- Agent 服务：`/opt/ai_stream/agent` + `/opt/ai_stream/agent-venv`（构建期装好依赖），
+  审计默认写 `/opt/ai_stream/agent_state`
 
-默认 CMD 会同时启动 mediamtx 和 http_server（前端与 API 同源 8080）：
+默认 CMD 会同时启动 mediamtx 和 http_server（前端与 API 同源 8080）；
+设置 `AGENT_ENABLED=1` 时还会在后台启动 Agent（仅监听回环 127.0.0.1:8090，
+由 `http_server` 反向代理 `/agent/*`）：
 
 ```bash
 # 不需要挂载任何东西（带接口鉴权 token）
@@ -140,7 +146,9 @@ docker/run-jp72.sh /usr/local/bin/start-ai-stream
 - `--net host`，方便 RTSP/RTMP/HTTP 访问
 
 可覆盖的环境变量：`IMAGE`、`REPO_ROOT`、`DOCKER_USER`，以及透传
-`VLM_API_KEY`、`AI_STREAM_API_TOKEN`、`AI_STREAM_STATE_DIR`。
+`VLM_API_KEY`、`AI_STREAM_API_TOKEN`、`AI_STREAM_STATE_DIR`；Agent 相关
+`AGENT_ENABLED`、`AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_LLM_MODEL`、
+`AGENT_STATE_DIR`、`AGENT_AUDIT_DIR` 见下文。
 
 如果管道引用的视频/模型不在仓库目录内（例如 `file:///home/nvidia/lj/child_on_wall.mp4`），
 用 `MOUNT_DIR` 额外挂载该目录（容器内保持相同绝对路径）：
@@ -219,6 +227,98 @@ docker/run-jp72.sh bash -lc \
 - 使用镜像内自带的源码/依赖（不挂载仓库）时，路径是 `/src/web/pipeline-editor`。
 - 构建镜像时可用 `NPM_REGISTRY=https://registry.npmmirror.com` 切换 npm 源：
   `docker build --build-arg NPM_REGISTRY=...`。
+
+## Agent 服务（悬浮球）
+
+Agent 与 C++ 主服务、前端在**同一个 runtime 镜像**里交付：
+
+- `/opt/ai_stream/agent`：FastAPI 代码
+- `/opt/ai_stream/agent-venv`：构建期创建的 Python venv（fastapi/uvicorn/httpx/pydantic），
+  运行期不需要联网安装
+- `/opt/ai_stream/agent_state`：审计 JSONL 的默认目录，运行时绑定宿主目录持久化
+
+`start-ai-stream` 启动顺序：mediamtx → （`AGENT_ENABLED=1` 时）后台启动 Agent →
+`exec http_server`。Agent 只监听 `127.0.0.1:8090`，外部统一经 8080 访问：
+
+```bash
+curl http://127.0.0.1:8080/agent/health
+```
+
+Agent 挂掉或未启用不影响主服务：`/agent/*` 返回 503（C++ 代理的
+`AI_STREAM_AGENT_URL` 未配置时才是 404）。
+
+### 配置
+
+`run-jp72.sh` 在 `AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_LLM_MODEL`
+三项都非空时自动启用 Agent；缺任一项默认关闭（`AGENT_ENABLED=0`）。
+也可以显式设置 `AGENT_ENABLED=1` 强制启动（health 会标记 LLM 未配置）。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `AGENT_ENABLED` | 由 LLM 三项推导 | `1` 启动，`0` 关闭 |
+| `AGENT_LLM_BASE_URL` | 空 | OpenAI 兼容 LLM 地址（如 `https://www.juapi.net/v1`） |
+| `AGENT_LLM_API_KEY` | 空 | LLM 密钥，只在运行时注入，不写入镜像/仓库 |
+| `AGENT_LLM_MODEL` | 空 | 必须支持 tool calling 的模型名 |
+| `AGENT_STATE_DIR` | `<repo>/agent_state` | 宿主持久化目录，run 脚本绑定到容器内审计路径 |
+| `AGENT_AUDIT_DIR` | `/opt/ai_stream/agent_state` | 容器内审计目录 |
+| `AI_STREAM_AGENT_URL` | `http://127.0.0.1:8090` | 镜像 ENV，C++ 的 `/agent/*` 代理目标 |
+
+`run-jp72.sh` 识别 `AGENT_ENABLED`、`AGENT_LLM_*`，并用 `AGENT_STATE_DIR`
+（宿主持久化目录）/`AGENT_AUDIT_DIR`（容器内审计目录）做绑定挂载。其余
+`AGENT_BACKEND_URL`、`AGENT_TZ`、`AGENT_SESSION_TTL_MIN`、
+`AGENT_PENDING_TTL_S`、`AGENT_MAX_TOOL_CALLS`、`AGENT_MAX_MODEL_TURNS`、
+`AGENT_LLM_TIMEOUT_S`、`AGENT_LLM_MAX_TOKENS` 等完整配置见 `agent/README.md`；
+需要覆盖时请直接 `docker run -e ...` 或自行扩展 run 脚本。
+
+示例（不挂载仓库，镜像自包含）：
+
+```bash
+AGENT_ENABLED=1 \
+AGENT_LLM_BASE_URL=https://www.juapi.net/v1 \
+AGENT_LLM_API_KEY=sk-... \
+AGENT_LLM_MODEL=<tool-capable-model> \
+AI_STREAM_API_TOKEN=yanfa AI_STREAM_IMPL_TOKEN=shishi \
+NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
+```
+
+挂载仓库时同样生效；审计写到宿主 `<repo>/agent_state`（已 `.gitignore`），
+容器重启后保留。若要放到别处：
+
+```bash
+AGENT_STATE_DIR=/data/ai_stream_agent_state docker/run-jp72.sh ...
+```
+
+### 安全与数据出域
+
+- **密钥**：`AGENT_LLM_API_KEY` 只通过运行时环境变量注入；不写入镜像层、仓库、
+  `agent_state/`、health 响应或 `logs/agent.log`。审计只记录 token 的 SHA-256 hash，
+  不记录原文；Agent 日志也不打印 Authorization 或密钥。
+- **网络边界**：Agent 只监听容器内 `127.0.0.1:8090`，外部统一走 8080 的
+  `/agent/*` 代理；不要额外映射 8090。启用接口 token 时，`/agent/chat`、
+  `/agent/confirm` 要求 `dev`/`impl`，`/agent/health` 匿名。
+- **数据出域（重要）**：助手会把**脱敏后的**问题、工具摘要、告警文本/日志/管线
+  状态发往 `AGENT_LLM_BASE_URL` 指向的 OpenAI 兼容网关。默认不发送图片、token、
+  API key、RTSP/FTP 密码；但脱敏不等于合规审批，接入外部网关前请确认数据范围。
+  不能出域时把 `AGENT_LLM_BASE_URL` 换成内网 vLLM/网关。
+- **持久化**：只有审计 JSONL 落盘（按天分文件，字段含角色/token hash/工具/动作/
+  确认结果，不含完整对话或完整日志）；会话只在内存，重启后前端重新开始。
+  删除宿主 `AGENT_STATE_DIR` 即清空历史；容器重建不会丢审计。
+- **故障隔离**：Agent 未启动/崩溃时主服务照常运行，`/agent/*` 返回 503
+  （`AI_STREAM_AGENT_URL` 未配置时才是 404）；LLM 探测失败只会让 health 标记
+  `tool_calling=false` 并隐藏悬浮球。
+
+### 冒烟
+
+在 JP72（aarch64 + Docker）主机上：
+
+```bash
+docker/agent-smoke.sh                  # 先构建 dev + runtime，再冒烟
+SKIP_BUILD=1 docker/agent-smoke.sh     # 复用已有镜像
+```
+
+脚本会检查 runtime 镜像内的 agent/venv/agent_state、`http_server --help`、
+`AGENT_ENABLED=0` 时 8090 关闭、启用后 8080 `/agent/health` 与 8090 直连可达，
+以及 audit 在容器重启后仍保留。非 aarch64 主机只打印 `SKIP` 并返回 0。
 
 ## 关于 nvv4l2 硬解/硬编
 

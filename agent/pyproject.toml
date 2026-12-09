@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sevnce-agent"
+version = "0.1.0"
+description = "Sevnce AI Pipe assistant FastAPI service"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110,<0.162.6",
+    "httpx>=0.27,<0.30",
+    "pydantic>=2.6,<3",
+    "uvicorn>=0.29,<0.55",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8,<10",
+    "pytest-asyncio>=0.23,<2",
+]
+
+[tool.setuptools]
+packages = ["agent"]
+package-dir = { "agent" = "." }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = [".."]
