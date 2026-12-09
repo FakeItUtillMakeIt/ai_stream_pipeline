@@ -23,7 +23,7 @@ import { toFlow, fromFlow } from './graph/flow';
 import { layoutDAG } from './graph/layout';
 import { validate, hasErrors, Issue } from './graph/validation';
 import { PipelineDoc, NodeDef, detectOverrides, Overrides, TemplateDef } from './types';
-import { api, ApiSettings, waitState, deriveState } from './api/client';
+import { api, ApiSettings, waitState, deriveState, resolveWhoami } from './api/client';
 
 const nodeTypes = { pipelineNode: PipelineNode };
 
@@ -144,8 +144,9 @@ function Editor() {
     let alive = true;
     api.whoami(settings).then((r) => {
       if (!alive) return;
-      setRole(r.ok && r.json?.role ? r.json.role : 'anon');
-      setAuthEnabled(!!(r.ok && r.json?.auth_enabled));
+      const who = resolveWhoami(r);
+      setRole(who.role);
+      setAuthEnabled(who.authEnabled);
       setChecked(true);
     }).catch(() => { if (alive) { setRole('dev'); setAuthEnabled(false); setChecked(true); } });   // 服务不可达：不锁（离线开发）
     return () => { alive = false; };
@@ -698,7 +699,7 @@ function Editor() {
               </label>
             </div>
           )}
-          <PropertyPanel node={selectedNode} allNodeIds={nodes.map((n) => n.id)} graphNodes={graphNodes} onChange={onParamChange} onDelete={onDeleteNode} onRename={renameNode} />
+          <PropertyPanel node={selectedNode} allNodeIds={nodes.map((n) => n.id)} graphNodes={graphNodes} onChange={onParamChange} onDelete={onDeleteNode} onRename={renameNode} settings={settings} role={role} />
           <div className="logdrawer">
             <div className="log-head">
               <span className="lg-title">日志</span>

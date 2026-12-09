@@ -35,7 +35,7 @@
         "id": "action",
         "type": "action_recognition_videomae",
         "params": {
-          "model_path": "models/action_recognition/action_recognition.om",
+          "model_path": "models/action/action_recognition.om",
           "confidence_threshold": 0.7,
           "num_frames": 16,
           "frame_interval": 1,

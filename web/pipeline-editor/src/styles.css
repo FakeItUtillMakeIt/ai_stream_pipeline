@@ -112,7 +112,7 @@
 .pv-err { padding: 8px 12px; color: var(--danger); background: rgba(255,80,80,.08); }
 .pv-body { flex: 1; overflow: auto; }
 .pv-pane { padding: 16px; }
-.pv-video { width: 100%; max-height: 78vh; background: #000; border-radius: 8px; }
+.pv-video { width: 100%; max-height: 78vh; object-fit: contain; background: #000; border-radius: 8px; }
 .pv-player { display: flex; flex-direction: column; gap: 8px; }
 .pv-play-err { padding: 8px 10px; border-radius: 6px; color: var(--danger); background: rgba(255,80,80,.1); border: 1px solid var(--danger); font-size: 13px; }
 .pv-empty { color: var(--muted); padding: 24px; text-align: center; }
@@ -164,9 +164,14 @@
 .impl-err { padding: 8px 16px; color: var(--danger); background: rgba(255,80,80,.08); }
 .impl-sum { display: flex; gap: 14px; padding: 9px 16px; color: var(--dim); font-size: 12px; border-bottom: 1px solid var(--border); background: #141821; }
 .impl-sum b { color: var(--text); }
-.impl-grid { flex: 1; overflow: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; padding: 16px; align-content: start; }
+/* flex-wrap 而非 grid：Chromium 对 grid 行动态内容（预览挂载/详情展开）
+   不重算行轨道高度，overflow:hidden 卡片会裁掉按钮/详情；flex 行交叉
+   尺寸随内容可靠重算。align-items:flex-start 让每卡保持自身内容高度。 */
+.impl-grid { flex: 1; overflow: auto; display: flex; flex-wrap: wrap; gap: 14px; padding: 16px; align-content: flex-start; align-items: flex-start; }
 .impl-empty { grid-column: 1/-1; color: var(--muted); padding: 24px; text-align: center; }
-.impl-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+/* 固定列数不拉伸：flex-grow 会让最后一排不足整排时拉伸填满，与上排
+   列宽错位；缩放/改窗口时断点响应（zoom 改变 CSS 视口宽度）。 */
+.impl-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; flex: 0 0 calc((100% - 42px) / 4); min-width: 0; }
 .impl-card.st-err { border-color: #5a2b2b; } .impl-card.st-warn { border-color: #5a4a1f; }
 .impl-ch { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; }
 .impl-name { font-weight: 700; font-size: 15px; }
@@ -193,7 +198,7 @@
 .impl-m { width: 8px; height: 8px; border-radius: 50%; }
 .impl-m.ok { background: var(--ok); } .impl-m.warn { background: var(--warn); } .impl-m.err { background: var(--err); } .impl-m.idle { background: var(--off); }
 .impl-diag { margin-left: auto; font-size: 11px; color: var(--primary); cursor: pointer; }
-.impl-diagbox { margin: 0 14px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); padding: 9px 11px; font-size: 12px; }
+.impl-diagbox { margin: 0 14px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); padding: 9px 11px; font-size: 12px; max-height: 280px; overflow-y: auto; }
 .impl-diagitem { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; color: var(--dim); }
 .impl-diagitem .impl-dot { margin-top: 5px; flex: none; }
 .idi-label { flex: none; width: 64px; color: var(--muted); }
@@ -203,7 +208,7 @@
 /* 卡片实时预览 */
 .pcv { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-bottom: 1px solid var(--border); }
 .pcv-live { position: absolute; inset: 0; }
-.pcv-video { width: 100%; height: 100%; object-fit: cover; background: #000; }
+.pcv-video { width: 100%; height: 100%; object-fit: contain; background: #000; }
 .pcv-ph { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--muted); font-size: 12px; background: repeating-linear-gradient(45deg, #0c0f14, #0c0f14 10px, #10141b 10px, #10141b 20px); }
 .pcv-play { font-size: 22px; color: var(--dim); }
 .pcv-err { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--err); background: rgba(0,0,0,.55); font-size: 13px; z-index: 2; }
@@ -236,7 +241,7 @@
 .il-last.hot { color: var(--warn); }
 .il-last:hover { text-decoration: underline; }
 .impl-cf { display: flex; gap: 6px; padding: 10px 14px; border-top: 1px solid var(--border); background: #141821; flex-wrap: wrap; margin-top: auto; }
-.impl-add { border: 1px dashed var(--border); border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); min-height: 180px; cursor: pointer; gap: 8px; }
+.impl-add { border: 1px dashed var(--border); border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); min-height: 180px; cursor: pointer; gap: 8px; flex: 0 0 calc((100% - 42px) / 4); }
 .impl-add:hover { border-color: var(--primary); color: var(--primary); }
 .impl-plus { font-size: 28px; }
 .impl-cfg { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: var(--panel-2); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
@@ -355,9 +360,8 @@
 .al-layer.post.PASSTHROUGH { color: var(--dim); }
 .al-layer.post.none { color: var(--muted); border-style: dashed; }
 .al-acts { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; max-width: 220px; }
-.al-detail { flex-basis: 100%; }
 .al-json { background: var(--log-bg); color: var(--log-fg); padding: 10px; border-radius: 6px; overflow: auto; font-size: 12px; max-height: 320px; }
-.al-foot { padding: 8px 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; background: var(--panel); }
+.al-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; background: var(--panel); }
 
 /* ===== 预览页增强：状态、页签、指标、证据、弹层 ===== */
 .pv-top .spacer, .pv-tabbar .spacer, .ev-toolbar .spacer, .pv-panel-head .spacer { flex: 1; }
@@ -524,7 +528,6 @@
 
 .ev-sk-media { height: auto; aspect-ratio: 16 / 9; }
 
-.al-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .al-foot-note { margin-left: auto; color: var(--muted); font-size: 11px; }
 
 /* ===== 告警中心 P1：批量、结构化详情、灯箱 ===== */
@@ -628,6 +631,20 @@
 
 .impl-chk { margin-right: 2px; cursor: pointer; }
 
+/* 结构化字段渲染（size/vec3/object/map） */
+.size-row { display: flex; align-items: center; gap: 6px; }
+.size-row input { flex: 1; min-width: 0; padding: 5px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--text); font-size: 12px; }
+.size-row input:focus { outline: none; border-color: var(--cyan); }
+.size-x { color: var(--muted); }
+.obj-sub { border-left: 2px solid var(--line); padding-left: 8px; margin-top: 4px; }
+.obj-sub .field { margin: 6px 0; }
+.map-rows { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
+.map-row { display: flex; gap: 5px; align-items: center; }
+.map-row input { flex: 1; min-width: 0; padding: 4px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--text); font-size: 12px; }
+.map-row input:focus { outline: none; border-color: var(--cyan); }
+.model-row { display: flex; gap: 6px; align-items: flex-start; }
+.model-row .editable-combo { flex: 1; min-width: 0; }
+
 /* 运行态行（大屏语言：role 徽标 + 双平面 FPS + 编码三态） */
 .impl-runtime { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .impl-role { font-size: 10px; padding: 1px 7px; border-radius: 20px; border: 1px solid rgba(59, 140, 255, .5); background: rgba(59, 140, 255, .12); color: var(--blue-soft); }
@@ -642,3 +659,15 @@
 /* ===== 全局导航样式已迁至 styles/shell.css ===== */
 
 .app > .preview, .app > .impl, .app > .alerts { height: auto; flex: 1; min-height: 0; }
+
+@media (max-width: 1400px) {
+  .impl-card, .impl-add { flex-basis: calc((100% - 28px) / 3); }
+}
+@media (max-width: 1000px) {
+  .impl-card, .impl-add { flex-basis: calc((100% - 14px) / 2); }
+}
+@media (max-width: 640px) {
+  .impl-card, .impl-add { flex-basis: 100%; }
+}
+
+.btn.disabled, .btn[disabled] { opacity: .55; cursor: not-allowed; }

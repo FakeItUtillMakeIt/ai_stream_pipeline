@@ -17,6 +17,10 @@ chk() {
 }
 chk health 200 /health
 chk metrics 200 /api/v1/metrics
+chk models_detect 200 '/api/v1/models?category=detect'
+chk models_bad 400 '/api/v1/models?category=xxx'
+chk upload_impl_forbidden 403 '/api/v1/models/upload?category=detect&name=x.onnx' -T shishi -X POST --data-binary 'x'
+chk upload_badname 400 '/api/v1/models/upload?category=detect&name=../evil.onnx' -X POST --data-binary 'x'
 chk alerts 200 '/api/v1/alerts?limit=1'
 now=$(date +%s%3N); from=$((now - 86400000))
 chk history_stats 200 "/api/v1/alerts/history/stats?from=$from&to=$now"

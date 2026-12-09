@@ -5,6 +5,7 @@
 #include "utils/time_util.h"
 #include "ai_stream/core/alert_store.h"
 #include "ai_stream/core/pipeline.h"
+#include "ai_stream/nodes/vlm_response.h"
 
 #include <nlohmann/json.hpp>
 #include <opencv2/core.hpp>
@@ -24,43 +25,6 @@ namespace ai_stream {
 namespace nodes {
 
 namespace {
-
-// 从可能带 ```json 围栏 / 前后噪声的 content 里抠出第一个 JSON 对象。
-std::string extractJsonObject(const std::string& text)
-{
-    const size_t l = text.find('{');
-    const size_t r = text.rfind('}');
-    if (l == std::string::npos || r == std::string::npos || r < l)
-        return {};
-    return text.substr(l, r - l + 1);
-}
-
-// 宽容取 bool：true/false 可能是 bool、"true"、1/0。
-bool jsonToBool(const json& j, const char* key, bool& out)
-{
-    if (!j.contains(key))
-        return false;
-    const json& v = j[key];
-    if (v.is_boolean()) { out = v.get<bool>(); return true; }
-    if (v.is_number())   { out = v.get<double>() >= 0.5; return true; }
-    if (v.is_string()) {
-        std::string s = v.get<std::string>();
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
-        out = (s == "true" || s == "yes" || s == "1");
-        return true;
-    }
-    return false;
-}
-
-double jsonToDouble(const json& j, const char* key, double def)
-{
-    if (!j.contains(key)) return def;
-    const json& v = j[key];
-    if (v.is_number()) return v.get<double>();
-    if (v.is_string()) { try { return std::stod(v.get<std::string>()); } catch (...) {} }
-    return def;
-}
 
 std::string dedupKey(const core::InferenceResultPacket& pkt, const rules::AlertEvent& ev)
 {
@@ -232,23 +196,22 @@ VlmGateNode::Verdict VlmGateNode::callVlm(const std::string& image_b64, const Vl
         }
         std::string text =
             content.is_string() ? content.get<std::string>() : content.dump();
-        const std::string obj = extractJsonObject(text);
-        if (obj.empty()) {
-            v.error = "no json in content";
-            LOG_WARN_FMT("[VlmGate] content 无 JSON，原文(截断): {}", text.substr(0, 200));
+        const auto parsed = vlm::parseContent(text);
+        if (!parsed.error.empty()) {
+            v.error = parsed.error;
+            if (parsed.error == "missing verdict field")
+                LOG_WARN_FMT("[VlmGate] content 缺 verdict，原文(截断): {}", text.substr(0, 200));
+            else if (parsed.error == "no json in content")
+                LOG_WARN_FMT("[VlmGate] content 无 JSON，原文(截断): {}", text.substr(0, 200));
+            else
+                LOG_WARN_FMT("[VlmGate] 响应解析失败: {} content(截断): {}", parsed.error, text.substr(0, 200));
             return v;
         }
-        json pj = json::parse(obj);
-        bool verdict = false;
-        if (!jsonToBool(pj, "verdict", verdict)) {
-            v.error = "missing verdict field";
-            LOG_WARN_FMT("[VlmGate] content 缺 verdict，原文(截断): {}", obj.substr(0, 200));
-            return v;
-        }
-        v.verdict = verdict;
-        v.confidence = static_cast<float>(jsonToDouble(pj, "confidence", verdict ? 1.0 : 0.0));
-        if (pj.contains("reason") && pj["reason"].is_string())
-            v.reason = pj["reason"].get<std::string>();
+        v.verdict = parsed.verdict;
+        v.confidence = static_cast<float>(parsed.confidence);
+        v.reason = parsed.reason;
+        if (!parsed.verdict_key.empty() && parsed.verdict_key != "verdict")
+            LOG_WARN_FMT("[VlmGate] 模型未按 schema 输出，使用字段 '{}' 作为 verdict", parsed.verdict_key);
     } catch (const std::exception& e) {
         v.error = std::string("parse fail: ") + e.what();
         LOG_WARN_FMT("[VlmGate] 响应解析失败: {} body(截断): {}", e.what(),

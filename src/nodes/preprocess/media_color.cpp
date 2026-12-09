@@ -1,7 +1,6 @@
 #include "media_color.h"
 
 #include "ai_stream/core/packet.h"
-#include "ai_stream/hal/gpu_buffer_pool.h"
 #include "ai_stream/hal/image_accelerator_factory.h"
 #include "registry/node_factory.h"
 #include "3rd_party/log_mgr/log_mgr.h"
@@ -10,6 +9,7 @@
 
 #ifdef WITH_CUDA
 #include <cuda_runtime.h>
+#include "ai_stream/hal/gpu_buffer_pool.h"
 #endif
 
 namespace ai_stream {

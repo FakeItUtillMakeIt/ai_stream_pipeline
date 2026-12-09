@@ -11,7 +11,19 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [react()],
     base: './',
-    build: { outDir: 'dist', emptyOutDir: true },
+    build: {
+      outDir: 'dist', emptyOutDir: true,
+      chunkSizeWarningLimit: 700,  // hls.js 单库 ~590KB，不可再拆
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            'vendor-react': ['react', 'react-dom'],
+            'vendor-flow': ['@xyflow/react'],
+            'vendor-hls': ['hls.js'],
+          },
+        },
+      },
+    },
     server: {
       port: 5173,
       // dev 时把 API 代理到 http_server，避免跨域（生产同源无需代理）

@@ -67,6 +67,14 @@
       {
         "from": "media_color1",
         "to": "tee1"
+      },
+      {
+        "from": "evid_rec",
+        "to": "vlm1"
+      },
+      {
+        "from": "vlm1",
+        "to": "report1"
       }
     ],
     "nodes": [
@@ -147,7 +155,7 @@
               "safety_belt",
               "sleeping"
             ],
-            "model_path": "/home/sevnce/project/ai_stream_pipeline/models/sevncevision/20260921_sevnce_9_cls_nms_trans_640.engine",
+            "model_path": "/home/sevnce/project/ai_stream_pipeline/models/yolo_detect/20260921_sevnce_9_cls_nms_trans_640.engine",
             "nms_threshold": 0.45,
             "share_model": true,
             "inference": {
@@ -331,7 +339,7 @@
         "id": "evid_rec",
         "type": "evidence_recorder",
         "params": {
-          "output_dir": "./evidence_event",
+          "output_dir": "./evidence",
           "ring_seconds": 8,
           "pre_seconds": 1,
           "post_seconds": 2,
@@ -362,6 +370,59 @@
         "position": {
           "x": 245,
           "y": 210
+        }
+      },
+      {
+        "id": "vlm1",
+        "type": "vlm_gate",
+        "params": {
+          "enabled": false,
+          "url": "https://www.juapi.net/v1",
+          "api_key": "${VLM_API_KEY}",
+          "model": "gpt-6-sol",
+          "endpoint": "/chat/completions",
+          "enable_thinking": false,
+          "max_tokens": 512,
+          "timeout_ms": 5000,
+          "connect_timeout_ms": 1500,
+          "retries": 1,
+          "max_side": 1024,
+          "confidence_threshold": 0.6,
+          "cooldown_s": 30,
+          "unmatched_policy": "auto",
+          "review_dir": "./vlm_review",
+          "prompts": {},
+          "queue": {
+            "capacity": 16,
+            "drop_policy": "drop_oldest"
+          }
+        },
+        "position": {
+          "x": 1450,
+          "y": 320
+        }
+      },
+      {
+        "id": "report1",
+        "type": "report",
+        "params": {
+          "enabled": true,
+          "url": "http://127.0.0.1:8902/alert",
+          "api_key": "${REPORT_API_KEY}",
+          "attach_image": true,
+          "image_field": "snapshot_base64",
+          "image_max_side": 0,
+          "timeout_ms": 3000,
+          "retries": 1,
+          "source": "ai_stream",
+          "queue": {
+            "capacity": 16,
+            "drop_policy": "drop_oldest"
+          }
+        },
+        "position": {
+          "x": 1600,
+          "y": 320
         }
       }
     ]

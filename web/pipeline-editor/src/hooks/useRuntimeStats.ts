@@ -30,6 +30,9 @@ export interface InferNodeStat {
 export interface PipelineRuntime {
   /** rtmp_sink 节点 FPS；无 sink 节点（纯分析管线）时为 undefined */
   mediaFps?: number;
+  /** AI 实际推理 FPS：调度器各节点 actual_fps 之和（shouldRun 放行=实际
+   *  执行；采样决策透传修复后无双重计数）；无调度节点 undefined */
+  aiFps?: number;
   /** 该管线全部受调度节点（检测/姿态/行为…）的调度状态 */
   ai: InferNodeStat[];
   /** 硬件编码徽标三态（未运行 → unknown） */
@@ -68,6 +71,7 @@ export function deriveEncoderBadge(id: string, running: boolean, enc?: EncoderSt
   if (!running) return 'unknown';
   if (enc && (enc.hw_pipelines || []).includes(id)) return 'hw';
   if (enc && (enc.fallback_pipelines || []).includes(id)) return 'soft-fallback';
+  if (!enc) return 'unknown';   // 旧后端无 encoder 块：不谎称软编
   return 'soft';
 }
 
@@ -111,6 +115,9 @@ export function mapMetrics(mt: any): RuntimeStats {
     const ai = nodes.filter((n) => n.pipeline === id);
     out.pipelines[id] = {
       mediaFps: pickSinkFps(list as any[]),
+      // AI 实际推理速率 = 调度器各节点 actual_fps 之和（shouldRun 放行即
+      // 实际执行；采样决策透传修复后不再双重计数）。无调度节点 → undefined。
+      aiFps: ai.length ? ai.reduce((s, n) => s + n.actualFps, 0) : undefined,
       ai,
       encoder: deriveEncoderBadge(id, true, out.encoder),
       running: true,
@@ -146,6 +153,8 @@ export function useRuntimeStats(s: ApiSettings, intervalMs = 2000): RuntimeStats
   const lastRef = useRef<RuntimeStats | null>(null);
 
   useEffect(() => {
+    lastRef.current = null;   // 换服务器：丢弃旧服务器快照，避免闪现
+    setStats({ pipelines: {}, inferNodes: [], batchWorkers: [] });
     let poll = pollers.get(key);
     if (!poll) {
       poll = { timer: window.setInterval(() => fetchInto(key, s), intervalMs), subs: new Set(), last: { pipelines: {}, inferNodes: [], batchWorkers: [] } };

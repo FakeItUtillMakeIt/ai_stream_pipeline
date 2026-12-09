@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import type { ApiSettings } from '../api/client';
 import { NodeDef, getPath, setPath, deletePath } from '../types';
 import { SCHEMA } from '../schema/nodeSchema';
 import { collectModelCapabilities } from '../schema/alertCatalog';
@@ -12,9 +13,11 @@ interface Props {
   onChange: (node: NodeDef) => void;
   onDelete: (id: string) => void;
   onRename: (oldId: string, newId: string) => void;
+  settings?: ApiSettings;
+  role?: string;
 }
 
-export default function PropertyPanel({ node, allNodeIds, graphNodes, onChange, onDelete, onRename }: Props) {
+export default function PropertyPanel({ node, allNodeIds, graphNodes, onChange, onDelete, onRename, settings, role }: Props) {
   const [rawMode, setRawMode] = useState(false);
   const [rawText, setRawText] = useState('');
   const [rawErr, setRawErr] = useState('');
@@ -87,7 +90,7 @@ export default function PropertyPanel({ node, allNodeIds, graphNodes, onChange, 
                 </div>
               ) : (
                 <FieldInput key={path} path={path} f={f} value={getPath(node.params, path)}
-                  onChange={(v) => update(path, v)} allNodeIds={allNodeIds} />
+                  onChange={(v) => update(path, v)} allNodeIds={allNodeIds} settings={settings} role={role} />
               )
             )}
             <ExtraKeys params={node.params} schemaPaths={Object.keys(def?.fields || {})} />

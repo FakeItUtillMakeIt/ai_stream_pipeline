@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
-import { MediaImg, StreamVideo } from './Media';
+import { MediaImg } from './Media';
 
 interface PreGate { triggered?: boolean; alert_name?: string; snapshot?: string; }
 interface PostGate { decision?: string; verdict?: boolean; confidence?: number; reason?: string; error?: string; pushed?: boolean; latency_ms?: number; model?: string; snapshot?: string; }
@@ -387,7 +387,7 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
                             onClick={() => setLightbox({ url: snapUrl, name: snap || 'snapshot' })}
                           />
                          )}
-                        {a.event_clip && <EventClip settings={settings} path={a.event_clip} />}
+                        {a.event_clip && <EventClip key={a.event_clip} settings={settings} path={a.event_clip} />}
                       </div>
                       <div className="al-detail-card">
                         <div className="al-detail-title">VLM 闸门</div>

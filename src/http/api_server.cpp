@@ -6,6 +6,7 @@
 #include "ai_stream/core/alert_catalog.h"
 #include "ai_stream/core/encoder_budget.h"
 #include "ai_stream/hal/backend_diagnostics.h"
+#include "utils/trt_engine_check.h"
 #include "src/nodes/infer/shared_batch_worker_pool.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 #include <nlohmann/json.hpp>
@@ -18,6 +19,7 @@
 #include <sstream>
 #include <deque>
 #include <iterator>
+#include <map>
 #include <regex>
 #include <cerrno>
 #include <sys/socket.h>
@@ -543,12 +545,18 @@ void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
                     m.retention_hours = std::max(m.retention_hours, retention);
                 }
                 // 编码包复用的新证据节点：目录同样按实例隔离并登记到 meta。
-                if (type == "evidence_recorder" &&
-                    params.contains("output_dir") && params["output_dir"].is_string()) {
-                    const std::string d = params["output_dir"].get<std::string>();
+                if (type == "evidence_recorder") {
+                    const std::string d = params.value("output_dir", std::string("./evidence"));
                     if (!d.empty()) {
-                        m.evidence_dirs.push_back(utils::evidenceSubdir(d, pipeline_id));
+                        // 与 recorder 布局一致：video/ 片段 + snapshots/ 快照
+                        m.evidence_dirs.push_back(utils::evidenceSubdir(
+                            (fs::path(d) / "video").generic_string(), pipeline_id));
                         m.evidence_dir_kinds.push_back("event");
+                        std::string sn = (fs::path(d) / "snapshots").generic_string();
+                        if (params.contains("snapshot") && params["snapshot"].is_object())
+                            sn = params["snapshot"].value("output_dir", sn);
+                        m.evidence_dirs.push_back(utils::evidenceSubdir(sn, pipeline_id));
+                        m.evidence_dir_kinds.push_back("snapshot");
                     }
                     int retention = 24;
                     if (params.contains("retention_hours") &&
@@ -583,6 +591,144 @@ static const char* evidenceMime(const std::string& name) {
     if (ext == "mp4") return "video/mp4";
     if (ext == "webm") return "video/webm";
     return "application/octet-stream";
+}
+
+// 模型类别 → 目录映射（列表/上传共用；目录归位见 2026-12-04 设计文档）
+static const std::map<std::string, std::string>& modelCategoryDirs() {
+    static const std::map<std::string, std::string> m = {
+        {"detect", "yolo_detect"}, {"pose", "yolo_pose"},
+        {"action", "action"},     {"relation", "relation"}};
+    return m;
+}
+
+// models 根目录：服务可能从 build/ 启动（CWD 无 models/），回退上一级。
+static fs::path modelsRoot() {
+    std::error_code ec;
+    if (fs::is_directory("models", ec)) return fs::path("models");
+    if (fs::is_directory("../models", ec)) return fs::path("../models");
+    return fs::path("models");
+}
+
+void ApiServer::handleModelsList(const httplib::Request& req, httplib::Response& res) {
+    const std::string cat = req.get_param_value("category");
+    const auto& dirs = modelCategoryDirs();
+    auto it = dirs.find(cat);
+    if (it == dirs.end()) {
+        res.status = 400;
+        res.set_content(R"json({"error":"invalid category (detect|pose|action|relation)"})json", "application/json");
+        return;
+    }
+    const fs::path dir = modelsRoot() / it->second;
+    json files = json::array();
+    std::error_code ec;
+    if (fs::is_directory(dir, ec)) {
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            const std::string name = e.path().filename().string();
+            if (!name.empty() && name[0] == '.') continue;  // 上传中的临时文件不列出
+            json f;
+            f["name"] = name;
+            // 绝对路径：管线配置在任意 CWD 下都可解析（与运行态配置一致）
+            f["path"] = fs::absolute(dir / name, ec).lexically_normal().generic_string();
+            f["size"] = static_cast<long long>(e.file_size(ec));
+            const auto ft = e.last_write_time(ec);
+            if (!ec) {
+                const auto sctp = std::chrono::time_point_cast<std::chrono::milliseconds>(
+                    ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+                f["mtime_ms"] = sctp.time_since_epoch().count();
+            } else {
+                f["mtime_ms"] = 0;
+            }
+            files.push_back(std::move(f));
+        }
+    }
+    std::sort(files.begin(), files.end(), [](const json& a, const json& b) {
+        return a.value("mtime_ms", (int64_t)0) > b.value("mtime_ms", (int64_t)0);
+    });
+    json out = {{"category", cat}, {"dir", fs::absolute(dir, ec).lexically_normal().generic_string()}, {"files", files}};
+    res.set_content(out.dump(), "application/json");
+}
+
+void ApiServer::handleModelsUpload(const httplib::Request& req, httplib::Response& res) {
+    auto fail = [&](int code, const std::string& msg) {
+        res.status = code;
+        res.set_content(json{{"error", msg}}.dump(), "application/json");
+    };
+    if (roleOf(req) != "dev") { fail(403, "需要研发权限"); return; }
+
+    const std::string cat = req.get_param_value("category");
+    const std::string name = req.get_param_value("name");
+    const auto& dirs = modelCategoryDirs();
+    auto it = dirs.find(cat);
+    if (it == dirs.end()) { fail(400, "invalid category"); return; }
+
+    // 文件名消毒：仅 [A-Za-z0-9._-]，禁 ".."，防路径穿越
+    if (name.empty() || name.find("..") != std::string::npos) { fail(400, "bad name"); return; }
+    for (char c : name) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-')) {
+            fail(400, "bad name"); return;
+        }
+    }
+    static const std::vector<std::string> kExt = {
+        ".engine", ".onnx", ".pt", ".pth", ".json", ".npz", ".om"};
+    const auto dot = name.find_last_of('.');
+    std::string ext = dot == std::string::npos ? "" : name.substr(dot);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (std::find(kExt.begin(), kExt.end(), ext) == kExt.end()) {
+        fail(400, "extension not allowed"); return;
+    }
+    if (req.body.empty()) { fail(400, "empty body"); return; }
+    if (req.body.size() > 2ull * 1024 * 1024 * 1024) { fail(413, "too large (>2GB)"); return; }
+
+    std::error_code ec;
+    const fs::path dir = modelsRoot() / it->second;
+    fs::create_directories(dir, ec);
+    const fs::path target = dir / name;
+
+    // 上传串行化：engine 校验会占用 GPU，避免并发反序列化
+    static std::mutex upload_mutex;
+    std::lock_guard<std::mutex> lk(upload_mutex);
+
+    // 重名检查必须在锁内：锁外检查会让并发同名上传经 rename 静默覆盖
+    if (fs::exists(target, ec)) { fail(409, "file exists"); return; }
+
+    const fs::path tmp = dir / ("." + name + ".uploading");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) { fail(500, "cannot write temp file"); return; }
+        out.write(req.body.data(), static_cast<std::streamsize>(req.body.size()));
+        out.close();
+        if (!out) { fs::remove(tmp, ec); fail(500, "write failed"); return; }
+    }
+
+    // engine 真校验：本机 TensorRT 反序列化，失败拒收且无残留
+    if (ext == ".engine") {
+        std::string err;
+        if (!utils::checkTrtEngineFile(tmp.string(), err)) {
+            fs::remove(tmp, ec);
+            fail(400, "engine validation failed: " + err);
+            return;
+        }
+    }
+
+    fs::rename(tmp, target, ec);
+    if (ec) { fs::remove(tmp, ec); fail(500, "rename failed: " + ec.message()); return; }
+
+    json f;
+    f["name"] = name;
+    f["path"] = fs::absolute(target, ec).lexically_normal().generic_string();
+    f["size"] = static_cast<long long>(fs::file_size(target, ec));
+    const auto ft = fs::last_write_time(target, ec);
+    if (!ec) {
+        const auto sctp = std::chrono::time_point_cast<std::chrono::milliseconds>(
+            ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+        f["mtime_ms"] = sctp.time_since_epoch().count();
+    } else {
+        f["mtime_ms"] = 0;
+    }
+    LOG_INFO_FMT("[Models] Uploaded {} ({} bytes, category={})", name, req.body.size(), cat);
+    res.set_content(f.dump(), "application/json");
 }
 
 void ApiServer::handleEvidenceList(const httplib::Request& req, httplib::Response& res) {
@@ -797,10 +943,57 @@ void ApiServer::handleAlertsFile(const httplib::Request& req, httplib::Response&
     }
     std::error_code eok;
     if (!fs::exists(absN, eok)) { res.status = 404; res.set_content(R"({"error":"not found"})", "application/json"); return; }
-    std::ifstream in(absN, std::ios::binary);
-    if (!in) { res.status = 404; res.set_content(R"({"error":"not found"})", "application/json"); return; }
-    std::stringstream ss; ss << in.rdbuf();
-    res.set_content(ss.str(), evidenceMime(absN));   // set_content 第一参数是"响应体"，须先把文件读进内存
+    auto in = std::make_shared<std::ifstream>(absN, std::ios::binary);
+    if (!*in) { res.status = 404; res.set_content(R"({"error":"not found"})", "application/json"); return; }
+    in->seekg(0, std::ios::end);
+    const long long total = static_cast<long long>(in->tellg());
+    in->seekg(0, std::ios::beg);
+
+    // Range 支持：视频拖动/续传；无 Range 也流式输出，避免整片入内存
+    long long start = 0, end = total - 1;
+    const std::string range = req.get_header_value("Range");
+    bool partial = false;
+    if (!range.empty() && range.rfind("bytes=", 0) == 0) {
+        const auto spec = range.substr(6);
+        const auto dash = spec.find('-');
+        if (dash != std::string::npos) {
+            const std::string a = spec.substr(0, dash), b = spec.substr(dash + 1);
+            if (!a.empty()) {
+                start = std::atoll(a.c_str());
+                if (!b.empty()) end = std::atoll(b.c_str());
+            } else if (!b.empty()) {
+                start = std::max(0LL, total - std::atoll(b.c_str()));  // suffix range
+            }
+            if (start < total && end >= start) {
+                end = std::min(end, total - 1);
+                partial = true;
+            } else {
+                res.status = 416;
+                res.set_header("Content-Range", "bytes */" + std::to_string(total));
+                res.set_content("", "application/json");
+                return;
+            }
+        }
+    }
+    const long long len = end - start + 1;
+    if (partial) {
+        res.status = 206;
+        res.set_header("Content-Range",
+                       "bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(total));
+    }
+    res.set_header("Accept-Ranges", "bytes");
+    res.set_content_provider(static_cast<size_t>(len), evidenceMime(absN),
+        [in, start, len](size_t offset, size_t length, httplib::DataSink& sink) {
+            if (offset >= static_cast<size_t>(len)) return false;
+            in->seekg(static_cast<std::streamoff>(start + offset), std::ios::beg);
+            const size_t want = std::min(length, static_cast<size_t>(len) - offset);
+            std::vector<char> buf(want);
+            in->read(buf.data(), static_cast<std::streamsize>(want));
+            const auto got = static_cast<size_t>(in->gcount());
+            if (got == 0) return false;
+            sink.write(buf.data(), got);
+            return true;
+        });
 }
 
 std::string ApiServer::roleOf(const httplib::Request& req) const {
@@ -832,7 +1025,7 @@ void ApiServer::handleWhoami(const httplib::Request& req, httplib::Response& res
 
 void ApiServer::setupRoutes() {
     // 请求体上限与读写超时（防超大 body / 慢连接拖垮服务）
-    server_.set_payload_max_length(16 * 1024 * 1024);  // 16 MB
+    server_.set_payload_max_length(2ull * 1024 * 1024 * 1024);  // 2 GB（模型上传上限）
     server_.set_read_timeout(10, 0);
     server_.set_write_timeout(60, 0);
 
@@ -954,6 +1147,12 @@ void ApiServer::setupRoutes() {
     // 证据查看（预览页）
     server_.Get("/api/v1/evidence/list", [this](const auto& req, auto& res) {
         handleEvidenceList(req, res);
+    });
+    server_.Get("/api/v1/models", [this](const auto& req, auto& res) {
+        handleModelsList(req, res);
+    });
+    server_.Post("/api/v1/models/upload", [this](const auto& req, auto& res) {
+        handleModelsUpload(req, res);
     });
     server_.Get("/api/v1/evidence/file", [this](const auto& req, auto& res) {
         handleEvidenceFile(req, res);

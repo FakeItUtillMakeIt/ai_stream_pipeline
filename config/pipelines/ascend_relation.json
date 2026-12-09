@@ -35,7 +35,7 @@
         "params": {
           "detector_config": {
             "backend": "ascend",
-            "model_path": "models/sevncevision/20260921_sevnce_9_cls_nms_trans_640.om",
+            "model_path": "models/yolo_detect/20260921_sevnce_9_cls_nms_trans_640.om",
             "conf_threshold": 0.3,
             "nms_threshold": 0.45,
             "input_size": { "width": 640, "height": 640 },
@@ -52,8 +52,8 @@
         "type": "relation_recognition",
         "params": {
           "backend": "ascend",
-          "model_path": "models/relateanything/relateanything.om",
-          "predicate_bank": "models/relateanything/predicate_bank.json",
+          "model_path": "models/relation/relateanything.om",
+          "predicate_bank": "models/relation/predicate_bank.json",
           "img_size": 448,
           "max_boxes": 16,
           "box_confidence": 0.25,

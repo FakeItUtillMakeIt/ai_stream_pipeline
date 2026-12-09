@@ -25,7 +25,7 @@
         "id": "infer1",
         "type": "detection_infer",
         "params": {
-          "model_path": "/models/yolov8.engine"
+          "model_path": "/home/sevnce/project/ai_stream_pipeline/models/yolo_detect/20260921_sevnce_9_cls_nms_trans_640.engine"
         }
       },
       {

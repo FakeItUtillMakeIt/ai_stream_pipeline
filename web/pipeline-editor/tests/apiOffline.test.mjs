@@ -1,0 +1,55 @@
+import { build } from 'esbuild';
+import { createRequire } from 'module';
+import assert from 'assert';
+
+// 后端不可达时的前端行为：
+// 1) 列表请求失败必须 reject（调用方保留旧数据），不能返回 [] 把界面清空
+// 2) whoami 5xx/网络失败视为“服务离线”，保留研发界面做离线编辑，而不是判成未授权
+await build({
+  entryPoints: ['src/api/client.ts'],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  outfile: '/tmp/opencode/apiOffline.test.cjs',
+  logLevel: 'silent',
+});
+
+const require = createRequire(import.meta.url);
+const { api, listPipelines, resolveWhoami } = require('/tmp/opencode/apiOffline.test.cjs');
+
+const reply = (status, body) => async () => ({
+  ok: status >= 200 && status < 300,
+  status,
+  text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
+});
+const settings = { baseUrl: 'http://test', token: '' };
+
+// --- listPipelines：HTTP 失败必须抛出，避免实施台/大屏用 [] 覆盖旧数据 ---
+globalThis.fetch = reply(500, 'proxy error');
+await assert.rejects(() => listPipelines(settings), /500/, 'listPipelines 在 500 时仍返回空列表');
+
+globalThis.fetch = reply(503, {});
+await assert.rejects(() => listPipelines(settings), /503/);
+
+// 正常空列表仍是合法的（服务器确实没有管道）
+globalThis.fetch = reply(200, { pipelines: [] });
+assert.deepStrictEqual(await listPipelines(settings), []);
+
+// 正常列表映射保持原行为
+globalThis.fetch = reply(200, { pipelines: [{ id: 'p1', running: true, state: 'running' }] });
+const list = await listPipelines(settings);
+assert.strictEqual(list.length, 1);
+assert.strictEqual(list[0].id, 'p1');
+assert.strictEqual(list[0].state, 'running');
+
+// --- resolveWhoami：5xx / status 0 视为离线，不把用户锁进实施台 ---
+assert.deepStrictEqual(resolveWhoami({ ok: false, status: 500, json: null }), { role: 'dev', authEnabled: false });
+assert.deepStrictEqual(resolveWhoami({ ok: false, status: 0, json: null }), { role: 'dev', authEnabled: false });
+// 真实鉴权响应保持原语义
+assert.deepStrictEqual(resolveWhoami({ ok: true, status: 200, json: { role: 'dev', auth_enabled: true } }), { role: 'dev', authEnabled: true });
+assert.deepStrictEqual(resolveWhoami({ ok: true, status: 200, json: { role: 'anon', auth_enabled: true } }), { role: 'anon', authEnabled: true });
+assert.deepStrictEqual(resolveWhoami({ ok: false, status: 401, json: null }), { role: 'anon', authEnabled: false });
+
+// 清除 fetch stub，避免影响同进程后续测试
+delete globalThis.fetch;
+console.log('apiOffline tests passed');

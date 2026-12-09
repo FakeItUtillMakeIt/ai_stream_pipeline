@@ -94,6 +94,8 @@ private:
     void handleAlertsFile(const httplib::Request& req, httplib::Response& res);  // 取告警快照(限 CWD 内 + Range)
     // 证据查看（预览页）：列目录 / 取文件（限制在该管道 evidence 目录内）
     void handleEvidenceList(const httplib::Request& req, httplib::Response& res);
+    void handleModelsList(const httplib::Request& req, httplib::Response& res);
+    void handleModelsUpload(const httplib::Request& req, httplib::Response& res);
     void handleEvidenceFile(const httplib::Request& req, httplib::Response& res);
     // 研发日志查看：读取最新日志文件尾部，按实例子串 + 等级过滤
     void handleLogs(const httplib::Request& req, httplib::Response& res);
