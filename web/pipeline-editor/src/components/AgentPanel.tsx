@@ -37,10 +37,27 @@ interface Props {
   activeId: string;
   alertUid?: string;
   health: AgentHealth | null;
+  open: boolean;
   onClose: () => void;
 }
 
-const SESSION_KEY = 'agentSessionId';
+const CHAT_KEY = 'agentChat';
+const CHAT_VERSION = 1;
+const CHAT_MAX_MESSAGES = 60;
+const CHAT_MAX_BYTES = 512 * 1024;
+
+interface StoredChat {
+  version: number;
+  fingerprint: string;
+  sessionId: string;
+  messages: AgentMessage[];
+}
+
+interface ChatSnapshot {
+  sessionId: string;
+  messages: AgentMessage[];
+  nextId: number;
+}
 
 const QUICK_PROMPTS: Record<'dev' | 'impl', string[]> = {
   dev: [
@@ -64,20 +81,83 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function readSession(): string {
+// 用 baseUrl + token 的指纹隔离不同账号/环境的会话历史，避免把 A 账号的
+// 对话显示给 B 账号，同时不在存储里明文多存一份 token。
+function chatFingerprint(settings: ApiSettings): string {
+  const raw = `${settings?.baseUrl || ''}\u0000${settings?.token || ''}`;
+  let hash = 5381;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash = (hash * 33) ^ raw.charCodeAt(i);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function isStoredMessage(value: unknown): value is AgentMessage {
+  return (
+    isRecord(value)
+    && (value.role === 'user' || value.role === 'assistant')
+    && typeof value.text === 'string'
+    && (value.cards === undefined || Array.isArray(value.cards))
+    && (value.trace === undefined || Array.isArray(value.trace))
+  );
+}
+
+function readChat(settings: ApiSettings): ChatSnapshot {
+  const empty: ChatSnapshot = { sessionId: '', messages: [], nextId: 1 };
   try {
-    return sessionStorage.getItem(SESSION_KEY) || '';
+    const raw = localStorage.getItem(CHAT_KEY);
+    if (!raw) return empty;
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      !isRecord(parsed)
+      || parsed.version !== CHAT_VERSION
+      || parsed.fingerprint !== chatFingerprint(settings)
+    ) {
+      return empty;
+    }
+    const stored = Array.isArray(parsed.messages)
+      ? parsed.messages.filter(isStoredMessage).slice(-CHAT_MAX_MESSAGES)
+      : [];
+    const messages = stored.map((message, index) => ({ ...message, id: index + 1 }));
+    return {
+      sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : '',
+      messages,
+      nextId: messages.length + 1,
+    };
   } catch {
-    return '';
+    return empty;
   }
 }
 
-function persistSession(sessionId: string): void {
+function persistChat(
+  fingerprint: string,
+  sessionId: string,
+  messages: AgentMessage[],
+): void {
   try {
-    if (sessionId) sessionStorage.setItem(SESSION_KEY, sessionId);
-    else sessionStorage.removeItem(SESSION_KEY);
+    if (!messages.length && !sessionId) {
+      localStorage.removeItem(CHAT_KEY);
+      return;
+    }
+    const keep = messages.slice(-CHAT_MAX_MESSAGES);
+    let raw = JSON.stringify({
+      version: CHAT_VERSION,
+      fingerprint,
+      sessionId,
+      messages: keep,
+    } satisfies StoredChat);
+    while (raw.length > CHAT_MAX_BYTES && keep.length > 1) {
+      keep.shift();
+      raw = JSON.stringify({
+        version: CHAT_VERSION,
+        fingerprint,
+        sessionId,
+        messages: keep,
+      } satisfies StoredChat);
+    }
+    localStorage.setItem(CHAT_KEY, raw);
   } catch {
-    // 隐私模式/存储禁用时仍允许当前页面内会话继续。
+    // 隐私模式/配额不足时仅当前页面保留，不影响继续对话。
   }
 }
 
@@ -111,13 +191,19 @@ export default function AgentPanel({
   activeId,
   alertUid,
   health,
+  open,
   onClose,
 }: Props) {
-  const [messages, setMessages] = useState<AgentMessage[]>([]);
+  const initialChatRef = useRef<ChatSnapshot | null>(null);
+  if (initialChatRef.current === null) initialChatRef.current = readChat(settings);
+  const initialChat = initialChatRef.current;
+  const fingerprint = chatFingerprint(settings);
+
+  const [messages, setMessages] = useState<AgentMessage[]>(initialChat.messages);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [sessionId, setSessionId] = useState<string>(readSession);
+  const [sessionId, setSessionId] = useState<string>(initialChat.sessionId);
   const [pending, setPending] = useState<AgentPendingAction | null>(null);
   const [confirmState, setConfirmState] = useState<AgentUiState | null>(null);
   // 独立于 confirmState：新 pending 覆盖状态时，旧请求在途仍应锁住输入。
@@ -128,7 +214,7 @@ export default function AgentPanel({
   const bodyRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const idRef = useRef(1);
+  const idRef = useRef(initialChat.nextId);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -142,12 +228,17 @@ export default function AgentPanel({
     setMessages((prev) => [...prev, { ...message, id: nextId() }]);
   };
 
-  // 初始焦点在输入框；Esc 关闭与 Tab 焦点陷阱覆盖整个抽屉。
+  // 抽屉关闭时组件保持挂载；localStorage 再兜底刷新/关闭浏览器后的恢复。
   useEffect(() => {
-    composerRef.current?.focus();
-  }, []);
+    persistChat(fingerprint, sessionId, messages);
+  }, [fingerprint, sessionId, messages]);
 
-  // 关闭抽屉即取消在途请求，避免卸载后继续占用会话/并发额度。
+  // 每次打开都把焦点放回输入框；关闭时面板仍挂载，但不再显示。
+  useEffect(() => {
+    if (open) composerRef.current?.focus();
+  }, [open]);
+
+  // 仅真正卸载时取消在途请求；关闭抽屉不打断已发起的对话。
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
@@ -155,6 +246,7 @@ export default function AgentPanel({
   }, []);
 
   useEffect(() => {
+    if (!open) return;
     const panel = panelRef.current;
     if (!panel) return;
     const focusables = () =>
@@ -185,7 +277,7 @@ export default function AgentPanel({
     };
     document.addEventListener('keydown', onKey, true);
     return () => document.removeEventListener('keydown', onKey, true);
-  }, []);
+  }, [open]);
 
   // 确认卡从 expires_at 起每秒倒计时；到点后本地进入 expired 终态。
   useEffect(() => {
@@ -209,7 +301,7 @@ export default function AgentPanel({
   useEffect(() => {
     const body = bodyRef.current;
     if (body) body.scrollTop = body.scrollHeight;
-  }, [messages, pending, confirmState?.status, error, busy]);
+  }, [open, messages, pending, confirmState?.status, error, busy]);
 
   const roleLabel = role === 'dev' ? '研发' : role === 'impl' ? '实施' : '助手';
   const prompts = QUICK_PROMPTS[role === 'dev' ? 'dev' : 'impl'];
@@ -236,7 +328,6 @@ export default function AgentPanel({
         controller.signal,
       );
       setSessionId(response.session_id);
-      persistSession(response.session_id);
       pushMessage({
         role: 'assistant',
         text: response.reply,
@@ -271,7 +362,6 @@ export default function AgentPanel({
     if (busy || confirmBusy) return;
     abortRef.current?.abort();
     abortRef.current = null;
-    persistSession('');
     setSessionId('');
     setMessages([]);
     setPending(null);
@@ -404,6 +494,9 @@ export default function AgentPanel({
   const doCancel = () => void runAction(false);
 
   const canSend = input.trim().length > 0 && !busy && !confirmBusy;
+
+  // 关闭抽屉只隐藏，不能卸载组件：messages/pending/confirmState 是会话历史。
+  if (!open) return null;
 
   return (
     <>

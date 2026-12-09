@@ -75,10 +75,26 @@ export default function AgentBall({
     };
   }, [settings.baseUrl, settings.token]);
 
-  if (role === 'anon' || !checked || !healthUsable(health)) return null;
+  if (role === 'anon' || !checked) return null;
 
-  if (open) {
-    return (
+  const usable = healthUsable(health);
+
+  return (
+    <>
+      {usable && !open && (
+        <button
+          type="button"
+          className="agent-ball"
+          onClick={() => setOpen(true)}
+          aria-label="打开 Sevnce AI Pipe 助手"
+          title="Sevnce AI Pipe 助手"
+        >
+          <span className="agent-ball-icon" aria-hidden="true">
+            ✦
+          </span>
+          <span className="agent-ball-label">助手</span>
+        </button>
+      )}
       <AgentPanel
         settings={settings}
         role={role}
@@ -86,23 +102,9 @@ export default function AgentBall({
         activeId={activeId}
         alertUid={alertUid}
         health={health}
+        open={open && usable}
         onClose={() => setOpen(false)}
       />
-    );
-  }
-
-  return (
-    <button
-      type="button"
-      className="agent-ball"
-      onClick={() => setOpen(true)}
-      aria-label="打开 Sevnce AI Pipe 助手"
-      title="Sevnce AI Pipe 助手"
-    >
-      <span className="agent-ball-icon" aria-hidden="true">
-        ✦
-      </span>
-      <span className="agent-ball-label">助手</span>
-    </button>
+    </>
   );
 }

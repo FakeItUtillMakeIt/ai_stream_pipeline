@@ -56,8 +56,15 @@ for (const [name, source] of [
 
 // ===== 标题 / 角色 / 会话 / 上下文 / 快捷提示 =====
 assert.ok(panel.includes('Sevnce AI Pipe 助手'), '抽屉标题必须精确');
-assert.ok(panel.includes('sessionStorage'), '会话 id 必须保存在 sessionStorage');
-assert.ok(/removeItem\([^)]*SESSION/i.test(panel), '新对话必须清除 sessionStorage 会话');
+assert.ok(panel.includes('localStorage'), '会话历史必须持久化到 localStorage');
+assert.match(panel, /localStorage\.setItem\(CHAT_KEY/, '会话历史必须写入 localStorage');
+assert.match(panel, /localStorage\.removeItem\(CHAT_KEY\)/, '新对话必须清除 localStorage 历史');
+assert.ok(panel.includes('CHAT_MAX_MESSAGES'), '持久化历史必须有条数上限');
+assert.match(
+  panel,
+  /persistChat\(fingerprint, sessionId, messages\)/,
+  '消息变化时必须自动持久化',
+);
 assert.ok(panel.includes('QUICK_PROMPTS'), '缺少角色化快捷提示');
 assert.ok(panel.includes('contextForView'), '必须用 contextForView 生成上下文');
 assert.ok(panel.includes('expires_at'), '确认卡必须按 expires_at 计时');
@@ -140,6 +147,19 @@ assert.ok(app.includes('onSelectionChange'), '预览/告警必须回传实时选
 assert.ok(ball.includes('HEALTH_RECHECK_MS'), '健康检查必须有界重试');
 assert.ok(ball.includes("addEventListener('focus'"), '窗口聚焦时必须重查健康');
 assert.ok(ball.includes('visibilitychange'), '回到可见页面时必须重查健康');
+
+// 关闭抽屉只能隐藏，不能卸载 AgentPanel；否则 messages/pending/操作历史全部丢失。
+assert.match(
+  ball,
+  /<AgentPanel[\s\S]*?open=\{open/,
+  '关闭助手时不能卸载 AgentPanel',
+);
+assert.match(panel, /open:\s*boolean/, 'AgentPanel 必须接收 open');
+assert.match(
+  panel,
+  /if\s*\(!open\)\s*return null/,
+  '关闭时只 return null，保留组件状态',
+);
 
 // ===== 打包纯函数并执行断言 =====
 await build({
