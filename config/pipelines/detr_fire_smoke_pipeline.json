@@ -1,0 +1,130 @@
+{
+  "graph": {
+    "edges": [
+      {
+        "from": "decode1",
+        "to": "preprocess1"
+      },
+      {
+        "from": "preprocess1",
+        "to": "infer1"
+      },
+      {
+        "from": "infer1",
+        "to": "draw1"
+      },
+      {
+        "from": "draw1",
+        "to": "rtmp_sink_18"
+      },
+      {
+        "from": "file_source_19",
+        "to": "decode1"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "decode1",
+        "params": {
+          "hw_decoder": true,
+          "output_bgr": false,
+          "output_nv12": true
+        },
+        "position": {
+          "x": 310,
+          "y": 60
+        },
+        "type": "ffmpeg_decode"
+      },
+      {
+        "id": "preprocess1",
+        "params": {
+          "keep_aspect_ratio": false,
+          "mean": [
+            0.485,
+            0.456,
+            0.406
+          ],
+          "output_height": 432,
+          "output_width": 432,
+          "std": [
+            0.229,
+            0.224,
+            0.225
+          ]
+        },
+        "position": {
+          "x": 560,
+          "y": 60
+        },
+        "type": "resize_normalize"
+      },
+      {
+        "id": "infer1",
+        "params": {
+          "detector_config": {
+            "backend": "tensorrt",
+            "batch_size": 1,
+            "conf_threshold": 0.25,
+            "input_size": {
+              "height": 432,
+              "width": 432
+            },
+            "model_class_names": [
+              "fire",
+              "smoke"
+            ],
+            "model_path": "/home/sevnce/lj/project/ai_stream_pipeline/models/detr_detect/rfdetr_seg_medium_432.engine"
+          }
+        },
+        "position": {
+          "x": 810,
+          "y": 60
+        },
+        "type": "detection_infer"
+      },
+      {
+        "id": "draw1",
+        "params": {},
+        "position": {
+          "x": 1060,
+          "y": 60
+        },
+        "type": "osd_draw"
+      },
+      {
+        "id": "rtmp_sink_18",
+        "params": {
+          "bitrate": 4000,
+          "encoder": "h264_nvenc",
+          "output_url": "rtmp://localhost/live/media_ai_demo",
+          "play_url": "/live/media_ai_demo/index.m3u8",
+          "queue": {
+            "capacity": 10,
+            "drop_policy": "drop_oldest"
+          }
+        },
+        "position": {
+          "x": 1306,
+          "y": 59
+        },
+        "type": "rtmp_sink"
+      },
+      {
+        "id": "file_source_19",
+        "params": {
+          "loop": true,
+          "realtime": true,
+          "skip_frames": 1,
+          "url": "file:///home/sevnce/lj/sevncevision/workspace/videos/smoke.mp4"
+        },
+        "position": {
+          "x": 27,
+          "y": 44
+        },
+        "type": "file_source"
+      }
+    ]
+  },
+  "id": "detr_fire_smoke"
+}

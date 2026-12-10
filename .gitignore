@@ -64,6 +64,7 @@ config/**
 !config/**/pipeline_vlm_gate.json
 !config/**/2_infer_fusion.json
 !config/**/3_infer_fusion.json
+!config/**/detr_fire_smoke_pipeline.json
 
 output
 # docker 构建时由 stage-assets.sh 暂存的大文件（不入库）
