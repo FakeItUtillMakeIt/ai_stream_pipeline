@@ -933,7 +933,16 @@ std::vector<std::vector<core::InferenceResultPacket::BBox>> DetectionInferNode::
 
     for (int i = 0; i < total_dets; ++i) {
         float score = scores_p[i];
-        if (score < conf_thresh) continue;
+        const int class_id = static_cast<int>(classes_p[i]);
+        // 按类别覆盖阈值；未配置的类别回退全局 conf_thresh
+        float thresh = conf_thresh;
+        if (class_id >= 0 && class_id < static_cast<int>(class_names_.size())) {
+            auto it = class_thresholds_.find(class_names_[class_id]);
+            if (it != class_thresholds_.end()) {
+                thresh = it->second;
+            }
+        }
+        if (score < thresh) continue;
 
         int batch_id = static_cast<int>(batch_ids_p[i]);
         if (batch_id < 0 || batch_id >= batch_size) {
@@ -971,7 +980,7 @@ std::vector<std::vector<core::InferenceResultPacket::BBox>> DetectionInferNode::
         }
 
         box.confidence = score;
-        box.class_id = static_cast<int>(classes_p[i]);
+        box.class_id = class_id;
 
         if (box.class_id >= 0 && box.class_id < static_cast<int>(class_names_.size())) {
             box.class_name = class_names_[box.class_id];

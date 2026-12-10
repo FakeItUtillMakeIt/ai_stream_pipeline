@@ -34,6 +34,8 @@ def parse_args():
                     help='输入分辨率 (0 = 从 checkpoint 的 model_config 读取)')
     ap.add_argument('--opset', type=int, default=17, help='ONNX opset (默认 17)')
     ap.add_argument('--batch-size', type=int, default=1)
+    ap.add_argument('--dynamic-batch', action='store_true',
+                    help='batch 维导出为动态 (配合 TensorRT optimization profile)')
     return ap.parse_args()
 
 
@@ -46,6 +48,7 @@ def main():
         format='onnx',
         shape=(resolution, resolution),
         batch_size=args.batch_size,
+        dynamic_batch=args.dynamic_batch,
         opset_version=args.opset,
         verbose=True,
     )

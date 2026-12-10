@@ -19,7 +19,7 @@ export interface FieldDef {
   hint?: string;
   fields?: Record<string, FieldDef>;                    // object 子 schema
   category?: 'detect' | 'pose' | 'action' | 'relation'; // model 下拉目录
-  mapValue?: 'int' | 'question';                        // map 值形态
+  mapValue?: 'int' | 'number' | 'question';              // map 值形态
 }
 
 export interface NodeTypeDef {
@@ -106,6 +106,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     fields: {
       'detector_config.model_path': { type: 'model', category: 'detect', label: '模型', required: true },
       'detector_config.conf_threshold': { type: 'number', label: '置信阈值', default: 0.25, min: 0, max: 1, step: 0.05 },
+      'detector_config.class_thresholds': { type: 'map', mapValue: 'number', label: '分类置信阈值', hint: '键=类别名，值=阈值(0~1)；未配置的类别用全局置信阈值' },
       'detector_config.nms_threshold': { type: 'number', label: 'NMS阈值', default: 0.4, min: 0, max: 1, step: 0.05 },
       'detector_config.input_size': { type: 'size', label: '输入尺寸', default: { width: 640, height: 640 } },
       'detector_config.batch_size': { type: 'int', label: 'batch', default: 1, min: 1 },
