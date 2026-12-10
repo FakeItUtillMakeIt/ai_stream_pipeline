@@ -5,22 +5,26 @@
 把 DETR 系模型的原始输出（dets/labels 或 pred_boxes/pred_logits）封装成
 detection_infer 节点消费的 5 张量契约:
 
-    det_boxes     (K, 4)   float32  cxcywh，模型输入图像素坐标
-    det_scores    (K,)     float32  按分数降序
-    det_classes   (K,)     int64
-    det_batch_ids (K,)     int64    （静态 batch=1 时恒为 0）
-    det_num_dets  ()       int64    score > threshold 的数量
+    det_boxes     (B*K, 4)  float32  cxcywh，模型输入图像素坐标
+    det_scores    (B*K,)    float32  每个 batch 内按分数降序
+    det_classes   (B*K,)    int64
+    det_batch_ids (B*K,)    int64    0..B-1
+    det_num_dets  ()        int64    = B*K
+
+支持静态/动态 batch: 逐图做 TopK(axis=-1)，用 Gather 取框，batch id 由
+query 全局下标除以 Q 得到。det_num_dets 恒为 B*K，低分框由 C++ 侧按
+conf_threshold 过滤（每行已降序，无效项只会在行尾）。
 
 DETR 无 NMS：类别是逐 query 的 sigmoid 多标签，因此对 (Q, C) 扁平化后取 TopK。
-TopK 已按分数降序，所以前 num_dets 个即有效检测，C++ 侧直接读取即可。
 
-用法:
-    conda activate pytorch-detr
+用法（静态 batch）:
     python tools/model_converter/nvidia/detr_onnx_to_contract.py \
         --input /tmp/opencode/rfdetr_export/rfdetr-seg-medium.onnx \
-        --output /tmp/opencode/rfdetr_export/rfdetr-seg-medium-contract.onnx \
+        --output models/detr_detect/rfdetr_seg_medium_432.onnx \
         --input-width 432 --input-height 432 \
         --background-id -1 --drop-masks --rename-input images
+
+动态 batch 导出见 export_rfdetr_onnx.py --dynamic-batch。
 """
 import argparse
 import sys
@@ -41,9 +45,9 @@ def parse_args():
     ap.add_argument('--background-id', default='-1',
                     help='背景类索引 (默认 -1 = 最后一类; 传 none 表示没有背景类)')
     ap.add_argument('--num-select', type=int, default=0,
-                    help='TopK 数量 (0 = min(Q*前景类数, Q))')
-    ap.add_argument('--score-threshold', type=float, default=0.25,
-                    help='写入 det_num_dets 的分数阈值')
+                    help='每张图的 TopK 数量 (0 = min(Q*前景类数, Q))')
+    ap.add_argument('--num-queries', type=int, default=0,
+                    help='query 数 (0 = 从 ONNX 静态维度读取; 动态 batch 导出时为符号维需手动指定)')
     ap.add_argument('--rename-input', default='images',
                     help='重命名输入 tensor (默认 images，匹配 detection_infer 硬编码; none 不改)')
     ap.add_argument('--drop-masks', action='store_true', help='删除 masks 输出')
@@ -79,10 +83,15 @@ def main():
 
     boxes_shape = shape_of(args.boxes_name)
     logits_shape = shape_of(args.logits_name)
-    # 只支持静态 batch=1: [1, Q, 4] / [1, Q, C]
-    if len(boxes_shape) != 3 or boxes_shape[0] != 1:
-        sys.exit(f'错误: 只支持静态 batch=1，实际 {args.boxes_name} shape={boxes_shape}')
-    num_queries = int(boxes_shape[1])
+    if len(boxes_shape) != 3 or len(logits_shape) != 3:
+        sys.exit(f'错误: 期望 3 维输出，实际 {args.boxes_name}={boxes_shape}, {args.logits_name}={logits_shape}')
+    q_dim = boxes_shape[1]
+    if isinstance(q_dim, int) or str(q_dim).isdigit():
+        num_queries = int(q_dim)
+    elif args.num_queries > 0:
+        num_queries = args.num_queries
+    else:
+        sys.exit(f'错误: {args.boxes_name} 的 query 维是符号维 ({q_dim})，请用 --num-queries 指定')
     num_classes = int(logits_shape[2])
 
     fg_ids = list(range(num_classes))
@@ -107,58 +116,93 @@ def main():
         init.append(numpy_helper.from_array(np.asarray(arr), name))
         return name
 
-    # scores = sigmoid(labels) -> 仅前景类 -> [Q*C]
+    i64 = TensorProto.INT64
+    i32 = TensorProto.INT32
+    f32 = TensorProto.FLOAT
+
+    # ================= 1. 逐图 TopK =================
+    # scores = sigmoid(labels) -> 仅前景类 -> [B, Q*fg]
     nodes.append(helper.make_node('Sigmoid', [args.logits_name], ['detr_sigmoid']))
     gather_idx = const('detr_fg_ids', np.array(fg_ids, dtype=np.int64))
     nodes.append(helper.make_node('Gather', ['detr_sigmoid', gather_idx], ['detr_scores_fg'], axis=2))
-    flat_shape = const('detr_flat_shape', np.array([flat_size], dtype=np.int64))
-    nodes.append(helper.make_node('Reshape', ['detr_scores_fg', flat_shape], ['detr_scores_flat']))
+    nodes.append(helper.make_node('Flatten', ['detr_scores_fg'], ['detr_scores_flat'], axis=1))
 
-    # TopK（分数降序）
+    # TopK(axis=-1)：每个 batch 行独立取 top-k（分数降序）
     k_tensor = const('detr_k', np.array([k], dtype=np.int64))
     nodes.append(helper.make_node('TopK', ['detr_scores_flat', k_tensor],
-                                  ['det_scores', 'detr_topk_idx'], axis=0,
+                                  ['detr_topk_val', 'detr_topk_idx'], axis=-1,
                                   largest=1, sorted=1))
+    nodes.append(helper.make_node('Reshape', ['detr_topk_val', const('detr_minus1', np.array([-1], dtype=np.int64))],
+                                  ['det_scores']))
 
     # flat_idx = query * num_fg + class
     nfg = const('detr_nfg', np.array(num_fg, dtype=np.int32))
-    nodes.append(helper.make_node('Cast', ['detr_topk_idx'], ['detr_topk_idx32'], to=TensorProto.INT32))
+    q_i32 = const('detr_q', np.array(num_queries, dtype=np.int32))
+    nodes.append(helper.make_node('Cast', ['detr_topk_idx'], ['detr_topk_idx32'], to=i32))
     nodes.append(helper.make_node('Div', ['detr_topk_idx32', nfg], ['detr_query_idx32']))
 
-    # 框: [1,Q,4] -> [Q,4] -> Gather(query) -> 反归一化到输入像素坐标
-    box_2d = const('detr_box_shape', np.array([num_queries, 4], dtype=np.int64))
-    nodes.append(helper.make_node('Reshape', [args.boxes_name, box_2d], ['detr_boxes_2d']))
-    nodes.append(helper.make_node('Gather', ['detr_boxes_2d', 'detr_query_idx32'], ['detr_boxes_sel'], axis=0))
+    # ================= 2. batch 行号 [B]（执行张量） =================
+    # B = Shape(dets)[0] -> ConstantOfShape 生成 [B] 全 1 -> CumSum 得 [1..B] -> 减 1
+    nodes.append(helper.make_node('Shape', [args.boxes_name], ['detr_box_shape']))
+    nodes.append(helper.make_node('Gather', ['detr_box_shape', const('detr_zero_i64', np.array(0, dtype=np.int64))],
+                                  ['detr_batch_dim'], axis=0))
+    nodes.append(helper.make_node('Reshape', ['detr_batch_dim', const('detr_one_shape', np.array([1], dtype=np.int64))],
+                                  ['detr_batch_dim_1d']))
+    nodes.append(helper.make_node('ConstantOfShape', ['detr_batch_dim_1d'], ['detr_rows_one'],
+                                  value=helper.make_tensor('value', f32, [1], [1.0])))
+    nodes.append(helper.make_node('CumSum', ['detr_rows_one', const('detr_axis0', np.array(0, dtype=np.int64))],
+                                  ['detr_rows_cum']))
+    nodes.append(helper.make_node('Sub', ['detr_rows_cum', const('detr_rows_one_f', np.array(1.0, dtype=np.float32))],
+                                  ['detr_rows_f']))
+    nodes.append(helper.make_node('Cast', ['detr_rows_f'], ['detr_rows_i32'], to=i32))
+
+    # 每行的全局 query 下标 = row * Q + query
+    nodes.append(helper.make_node('Mul', ['detr_rows_i32', q_i32], ['detr_row_off']))
+    nodes.append(helper.make_node('Unsqueeze', ['detr_row_off', const('detr_axis1_i64', np.array([1], dtype=np.int64))],
+                                  ['detr_row_off_u']))
+    nodes.append(helper.make_node('Add', ['detr_query_idx32', 'detr_row_off_u'], ['detr_q_global']))
+    nodes.append(helper.make_node('Reshape', ['detr_q_global', const('detr_minus1_b', np.array([-1], dtype=np.int64))],
+                                  ['detr_q_global_flat']))
+
+    # ================= 3. 取框并反归一化 =================
+    nodes.append(helper.make_node('Reshape', [args.boxes_name, const('detr_box_2d', np.array([-1, 4], dtype=np.int64))],
+                                  ['detr_boxes_flat']))
+    nodes.append(helper.make_node('Gather', ['detr_boxes_flat', 'detr_q_global_flat'], ['detr_boxes_sel'], axis=0))
     scale = const('detr_scale', np.array([args.input_width, args.input_height,
                                          args.input_width, args.input_height], dtype=np.float32))
     nodes.append(helper.make_node('Mul', ['detr_boxes_sel', scale], ['det_boxes']))
 
-    # 类别
+    # ================= 4. 类别 / batch id =================
     nodes.append(helper.make_node('Mod', ['detr_topk_idx32', nfg], ['detr_cls32']))
-    nodes.append(helper.make_node('Cast', ['detr_cls32'], ['det_classes'], to=TensorProto.INT64))
+    nodes.append(helper.make_node('Cast', ['detr_cls32'], ['detr_cls64'], to=i64))
+    nodes.append(helper.make_node('Reshape', ['detr_cls64', const('detr_minus1_c', np.array([-1], dtype=np.int64))],
+                                  ['det_classes']))
 
-    # batch id 恒 0
-    batch_ids = const('detr_batch_ids', np.zeros([k], dtype=np.int64))
-    nodes.append(helper.make_node('Identity', [batch_ids], ['det_batch_ids']))
+    # batch_id = q_global / Q
+    nodes.append(helper.make_node('Div', ['detr_q_global', q_i32], ['detr_batch_i32']))
+    nodes.append(helper.make_node('Cast', ['detr_batch_i32'], ['detr_batch_i64'], to=i64))
+    nodes.append(helper.make_node('Reshape', ['detr_batch_i64', const('detr_minus1_d', np.array([-1], dtype=np.int64))],
+                                  ['det_batch_ids']))
 
-    # num_dets = sum(scores > threshold)
-    thr = const('detr_thr', np.array(args.score_threshold, dtype=np.float32))
-    nodes.append(helper.make_node('Greater', ['det_scores', thr], ['detr_keep']))
-    nodes.append(helper.make_node('Cast', ['detr_keep'], ['detr_keep_f'], to=TensorProto.FLOAT))
-    nodes.append(helper.make_node('ReduceSum', ['detr_keep_f'], ['detr_count_f'], keepdims=0))
-    nodes.append(helper.make_node('Cast', ['detr_count_f'], ['det_num_dets'], to=TensorProto.INT64))
+    # ================= 5. num_dets = B*K =================
+    nodes.append(helper.make_node('Shape', ['detr_topk_val'], ['detr_topk_shape']))
+    nodes.append(helper.make_node('ConstantOfShape', ['detr_topk_shape'], ['detr_count_ones'],
+                                  value=helper.make_tensor('value', f32, [1], [1.0])))
+    nodes.append(helper.make_node('ReduceSum', ['detr_count_ones'], ['detr_count_f'], keepdims=0))
+    nodes.append(helper.make_node('Cast', ['detr_count_f'], ['det_num_dets'], to=i64))
 
     # ---- 重建 graph 输出 ----
     new_outputs = []
     for name in ('det_boxes', 'det_scores', 'det_classes', 'det_batch_ids', 'det_num_dets'):
+        # 第一维是 B*K（B 动态时符号化），这里用符号 N 声明
         if name == 'det_boxes':
-            elem, dims = TensorProto.FLOAT, [k, 4]
+            elem, dims = f32, ['N', 4]
         elif name == 'det_scores':
-            elem, dims = TensorProto.FLOAT, [k]
+            elem, dims = f32, ['N']
         elif name == 'det_num_dets':
-            elem, dims = TensorProto.INT64, []
+            elem, dims = i64, []
         else:
-            elem, dims = TensorProto.INT64, [k]
+            elem, dims = i64, ['N']
         new_outputs.append(helper.make_tensor_value_info(name, elem, dims))
 
     kept = []
@@ -178,7 +222,7 @@ def main():
     onnx.save(model, args.output)
     print(f'OK: {args.output}')
     print(f'  queries={num_queries} classes={num_classes} fg={num_fg} '
-          f'background={args.background_id} K={k} threshold={args.score_threshold}')
+          f'background={args.background_id} K={k}')
     print(f'  outputs: {[o.name for o in graph.output]}')
 
 

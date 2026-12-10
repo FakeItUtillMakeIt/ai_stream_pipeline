@@ -36,6 +36,8 @@ det_num_dets  ()
 
 ### 1. 导出 ONNX（训练环境）
 
+静态 batch=1：
+
 ```bash
 conda activate pytorch-detr
 python tools/model_converter/nvidia/export_rfdetr_onnx.py \
@@ -43,15 +45,45 @@ python tools/model_converter/nvidia/export_rfdetr_onnx.py \
     --output-dir /tmp/opencode/rfdetr_export
 ```
 
+动态 batch（推荐，引擎可用 optimization profile 覆盖 1..N）：
+
+```bash
+python tools/model_converter/nvidia/export_rfdetr_onnx.py \
+    --checkpoint /home/sevnce/lj/rf-detr-modeltrain/output/fire_smoke_seg_medium_20261209/checkpoint_best_ema.pth \
+    --output-dir /tmp/opencode/rfdetr_batch \
+    --batch-size 2 --dynamic-batch
+```
+
 ### 2. 封装成 5 张量契约
+
+静态 batch：
 
 ```bash
 python tools/model_converter/nvidia/detr_onnx_to_contract.py \
     --input /tmp/opencode/rfdetr_export/rfdetr-seg-medium.onnx \
     --output models/detr_detect/rfdetr_seg_medium_432.onnx \
     --input-width 432 --input-height 432 \
-    --background-id -1 --drop-masks --rename-input images \
-    --score-threshold 0.25
+    --background-id -1 --drop-masks --rename-input images
+```
+
+动态 batch：额外传 `--num-queries 200`（动态导出时 Q 维是符号维）：
+
+```bash
+python tools/model_converter/nvidia/detr_onnx_to_contract.py \
+    --input /tmp/opencode/rfdetr_batch/rfdetr-seg-medium.onnx \
+    --output models/detr_detect/rfdetr_seg_medium_432_batch.onnx \
+    --input-width 432 --input-height 432 --num-queries 200 \
+    --background-id -1 --drop-masks --rename-input images
+```
+
+输出契约（B 为 batch）：
+
+```
+det_boxes     (B*K, 4)  cxcywh，输入图像素坐标
+det_scores    (B*K,)    每张图内按分数降序
+det_classes   (B*K,)
+det_batch_ids (B*K,)    0..B-1
+det_num_dets  ()        = B*K（低分框由 C++ conf_threshold 过滤）
 ```
 
 ### 3. 构建 TensorRT 引擎（目标机）
@@ -73,6 +105,17 @@ trtexec --onnx=models/detr_detect/rfdetr_seg_medium_432.onnx \
         --skipInference
 ```
 
+动态 batch 引擎加 optimization profile（例如 1..8，opt=4）：
+
+```bash
+trtexec --onnx=models/detr_detect/rfdetr_seg_medium_432_batch.onnx \
+        --saveEngine=models/detr_detect/rfdetr_seg_medium_432_batch.engine \
+        --minShapes=images:1x3x432x432 \
+        --optShapes=images:4x3x432x432 \
+        --maxShapes=images:8x3x432x432 \
+        --skipInference
+```
+
 ### 4. 运行
 
 ```bash
@@ -85,15 +128,24 @@ trtexec --onnx=models/detr_detect/rfdetr_seg_medium_432.onnx \
 ./build/examples/simple_detection/simple_detection config/pipelines/detr_fire_smoke_pipeline.json
 ```
 
+批量推理：`detector_config` 加 `"batch_inference": true`，并用环境变量
+`AI_STREAM_BATCH_MAX` 控制共享 worker 的最大 batch（需 ≤ 引擎 profile 的 max）：
+
+```bash
+AI_STREAM_BATCH_MAX=4 ./build/examples/simple_detection/simple_detection config/pipelines/detr_fire_smoke_pipeline.json
+```
+
 ## 验证记录（2026-12-10，RTX 3090 / TensorRT 11.0）
 
 - ONNX 与 `RFDETRSegMedium.predict()` 在 val 图片上框、分数、类别一致
   （例如 smoke 0.943 vs 0.940，框误差 < 4px）
-- `trtexec` 构建通过，静态 1×3×432×432，GPU 延迟约 **5.27 ms**
+- 批量 ONNX 在 B=1/2/3 下逐图结果与单图完全一致（验证 batch 间无串扰）
+- `trtexec` 构建通过：静态 1×3×432×432 GPU 延迟约 **5.27 ms**；
+  动态 batch profile 1..8 同样构建通过
+- C++ 管线（shared batch worker，`AI_STREAM_BATCH_MAX=4`）运行通过，输出视频正常
 
 ## 限制
 
-- **静态 batch=1**：封装脚本只支持 `[1,Q,4]` 输入；需要批处理时再扩展。
 - **K ≤ 200**：`detection_infer` 的 `MAX_DETS=200`，TopK 不能超过它。
 - **分割 mask 未接入**：`--drop-masks` 删除 `masks` 输出，只保留检测框。
 - **类别名只配前景**：`model_class_names` 填 `["fire","smoke"]`，与 `det_classes` 的 0/1 对应。
