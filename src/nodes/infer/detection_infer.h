@@ -123,6 +123,15 @@ public:
             share_model_ = value.get<bool>();
         } else if (key == "batch_inference" && value.is_boolean()) {
             setBatchInferenceEnabled(value.get<bool>());
+        } else if (key == "class_thresholds" && value.is_object()) {
+            // 按类别名覆盖全局置信度阈值，未配置的类别回退 conf_threshold
+            class_thresholds_.clear();
+            for (auto it = value.begin(); it != value.end(); ++it) {
+                if (it.value().is_number()) {
+                    class_thresholds_[it.key()] = it.value().get<float>();
+                }
+            }
+            LOG_INFO_FMT("[DetectionInfer] Per-class thresholds configured: {}", value.dump());
         }
     }
 
@@ -329,8 +338,10 @@ private:
     // 不直接使用媒体 PTS：B 帧解码顺序或文件循环会让 PTS 回退。
     std::vector<int64_t> batch_decision_ts_;
 
-    // 置信度阈值
+    // 置信度阈值（全局）
     float confidence_threshold_ = 0.25f;
+    // 按类别名覆盖的置信度阈值（为空或未命中时用全局值）
+    std::unordered_map<std::string, float> class_thresholds_;
 
     // Mock 模式帧计数器
     mutable std::atomic<int> mock_frame_count_{0};

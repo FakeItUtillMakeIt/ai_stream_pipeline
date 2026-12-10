@@ -116,6 +116,9 @@ public:
         if (detector_config.contains("conf_threshold")) {
             setConfidenceThreshold(detector_config["conf_threshold"].get<float>());
         }
+        if (detector_config.contains("class_thresholds")) {
+            setExtraParam("class_thresholds", detector_config["class_thresholds"]);
+        }
         if (detector_config.contains("device_id")) {
             setDeviceId(detector_config["device_id"].get<int>());
         }

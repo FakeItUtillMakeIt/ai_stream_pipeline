@@ -135,6 +135,18 @@ trtexec --onnx=models/detr_detect/rfdetr_seg_medium_432_batch.onnx \
 AI_STREAM_BATCH_MAX=4 ./build/examples/simple_detection/simple_detection config/pipelines/detr_fire_smoke_pipeline.json
 ```
 
+按类别置信度阈值（`detection_infer` 内生效，未配置的类别回退 `conf_threshold`）：
+
+```json
+"detector_config": {
+    "conf_threshold": 0.25,
+    "class_thresholds": { "fire": 0.4, "smoke": 0.3 }
+}
+```
+
+注意：如果管线里还接了 `detection_post` 节点，它的全局 `conf_thresh`（默认 0.5）
+会再过滤一次，需要相应调低或去掉该节点。
+
 ## 验证记录（2026-12-10，RTX 3090 / TensorRT 11.0）
 
 - ONNX 与 `RFDETRSegMedium.predict()` 在 val 图片上框、分数、类别一致
