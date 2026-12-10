@@ -227,7 +227,8 @@ function MapField({ label, f, value, onChange }: {
                 aria-label="question"
                 onChange={(e) => setLocal(i, [undefined, { ...((v as object) || {}), question: e.target.value }])}
                 onBlur={() => commit(rows)} />
-            : <input type="number" value={Number(v) || 0} aria-label="值"
+            : <input type="number" step={f.mapValue === 'number' ? 0.05 : 1}
+                value={Number(v) || 0} aria-label="值"
                 onChange={(e) => setLocal(i, [undefined, Number(e.target.value) || 0])}
                 onBlur={() => commit(rows)} />}
           <button className="btn tiny danger" onClick={() => { const next = rows.filter((_, j) => j !== i); setRows(next); commit(next); }}>✕</button>
