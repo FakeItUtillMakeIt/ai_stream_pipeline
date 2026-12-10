@@ -755,7 +755,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                           <div className="impl-hint">该检测节点未配置类别名（model_class_names），无法按类别设置。</div>
                         )}
                         {rows.map((cls) => (
-                          <label className="impl-cfg" key={cls}>
+                          <label className="impl-cfg impl-cfg-det" key={cls}>
                             <span>{cls}</span>
                             <input type="number" min={0} max={1} step={0.05}
                               placeholder={`全局 ${conf}`}

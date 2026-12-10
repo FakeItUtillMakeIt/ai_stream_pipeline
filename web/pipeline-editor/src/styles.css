@@ -279,6 +279,9 @@
 .impl-rule.unavailable { opacity: .8; border-style: dashed; }
 .impl-chip.off-disabled { opacity: .5; }
 .impl-cfg { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+/* 类别名与阈值输入之间留出间距，并让输入框纵向对齐 */
+.impl-cfg.impl-cfg-det { gap: 14px; }
+.impl-cfg.impl-cfg-det > span:first-child { min-width: 64px; color: var(--text); }
 .impl-cfg input[type=range] { width: 120px; }
 .impl-cfg input[type=number] { width: 88px; background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 3px 6px; font-size: 12px; }
 .impl-cfg code { font-size: 11px; color: var(--text); min-width: 30px; }
