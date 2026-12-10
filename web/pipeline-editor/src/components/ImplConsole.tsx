@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo, waitState } from '../api/client';
 import { useRuntimeStats, EncoderBadge } from '../hooks/useRuntimeStats';
-import { PipelineDoc, getPath, setPath, Overrides, TemplateDef, detectOverrides } from '../types';
+import { PipelineDoc, getPath, setPath, deletePath, Overrides, TemplateDef, detectOverrides } from '../types';
 import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
 import { RULE_SCHEMA } from '../schema/ruleSchema';
 import {
@@ -340,6 +340,24 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
     });
   };
 
+  // 按类别覆盖检测置信度：直接写入 draft 的 detector_config.class_thresholds，
+  // 保存时随 draft 一起 build(replace)+start 生效。
+  const setClassThreshold = (nodeId: string, cls: string, val: number | undefined) => {
+    setEdit((e) => {
+      if (!e) return e;
+      const draft = clone(e.draft);
+      const node = draft.graph.nodes.find((n) => n.id === nodeId);
+      if (!node) return e;
+      const path = 'detector_config.class_thresholds';
+      const cur = { ...((getPath(node.params, path) as Record<string, number>) || {}) };
+      if (val === undefined || Number.isNaN(val)) delete cur[cls];
+      else cur[cls] = val;
+      if (Object.keys(cur).length) setPath(node.params, path, cur);
+      else deletePath(node.params, path);
+      return { ...e, draft };
+    });
+  };
+
 
   const shown = insts.filter((i) => {
     if (fStatus === 'running' && i.info.state !== 'running') return false;
@@ -364,6 +382,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   };
 
   const editCaps = edit ? collectModelCapabilities(edit.draft.graph.nodes) : null;
+  const editDetNodes = edit ? edit.draft.graph.nodes.filter((n) => n.type === 'detection_infer') : [];
   const allRuleTypes = edit ? Array.from(new Set(edit.allRuleTypes)) : [];
   const ruleGroups = edit
     ? ALERT_CATEGORIES
@@ -715,6 +734,40 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                     </div>
                   )}
                   <div className="impl-hint">未绑定对应模型的告警项不可开启；确认时长留空=规则默认（动作类 500/跌倒 300/其它 1000ms）；关系分阈值越高越严格。区域/类别等由模板锁定，如需增改请回研发模式。</div>
+                </div>
+              )}
+
+              {editDetNodes.length > 0 && (
+                <div className="impl-field"><label>检测置信度（按类别）</label>
+                  {editDetNodes.map((n) => {
+                    const conf = Number(getPath(n.params, 'detector_config.conf_threshold') ?? 0.25);
+                    const names = (getPath(n.params, 'detector_config.model_class_names') as string[] | undefined) || [];
+                    const th = (getPath(n.params, 'detector_config.class_thresholds') as Record<string, number> | undefined) || {};
+                    // 已配置但不在 model_class_names 里的键也展示出来，便于清理
+                    const rows = Array.from(new Set([...names, ...Object.keys(th)]));
+                    return (
+                      <div className="impl-rule-group" key={n.id}>
+                        <div className="impl-rule-group-head">
+                          <span>{n.id}</span>
+                          <span className="impl-rule-group-sub">全局 {conf}</span>
+                        </div>
+                        {rows.length === 0 && (
+                          <div className="impl-hint">该检测节点未配置类别名（model_class_names），无法按类别设置。</div>
+                        )}
+                        {rows.map((cls) => (
+                          <label className="impl-cfg" key={cls}>
+                            <span>{cls}</span>
+                            <input type="number" min={0} max={1} step={0.05}
+                              placeholder={`全局 ${conf}`}
+                              value={th[cls] === undefined ? '' : String(th[cls])}
+                              onChange={(e) => setClassThreshold(n.id, cls, e.target.value === '' ? undefined : Number(e.target.value))} />
+                            <span className="impl-unit">留空=全局</span>
+                          </label>
+                        ))}
+                      </div>
+                    );
+                  })}
+                  <div className="impl-hint">按类别覆盖检测置信度，保存并重建后生效；未填写的类别使用全局阈值。</div>
                 </div>
               )}
 
