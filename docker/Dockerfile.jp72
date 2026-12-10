@@ -62,6 +62,8 @@ RUN printf 'Package: libopencv*\nPin: origin "ports.ubuntu.com"\nPin-Priority: 1
         > /etc/apt/preferences.d/jetson-pin \
     && mkdir -p /opt/nvidia/l4t-packages \
     && touch /opt/nvidia/l4t-packages/.nv-l4t-disable-boot-fw-update-in-preinstall \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential cmake pkg-config git curl unzip \
         ${CUDA_PKG} \
@@ -210,10 +212,12 @@ COPY scripts/ /opt/ai_stream/scripts/
 
 RUN set -eux; \
     for f in \
-        /opt/ai_stream/models/yoloe/yoloe_v8s_child_wall_gate.engine \
-        /opt/ai_stream/models/sevncevision/20260921_sevnce_9_cls_nms_trans_640.engine \
-        /opt/ai_stream/models/relateanything/relateanything.engine \
-        /opt/ai_stream/models/action_recognition/action_recognition.rebuild.engine; do \
+        /opt/ai_stream/models/yolo_detect/20260921_sevnce_9_cls_nms_trans_640.engine \
+        /opt/ai_stream/models/yolo_detect/yoloe_v8s_child_wall_gate.engine \
+        /opt/ai_stream/models/yolo_detect/scene_nms.engine \
+        /opt/ai_stream/models/yolo_pose/yolov8n_pose.trans.engine \
+        /opt/ai_stream/models/relation/relateanything.engine \
+        /opt/ai_stream/models/action/action_recognition.rebuild.engine; do \
         test -f "$f" && test "$(stat -c%s "$f")" -gt 1000000 || \
             { echo "bad engine (LFS pointer?): $f"; exit 1; }; \
     done; \

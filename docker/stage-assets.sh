@@ -9,8 +9,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ASSETS="$REPO_ROOT/docker/assets"
 MEDIAMTX_VER="${MEDIAMTX_VER:-1.1.0}"
 
-mkdir -p "$ASSETS/models/yoloe" "$ASSETS/models/sevncevision" \
-         "$ASSETS/models/relateanything" "$ASSETS/models/action_recognition"
+mkdir -p "$ASSETS/models/yolo_detect" "$ASSETS/models/yolo_pose" \
+         "$ASSETS/models/relation" "$ASSETS/models/action"
 
 stage() {
     local src="$1" dst="$2"
@@ -29,28 +29,40 @@ stage() {
     echo "  $dst ($size bytes)"
 }
 
-echo "==> 暂存模型"
-stage "$REPO_ROOT/models/yoloe/yoloe_v8s_child_wall_gate.engine" \
-      "$ASSETS/models/yoloe/yoloe_v8s_child_wall_gate.engine"
+echo "==> 暂存模型（main 新目录）"
+# 目标目录与 main 的模型管理约定一致：yolo_detect / yolo_pose / action / relation。
+# 源文件仍可来自历史目录，但镜像内只保留新目录。
 stage "$REPO_ROOT/models/sevncevision/20260921_sevnce_9_cls_nms_trans_640.engine" \
-      "$ASSETS/models/sevncevision/20260921_sevnce_9_cls_nms_trans_640.engine"
+      "$ASSETS/models/yolo_detect/20260921_sevnce_9_cls_nms_trans_640.engine"
+stage "$REPO_ROOT/models/yoloe/yoloe_v8s_child_wall_gate.engine" \
+      "$ASSETS/models/yolo_detect/yoloe_v8s_child_wall_gate.engine"
 stage "$REPO_ROOT/models/sevncevision/scene_nms.engine" \
-      "$ASSETS/models/sevncevision/scene_nms.engine"
-stage "$REPO_ROOT/models/relateanything/relateanything.engine" \
-      "$ASSETS/models/relateanything/relateanything.engine"
-stage "$REPO_ROOT/models/action_recognition/action_recognition.rebuild.engine" \
-      "$ASSETS/models/action_recognition/action_recognition.rebuild.engine"
+      "$ASSETS/models/yolo_detect/scene_nms.engine"
+stage "$REPO_ROOT/models/yolo_detect/20260509_sevnce_14_cls_nms.engine" \
+      "$ASSETS/models/yolo_detect/20260509_sevnce_14_cls_nms.engine"
+stage "$REPO_ROOT/models/yolo_detect/20260624_sevnce_18cls_nms_640.engine" \
+      "$ASSETS/models/yolo_detect/20260624_sevnce_18cls_nms_640.engine"
 
-stage "$REPO_ROOT/models/relateanything/predicate_bank.json" \
-      "$ASSETS/models/relateanything/predicate_bank.json"
-stage "$REPO_ROOT/models/relateanything/relateanything.json" \
-      "$ASSETS/models/relateanything/relateanything.json" 2>/dev/null || true
-stage "$REPO_ROOT/models/relateanything/calibration.json" \
-      "$ASSETS/models/relateanything/calibration.json" 2>/dev/null || true
-stage "$REPO_ROOT/models/relateanything/thresholds.json" \
-      "$ASSETS/models/relateanything/thresholds.json" 2>/dev/null || true
-stage "$REPO_ROOT/models/yoloe/yoloe_v8s_child_wall_gate.names.json" \
-      "$ASSETS/models/yoloe/yoloe_v8s_child_wall_gate.names.json" 2>/dev/null || true
+stage "$REPO_ROOT/models/yolo_pose/yolov8n_pose.trans.engine" \
+      "$ASSETS/models/yolo_pose/yolov8n_pose.trans.engine"
+
+stage "$REPO_ROOT/models/relateanything/relateanything.engine" \
+      "$ASSETS/models/relation/relateanything.engine"
+stage "$REPO_ROOT/models/relation/predicate_bank.json" \
+      "$ASSETS/models/relation/predicate_bank.json"
+stage "$REPO_ROOT/models/relation/calibration.json" \
+      "$ASSETS/models/relation/calibration.json" 2>/dev/null || true
+stage "$REPO_ROOT/models/relation/thresholds.json" \
+      "$ASSETS/models/relation/thresholds.json" 2>/dev/null || true
+stage "$REPO_ROOT/models/relation/relateanything.json" \
+      "$ASSETS/models/relation/relateanything.json" 2>/dev/null || true
+
+stage "$REPO_ROOT/models/action_recognition/action_recognition.rebuild.engine" \
+      "$ASSETS/models/action/action_recognition.rebuild.engine"
+
+# 旧目录不再进入镜像；清掉之前构建遗留的暂存文件（只删 assets 内的硬链接/副本）
+rm -rf "$ASSETS/models/yoloe" "$ASSETS/models/sevncevision" \
+       "$ASSETS/models/relateanything" "$ASSETS/models/action_recognition"
 
 echo "==> 测试视频"
 if [ ! -f "$ASSETS/child_on_wall.mp4" ]; then

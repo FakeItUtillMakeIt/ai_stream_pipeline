@@ -61,6 +61,8 @@ RUN printf 'Package: libnvinfer*\nPin: version %s\nPin-Priority: 1001\n\nPackage
         > /etc/apt/preferences.d/opencv-ubuntu \
     && mkdir -p /opt/nvidia/l4t-packages \
     && touch /opt/nvidia/l4t-packages/.nv-l4t-disable-boot-fw-update-in-preinstall \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         tzdata python3 \
         cuda-cudart-13-2="${CUDA_RUNTIME_VERSION}" \

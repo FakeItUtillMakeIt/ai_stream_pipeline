@@ -1,7 +1,6 @@
 # docker — JetPack 7.2 镜像
 
-本目录提供基于 **JetPack 7.2（L4T r39.2 / Orin）** 的构建与运行镜像，源码对应
-`fix/jp72` 分支。
+本目录提供基于 **JetPack 7.2（L4T r39.2 / Orin）** 的构建与运行镜像，源码对应当前 `main` 分支。
 
 | 文件 | 说明 |
 |---|---|
@@ -63,11 +62,13 @@ CMAKE_ARGS="-DWITH_CUDA=ON -DWITH_TENSORRT=ON -DWITH_FTP=OFF -DWITH_VLM=OFF" \
 
 ```bash
 docker/build-jp72-runtime.sh
+# 指定新 tag（例如 main 适配版）：
+RUNTIME_IMAGE=ai_stream_pipeline:jp72-slim-v2 docker/build-jp72-runtime.sh
 # 或构建 dev 时一并产出：
 WITH_RUNTIME=1 docker/build-jp72.sh
 ```
 
-- 镜像：`ai_stream_pipeline:jp72-runtime`
+- 镜像：`ai_stream_pipeline:jp72-runtime`（或 `RUNTIME_IMAGE` 指定的 tag）
 - 包含：程序库、模型、前端 dist、mediamtx、Agent 服务（`agent/` + 构建期
   `agent-venv`，含 fastapi/uvicorn 等依赖）、运行库（CUDA Runtime/TensorRT/cuDNN/OpenCV/FFmpeg/GStreamer/L4T 插件）
 - 不含：编译器、CUDA Toolkit、TensorRT builder resources/静态库、源码 `/src`、node/npm
@@ -86,9 +87,15 @@ NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
 
 镜像内置：
 
-- 5 个引擎：`yoloe_v8s_child_wall_gate`、`20260921_sevnce_9_cls_nms_trans_640`、
-  `scene_nms`、`relateanything`、`action_recognition.rebuild`
-- relateanything 的 `predicate_bank.json` 等配置、`resources/ai.ttf`、`logo.png`
+- 模型统一放在 main 新目录：`models/{yolo_detect,yolo_pose,action,relation}/`
+  - `yolo_detect/`：`yoloe_v8s_child_wall_gate`、`20260921_sevnce_9_cls_nms_trans_640`、
+    `scene_nms`、`20260509_sevnce_14_cls_nms`、`20260624_sevnce_18cls_nms_640`
+  - `yolo_pose/`：`yolov8n_pose.trans.engine`
+  - `relation/`：`relateanything.engine`、`predicate_bank.json`、`calibration.json`、
+    `thresholds.json`、`relateanything.json`
+  - `action/`：`action_recognition.rebuild.engine`
+- 镜像不再保留 `yoloe/`、`sevncevision/`、`relateanything/`、`action_recognition/`
+  这些旧模型目录；`resources/ai.ttf`、`logo.png` 保留
 - `scripts/`、demo 管道配置、测试视频 `child_on_wall.mp4`
 - `mediamtx`（RTMP 1935 / HLS 8888；`http_server` 会在 8080 上把 `/live/*` 反向代理到它，
   浏览器只需访问 8080）
@@ -105,12 +112,7 @@ NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
 AI_STREAM_API_TOKEN=yanfa AI_STREAM_IMPL_TOKEN=shishi \
     NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
 
-# 或直接 docker run（不使用 run 脚本）
-docker run --rm --runtime nvidia --privileged -v /dev:/dev \
-    -v /opt/nvidia/l4t-gpu-libs/nvgpu:/opt/nvidia/l4t-gpu-libs/nvgpu:ro \
-    -v /usr/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:ro \
-    -v /sys/kernel/debug/nvmap:/run/nvmap:ro \
-    --net host --ipc host --pid host ai_stream_pipeline:jp72
+# 不使用 run-jp72.sh 的完整 docker run 命令见下一节「手动启动」。
 ```
 
 > 页面指标口径：
@@ -120,6 +122,112 @@ docker run --rm --runtime nvidia --privileged -v /dev:/dev \
 >   没有挂载 debugfs 时显示 `—`
 
 浏览器访问 `http://<IP>:8080/`。
+
+### 手动启动（不使用 docker/run-jp72.sh，以 slim-v2 为例）
+
+`slim-v2` 镜像可以直接用一条 `docker run` 启动，不依赖仓库里的脚本。
+它等价于 `NO_MOUNT=1 HW_CODEC=1`：使用镜像内置的程序、模型、前端和 demo 配置。
+
+```bash
+cd /home/nvidia/lj/ai_stream_pipeline
+mkdir -p agent_state
+
+# 先清掉同名容器（如果存在）
+docker rm -f ai_stream 2>/dev/null || true
+
+docker run -d --name ai_stream \
+  --runtime nvidia --privileged \
+  --net host --ipc host --pid host \
+  --user "$(id -u):$(id -g)" --group-add 44 --group-add 993 \
+  -v /dev:/dev \
+  -v /usr/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:ro \
+  -v /opt/nvidia/l4t-gpu-libs/nvgpu:/opt/nvidia/l4t-gpu-libs/nvgpu:ro \
+  -v /sys/kernel/debug/nvmap:/run/nvmap:ro \
+  -v "$PWD/agent_state:/opt/ai_stream/agent_state" \
+  -e HOME=/tmp \
+  -e LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/nvidia:/opt/ai_stream/lib:/usr/local/cuda/lib64:/opt/nvidia/l4t-gpu-libs/nvgpu:/usr/lib/aarch64-linux-gnu/tegra-egl \
+  -e AI_STREAM_API_TOKEN=yanfa \
+  -e AI_STREAM_IMPL_TOKEN=shishi \
+  -e AGENT_AUDIT_DIR=/opt/ai_stream/agent_state \
+  ai_stream_pipeline:jp72-slim-v2
+```
+
+说明：
+
+- `--runtime nvidia`、`/dev`、宿主 `/usr/lib/aarch64-linux-gnu` 和
+  `LD_LIBRARY_PATH` 里的 `tegra-egl` 是硬解/硬编/EGL 必需的，等价于
+  `run-jp72.sh` 的 `HW_CODEC=1`。
+- `--group-add 44/993` 对应 Jetson 的 `video`/`render` 组；其他系统用
+  `getent group video render` 查实际 GID。
+- `--pid host` 用于页面上的进程 CPU / NvMap GPU 内存统计。
+- 不挂载仓库：模型从镜像 `/opt/ai_stream/models/{yolo_detect,yolo_pose,action,relation}`
+  读取，demo 配置和测试视频也来自镜像。
+- 默认 CMD 是 `/usr/local/bin/start-ai-stream`，会依次启动 mediamtx、
+  （`AGENT_ENABLED=1` 时）Agent、`http_server`。
+
+启动后检查：
+
+```bash
+docker logs --tail 30 ai_stream
+
+# 前端（应返回 200）
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+
+# 模型列表（四个 category）
+for c in detect pose action relation; do
+  echo "== $c"
+  curl -s -H "Authorization: Bearer yanfa" \
+    "http://127.0.0.1:8080/api/v1/models?category=$c" \
+    | python3 -c "import sys,json;d=json.load(sys.stdin);print([f['name'] for f in d.get('files',[])])"
+done
+
+# Agent 未启用时预期 503；启用后应为 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/agent/health
+```
+
+启用 Agent 时，在上述 `docker run` 中追加：
+
+```bash
+  -e AGENT_ENABLED=1 \
+  -e AGENT_LLM_BASE_URL=https://your-llm/v1 \
+  -e AGENT_LLM_API_KEY=sk-xxx \
+  -e AGENT_LLM_MODEL=gpt-xxx \
+```
+
+只跑 demo（不启动 Web/API，内部会启动 mediamtx）：
+
+```bash
+docker run -d --rm --name ai_stream_demo \
+  --runtime nvidia --privileged \
+  --net host --ipc host --pid host \
+  --user "$(id -u):$(id -g)" --group-add 44 --group-add 993 \
+  -v /dev:/dev \
+  -v /usr/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:ro \
+  -v /opt/nvidia/l4t-gpu-libs/nvgpu:/opt/nvidia/l4t-gpu-libs/nvgpu:ro \
+  -v /sys/kernel/debug/nvmap:/run/nvmap:ro \
+  -e HOME=/tmp \
+  -e LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/nvidia:/opt/ai_stream/lib:/usr/local/cuda/lib64:/opt/nvidia/l4t-gpu-libs/nvgpu:/usr/lib/aarch64-linux-gnu/tegra-egl \
+  --entrypoint /usr/local/bin/run-demo \
+  ai_stream_pipeline:jp72-slim-v2
+```
+
+> 跑 `run-demo` 前先确保没有别的容器占用 1935/8888；它会自己拉起 mediamtx。
+
+开发时如要挂载仓库，追加：
+
+```bash
+  -v /home/nvidia/lj/ai_stream_pipeline:/home/nvidia/lj/ai_stream_pipeline \
+  -w /home/nvidia/lj/ai_stream_pipeline
+```
+
+此时模型/配置会优先使用仓库内容，而不是镜像内置资源。
+
+停止：
+
+```bash
+docker rm -f ai_stream          # Web 服务
+docker rm -f ai_stream_demo     # demo（如果启动了）
+```
 
 直接跑内置 demo 管道（同时拉起 mediamtx）：
 
@@ -161,9 +269,10 @@ MOUNT_DIR=/home/nvidia/lj HW_CODEC=1 docker/run-jp72.sh \
 
 ## 模型与配置
 
-- 镜像内置 5 个 demo 引擎（yoloe / sevncevision 检测 / scene_nms / relateanything /
-  action_recognition）及 relateanything 的 `predicate_bank.json` 等配置，
-  路径统一为 `/opt/ai_stream/models/...`。
+- 镜像内置 main 新目录模型（`yolo_detect`、`yolo_pose`、`action`、`relation`）
+  及 relation 的 `predicate_bank.json` 等配置，路径统一为
+  `/opt/ai_stream/models/<category>/...`；不再保留旧 `yoloe/`、`sevncevision/`、
+  `relateanything/`、`action_recognition/` 目录。
 - 测试视频：`/opt/ai_stream/assets/child_on_wall.mp4`。
 - demo 管道：`/opt/ai_stream/config/pipelines/child_intrusion_fighting_fusion.demo.json`
   （已把所有绝对路径改成 `/opt/ai_stream/...`，并关闭 VLM/上报以便离线运行）。

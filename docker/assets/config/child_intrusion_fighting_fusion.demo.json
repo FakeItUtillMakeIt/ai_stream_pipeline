@@ -137,7 +137,7 @@
               "wall",
               "gate"
             ],
-            "model_path": "/opt/ai_stream/models/yoloe/yoloe_v8s_child_wall_gate.engine",
+            "model_path": "/opt/ai_stream/models/yolo_detect/yoloe_v8s_child_wall_gate.engine",
             "nms_threshold": 0.4
           }
         },
@@ -169,7 +169,7 @@
               "safety_belt",
               "sleeping"
             ],
-            "model_path": "/opt/ai_stream/models/sevncevision/20260921_sevnce_9_cls_nms_trans_640.engine",
+            "model_path": "/opt/ai_stream/models/yolo_detect/20260921_sevnce_9_cls_nms_trans_640.engine",
             "nms_threshold": 0.45
           }
         },
@@ -224,8 +224,8 @@
           "img_size": 448,
           "max_boxes": 32,
           "max_relations": 256,
-          "model_path": "/opt/ai_stream/models/relateanything/relateanything.engine",
-          "predicate_bank": "/opt/ai_stream/models/relateanything/predicate_bank.json",
+          "model_path": "/opt/ai_stream/models/relation/relateanything.engine",
+          "predicate_bank": "/opt/ai_stream/models/relation/predicate_bank.json",
           "predicates": [
             "beside",
             "in front of",
@@ -276,7 +276,7 @@
           "frame_interval": 2,
           "input_height": 224,
           "input_width": 224,
-          "model_path": "/opt/ai_stream/models/action_recognition/action_recognition.rebuild.engine",
+          "model_path": "/opt/ai_stream/models/action/action_recognition.rebuild.engine",
           "num_frames": 16,
           "passthrough_input": false,
           "stride": 8,
