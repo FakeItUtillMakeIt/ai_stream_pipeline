@@ -93,7 +93,10 @@ bool TrtCore::loadEngine(const std::string& engine_path, const char* log_tag) {
     impl_->context = impl_->engine->createExecutionContext(
         nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED);
 #else
-    impl_->context = impl_->engine->createExecutionContext();
+    // TRT 8/9 没有 kUSER_MANAGED 策略：必须用 WithoutDeviceMemory 创建，
+    // 否则后续 setDeviceMemory 会在运行时失败：
+    // "Context not created with createExecutionContextWithoutDeviceMemory, cannot set buffer"
+    impl_->context = impl_->engine->createExecutionContextWithoutDeviceMemory();
 #endif
     if (!impl_->context) {
         LOG_ERROR_FMT("[{}] createExecutionContext failed", log_tag);
