@@ -47,6 +47,32 @@ bool avccToAnnexB(const uint8_t* d, int n, std::vector<uint8_t>& out) {
     return i == n && !out.empty();
 }
 
+// hvcC (HEVCDecoderConfigurationRecord) → Annex-B 的 VPS/SPS/PPS。
+// MP4 封装通常把参数集只放在 hvcC 里，码流样本本身不含 VPS/SPS/PPS；
+// 若不转换并前置，h265parse/nvv4l2decoder 拿不到参数集，会一直解不出帧。
+std::vector<uint8_t> hvcCToAnnexB(const std::vector<uint8_t>& ex) {
+    std::vector<uint8_t> out;
+    // configurationVersion(1) + 22 字节固定字段 + numOfArrays(1)
+    if (ex.size() < 23 || ex[0] != 1) return out;
+    const int num_arrays = ex[22];
+    size_t p = 23;
+    for (int k = 0; k < num_arrays; ++k) {
+        if (p + 3 > ex.size()) return {};
+        const int num_nalus = (ex[p + 1] << 8) | ex[p + 2];
+        p += 3;
+        for (int n = 0; n < num_nalus; ++n) {
+            if (p + 2 > ex.size()) return {};
+            const int len = (ex[p] << 8) | ex[p + 1];
+            p += 2;
+            if (len <= 0 || p + static_cast<size_t>(len) > ex.size()) return {};
+            out.insert(out.end(), {0, 0, 0, 1});
+            out.insert(out.end(), ex.begin() + p, ex.begin() + p + len);
+            p += len;
+        }
+    }
+    return out;
+}
+
 // avcC (AVCDecoderConfigurationRecord) → Annex-B 的 SPS/PPS
 std::vector<uint8_t> avcCToAnnexB(const std::vector<uint8_t>& ex) {
     std::vector<uint8_t> out;
@@ -72,6 +98,14 @@ std::vector<uint8_t> avcCToAnnexB(const std::vector<uint8_t>& ex) {
         p += len;
     }
     return out;
+}
+
+// 统一把封装层 extradata 转成 Annex-B 参数集：
+// 已是 Annex-B（如 RTSP sprop）直接使用，MP4/FLV 的 avcC/hvcC 先转换。
+std::vector<uint8_t> decoderConfigToAnnexB(const std::vector<uint8_t>& ex, bool is_h264) {
+    if (ex.empty()) return {};
+    if (hasAnnexBStartCode(ex.data(), static_cast<int>(ex.size()))) return ex;
+    return is_h264 ? avcCToAnnexB(ex) : hvcCToAnnexB(ex);
 }
 } // namespace
 
@@ -169,9 +203,9 @@ bool GstV4l2VideoDecoder::pushPacket(const uint8_t* data, int size) {
 
     std::vector<uint8_t> tmp;
     if (hasAnnexBStartCode(data, size)) {
-        // 已是 Annex-B：首包前补 SPS/PPS（avcC 需转成 Annex-B）
+        // 已是 Annex-B：首包前补 VPS/SPS/PPS（avcC/hvcC 需转成 Annex-B）
         if (!fed_extradata_ && !extradata_.empty()) {
-            auto ex = is_h264_ ? avcCToAnnexB(extradata_) : std::vector<uint8_t>{};
+            auto ex = decoderConfigToAnnexB(extradata_, is_h264_);
             if (!ex.empty()) {
                 tmp.assign(ex.begin(), ex.end());
             }
@@ -190,7 +224,7 @@ bool GstV4l2VideoDecoder::pushPacket(const uint8_t* data, int size) {
             converted.assign(data, data + size);
         }
         if (!fed_extradata_ && !extradata_.empty()) {
-            auto ex = is_h264_ ? avcCToAnnexB(extradata_) : std::vector<uint8_t>{};
+            auto ex = decoderConfigToAnnexB(extradata_, is_h264_);
             if (!ex.empty()) {
                 converted.insert(converted.begin(), ex.begin(), ex.end());
             }
