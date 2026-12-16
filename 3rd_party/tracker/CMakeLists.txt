@@ -16,6 +16,9 @@ file(GLOB OCSORT_HEADERS CONFIGURE_DEPENDS
 
 add_library(ocsort SHARED ${OCSORT_SOURCES} ${OCSORT_HEADERS})
 
+# Eigen 模板会实例化全局静态对象，aarch64 上非 PIC 目标无法链接进共享库
+set_target_properties(ocsort PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 target_include_directories(ocsort
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/OCSort
@@ -64,6 +67,7 @@ target_compile_features(bytetrack PRIVATE cxx_std_17)
 
 # 设置动态库属性
 set_target_properties(bytetrack PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
     VERSION 1.0.0
     SOVERSION 1
 )

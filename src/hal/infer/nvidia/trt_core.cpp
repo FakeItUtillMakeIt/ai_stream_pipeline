@@ -8,6 +8,15 @@
 #include <fstream>
 #include <unordered_map>
 
+// TensorRT 版本能力宏：
+// - setDeviceMemoryV2 自 10.1 起提供（更早版本只有 setDeviceMemory）
+// - updateDeviceMemorySizeForShapes 自 10.0 起提供
+#if NV_TENSORRT_MAJOR > 10 || (NV_TENSORRT_MAJOR == 10 && NV_TENSORRT_MINOR >= 1)
+#define AI_TRT_HAS_SET_DEVICE_MEMORY_V2 1
+#else
+#define AI_TRT_HAS_SET_DEVICE_MEMORY_V2 0
+#endif
+
 namespace ai_stream {
 namespace hal {
 
@@ -106,7 +115,11 @@ bool TrtCore::loadEngine(const std::string& engine_path, const char* log_tag) {
             return false;
         }
         impl_->workspace_size = ws_size;
+#if AI_TRT_HAS_SET_DEVICE_MEMORY_V2
         impl_->context->setDeviceMemoryV2(impl_->workspace, static_cast<int64_t>(ws_size));
+#else
+        impl_->context->setDeviceMemory(impl_->workspace);
+#endif
         LOG_INFO_FMT("[{}] Workspace allocated: {}KB (user-managed)", log_tag, ws_size / 1024);
     }
 
@@ -194,8 +207,12 @@ bool TrtCore::enqueue() {
     // （CUDA Graph 路径可能用更大的临时 workspace 替换过绑定，回退普通
     //   enqueue 时必须恢复，否则可能指向已释放的内存。）
     if (impl_->workspace) {
+#if AI_TRT_HAS_SET_DEVICE_MEMORY_V2
         impl_->context->setDeviceMemoryV2(impl_->workspace,
                                           static_cast<int64_t>(impl_->workspace_size));
+#else
+        impl_->context->setDeviceMemory(impl_->workspace);
+#endif
     }
     return impl_->context->enqueueV3(static_cast<cudaStream_t>(impl_->stream));
 }
@@ -216,7 +233,12 @@ size_t TrtCore::getDeviceMemorySize() const {
 
 size_t TrtCore::updateDeviceMemorySizeForShapes() {
     if (!impl_->context) return 0;
+#if NV_TENSORRT_MAJOR >= 10
     return impl_->context->updateDeviceMemorySizeForShapes();
+#else
+    // TensorRT 8.x/9.x 没有按 shape 更新的 API：回退到 engine 的最大 workspace
+    return getDeviceMemorySize();
+#endif
 }
 
 bool TrtCore::setDeviceMemory(void* ptr) {
@@ -227,7 +249,12 @@ bool TrtCore::setDeviceMemory(void* ptr) {
 
 bool TrtCore::setDeviceMemoryV2(void* ptr, int64_t size) {
     if (!impl_->context) return false;
+#if AI_TRT_HAS_SET_DEVICE_MEMORY_V2
     impl_->context->setDeviceMemoryV2(ptr, size);
+#else
+    (void)size;
+    impl_->context->setDeviceMemory(ptr);
+#endif
     return true;
 }
 

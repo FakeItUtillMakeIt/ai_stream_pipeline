@@ -112,6 +112,18 @@ if(WITH_CUDA)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
     set(CMAKE_CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+
+    # 旧版 nvcc（如 CUDA 11.x）不认识 -pthread 等宿主编译器参数
+    # （spdlog 的 Threads::Threads 会经链接接口传播到 CUDA 编译命令行）。
+    # nvcc 支持该选项时，把未知参数转发给宿主编译器而不是直接报错。
+    execute_process(
+        COMMAND ${CMAKE_CUDA_COMPILER} --help
+        OUTPUT_VARIABLE _nvcc_help_output
+        ERROR_VARIABLE _nvcc_help_output)
+    if(_nvcc_help_output MATCHES "forward-unknown-to-host-compiler")
+        string(APPEND CMAKE_CUDA_FLAGS " --forward-unknown-to-host-compiler")
+    endif()
+    unset(_nvcc_help_output)
 endif()
 
 # 导出 compile_commands.json（用于 IDE 和 clang-tidy）
@@ -270,12 +282,22 @@ if(WITH_FTP)
         # 仅本子工程内静态构建 + 位置无关（静态库要链接进共享的 ai_stream_nodes，
         # 必须 -fPIC），不污染全局 BUILD_SHARED_LIBS
         set(_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
-        set(_saved_position_independent "${CMAKE_POSITION_INDEPENDENT_CODE}")
+        set(_had_position_independent FALSE)
+        if(DEFINED CMAKE_POSITION_INDEPENDENT_CODE)
+            set(_had_position_independent TRUE)
+            set(_saved_position_independent "${CMAKE_POSITION_INDEPENDENT_CODE}")
+        endif()
         set(BUILD_SHARED_LIBS OFF)
         set(CMAKE_POSITION_INDEPENDENT_CODE ON)
         FetchContent_MakeAvailable(curl)
         set(BUILD_SHARED_LIBS "${_saved_build_shared_libs}")
-        set(CMAKE_POSITION_INDEPENDENT_CODE "${_saved_position_independent}")
+        # 必须恢复为“未定义”而不是空字符串：CMAKE_POSITION_INDEPENDENT_CODE
+        # 一旦被定义为空值，后续 SHARED 目标将不再默认加 -fPIC
+        if(_had_position_independent)
+            set(CMAKE_POSITION_INDEPENDENT_CODE "${_saved_position_independent}")
+        else()
+            unset(CMAKE_POSITION_INDEPENDENT_CODE)
+        endif()
         # curl 的 CMake 自带 CURL::libcurl 别名（普通目标，PRIVATE 链接无需导出）
         if(NOT TARGET CURL::libcurl)
             add_library(CURL::libcurl ALIAS libcurl)
