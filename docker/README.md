@@ -95,6 +95,142 @@ docker/run-jp5.sh /opt/ai_stream/bin/http_server 0.0.0.0 8080
 > **slim 镜像不能在容器内编译，也不能用 trtexec 生成 engine**；这些操作请用
 > `ai_stream_pipeline:jp5`（dev 镜像）。
 
+### 手动启动（不使用 docker/run-jp5.sh，以 slim 运行为例）
+
+JP5 的手动启动流程与 JP72 基本一致，但 GPU/编解码参数有三处关键区别：
+必须设置 `NVIDIA_VISIBLE_DEVICES=all`；只挂载宿主的 `tegra`/`tegra-egl`
+两个目录（整目录挂载 `/usr/lib/aarch64-linux-gnu` 会用宿主 OpenCV 4.5 覆盖
+镜像内 4.2）；JP5 没有 `/opt/nvidia/l4t-gpu-libs/nvgpu`。
+
+下面的命令等价于 `NO_MOUNT=1 HW_CODEC=1 docker/run-jp5.sh`，使用镜像内置的
+程序、模型、前端和 demo 配置：
+
+```bash
+cd /home/mic-710ailx/ai_stream_pipeline
+mkdir -p agent_state
+
+# 先清掉同名容器（如果存在）
+docker rm -f ai_stream 2>/dev/null || true
+
+VIDEO_GID="$(getent group video | cut -d: -f3)"
+RENDER_GID="$(getent group render | cut -d: -f3)"
+
+docker run -d --name ai_stream \
+  --runtime nvidia --privileged \
+  --net host --ipc host --pid host \
+  --user "$(id -u):$(id -g)" \
+  --group-add "${VIDEO_GID:-44}" --group-add "${RENDER_GID:-103}" \
+  -v /dev:/dev \
+  -v /usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra:ro \
+  -v /usr/lib/aarch64-linux-gnu/tegra-egl:/usr/lib/aarch64-linux-gnu/tegra-egl:ro \
+  -v /sys/kernel/debug/nvmap:/run/nvmap:ro \
+  -v "$PWD/agent_state:/opt/ai_stream/agent_state" \
+  -e HOME=/tmp \
+  -e NVIDIA_VISIBLE_DEVICES=all \
+  -e NVIDIA_DRIVER_CAPABILITIES=all \
+  -e LD_LIBRARY_PATH=/opt/ai_stream/lib:/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra-egl \
+  -e AI_STREAM_API_TOKEN=yanfa \
+  -e AI_STREAM_IMPL_TOKEN=shishi \
+  -e AGENT_AUDIT_DIR=/opt/ai_stream/agent_state \
+  ai_stream_pipeline:jp5-runtime
+```
+
+说明：
+
+- `--runtime nvidia`、`NVIDIA_VISIBLE_DEVICES=all`、`/dev` 和宿主
+  `tegra`/`tegra-egl` 库是硬解/硬编/EGL 必需的，等价于 `run-jp5.sh` 的
+  `HW_CODEC=1`；`NVIDIA_DRIVER_CAPABILITIES=all` 让 runtime 挂载完整
+  CUDA/视频能力。
+- **不要**像 JP72 那样挂载整个 `/usr/lib/aarch64-linux-gnu:ro`，否则宿主
+  OpenCV 4.5.4 会覆盖镜像内 4.2 的 `libopencv_*.so`，程序无法启动。
+- 组 GID 用 `getent group video render` 查本机实际值（本机 Xavier NX 为
+  video=44、render=103；JP72 的 render 是 993，不要照抄）。
+- `--pid host` 用于页面上的进程 CPU / NvMap GPU 内存统计；`nvmap` 只读挂载
+  用于显示 GPU 专用内存。
+- 不挂载仓库：模型从镜像 `/opt/ai_stream/models/{yolo_detect,yolo_pose,action,relation}`
+  读取，demo 配置和测试视频也来自镜像。
+- 默认 CMD 是 `/usr/local/bin/start-ai-stream`，会依次启动 mediamtx、
+  （`AGENT_ENABLED=1` 时）Agent、`http_server`。
+
+启动后检查：
+
+```bash
+docker logs --tail 30 ai_stream
+
+# 前端（应返回 200）
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+
+# 健康检查
+curl -s http://127.0.0.1:8080/health
+
+# 模型列表（可用分类）
+for c in detect pose action relation; do
+  echo "== $c"
+  curl -s -H "Authorization: Bearer yanfa" \
+    "http://127.0.0.1:8080/api/v1/models?category=$c" \
+    | python3 -c "import sys,json;d=json.load(sys.stdin);print([f['name'] for f in d.get('files',[])])"
+done
+
+# Agent 未启用时预期 503；启用后应为 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/agent/health
+```
+
+启用 Agent 时，在上述 `docker run` 中追加：
+
+```bash
+  -e AGENT_ENABLED=1 \
+  -e AGENT_LLM_BASE_URL=https://your-llm/v1 \
+  -e AGENT_LLM_API_KEY=sk-xxx \
+  -e AGENT_LLM_MODEL=gpt-xxx \
+```
+
+只跑 demo（不启动 Web/API，内部会拉起 mediamtx）：
+
+```bash
+VIDEO_GID="$(getent group video | cut -d: -f3)"
+RENDER_GID="$(getent group render | cut -d: -f3)"
+docker run -d --rm --name ai_stream_demo \
+  --runtime nvidia --privileged \
+  --net host --ipc host --pid host \
+  --user "$(id -u):$(id -g)" \
+  --group-add "${VIDEO_GID:-44}" --group-add "${RENDER_GID:-103}" \
+  -v /dev:/dev \
+  -v /usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra:ro \
+  -v /usr/lib/aarch64-linux-gnu/tegra-egl:/usr/lib/aarch64-linux-gnu/tegra-egl:ro \
+  -v /sys/kernel/debug/nvmap:/run/nvmap:ro \
+  -e HOME=/tmp \
+  -e NVIDIA_VISIBLE_DEVICES=all \
+  -e NVIDIA_DRIVER_CAPABILITIES=all \
+  -e LD_LIBRARY_PATH=/opt/ai_stream/lib:/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra-egl \
+  --entrypoint /usr/local/bin/run-demo \
+  ai_stream_pipeline:jp5-runtime
+```
+
+> 跑 `run-demo` 前先确保没有别的容器占用 1935/8888；它会自己拉起 mediamtx。
+
+开发时如要挂载仓库，使用 dev 镜像并追加：
+
+```bash
+  -v /home/mic-710ailx/ai_stream_pipeline:/home/mic-710ailx/ai_stream_pipeline \
+  -w /home/mic-710ailx/ai_stream_pipeline
+```
+
+并把镜像名换成 `ai_stream_pipeline:jp5`；可在容器内执行 `build-ai-stream`
+增量编译（同样需要 `--privileged`/`/dev` 等硬解参数时加上即可）。
+
+停止：
+
+```bash
+docker rm -f ai_stream          # Web 服务
+docker rm -f ai_stream_demo     # demo（如果启动了）
+```
+
+直接跑内置 demo 管道（同时拉起 mediamtx）：
+
+```bash
+IMAGE=ai_stream_pipeline:jp5-runtime NO_MOUNT=1 HW_CODEC=1 docker/run-jp5.sh /usr/local/bin/run-demo
+```
+
 ## JetPack 7.2（L4T r39.2 / Orin）
 
 以下为原有的 JP72 构建/运行说明。
