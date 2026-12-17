@@ -5,10 +5,10 @@
 # TensorRT 静态库/builder resources、源码 /src、node_modules。
 #
 # 构建顺序：
-#   docker/build-jp72.sh            # 先构建完整 dev 镜像
-#   docker/build-jp72-runtime.sh    # 基于 dev 镜像产出 slim 运行镜像
+#   docker/jp72/build.sh            # 先构建完整 dev 镜像
+#   docker/jp72/build-runtime.sh    # 基于 dev 镜像产出 slim 运行镜像
 #
-# 或：WITH_RUNTIME=1 docker/build-jp72.sh
+# 或：WITH_RUNTIME=1 docker/jp72/build.sh
 #
 # 注意：slim 镜像不能在容器内编译，也不能用 trtexec 生成 engine；
 # 需要编译/转模型请使用 ai_stream_pipeline:jp72（dev 镜像）。

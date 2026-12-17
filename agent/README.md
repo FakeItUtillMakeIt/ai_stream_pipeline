@@ -244,7 +244,7 @@ with TestClient(app) as client:
 生产容器冒烟（不访问真实 LLM，使用不可达的 dummy base URL 验证 health/代理/审计）：
 
 ```bash
-SKIP_BUILD=1 docker/agent-smoke.sh
+SKIP_BUILD=1 docker/jp72/agent-smoke.sh
 ```
 
 ## 故障排查

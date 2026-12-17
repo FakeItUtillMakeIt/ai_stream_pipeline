@@ -129,7 +129,7 @@ private:
 int processRssMb();
 
 /** 当前进程 GPU 专用内存（NvMap，MB）；不可读返回 -1。
- *  数据源：/run/nvmap/iovmm/clients（run-jp72.sh 会把
+ *  数据源：/run/nvmap/iovmm/clients（docker/jp72/run.sh 会把
  *  /sys/kernel/debug/nvmap 只读挂载到 /run/nvmap）。 */
 int processGpuMemoryMb();
 

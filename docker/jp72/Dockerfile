@@ -1,8 +1,8 @@
 # ==============================================================================
 # ai_stream_pipeline — JetPack 7.2 (L4T r39.2 / Orin) 开发 + 运行镜像
 #
-# 构建（在仓库根目录执行，或使用 docker/build-jp72.sh）：
-#   docker build -f docker/Dockerfile.jp72 -t ai_stream_pipeline:jp72 .
+# 构建（在仓库根目录执行，或使用 docker/jp72/build.sh）：
+#   docker build -f docker/jp72/Dockerfile -t ai_stream_pipeline:jp72 .
 #
 # 说明：
 #   - 基础镜像 ubuntu:24.04，NVIDIA 组件来自 Jetson 官方 apt 源 r39.2；
@@ -14,7 +14,7 @@
 #     镜像内含 nvv4l2decoder / nvvidconv / nvv4l2h264enc。
 #     安装前创建 /opt/nvidia/l4t-packages/.nv-l4t-disable-boot-fw-update-in-preinstall，
 #     跳过 nvidia-l4t-core 对 /proc/device-tree 的检查（docker build 环境没有该节点）。
-#     运行容器时需映射 /dev/v4l2-nvdec、/dev/v4l2-nvenc、/dev/nvmap（run-jp72.sh 已处理）。
+#     运行容器时需映射 /dev/v4l2-nvdec、/dev/v4l2-nvenc、/dev/nvmap（docker/jp72/run.sh 已处理）。
 # ==============================================================================
 # 可用 --build-arg BASE_IMAGE=nvcr.io/nvidia/l4t-jetpack:r39.2.0 换成自带
 # L4T GStreamer/multimedia 的基础镜像（需能访问 nvcr.io）。
@@ -170,7 +170,7 @@ RUN chmod +x /usr/local/bin/build-ai-stream
 # 5. Web 流水线编辑器开发依赖（vite dev 需要 Node/npm）
 #
 # Ubuntu 24.04 自带 Node 18.19 + npm 9.2，满足 Vite 5（^18 || >=20）。
-# node_modules 不打进镜像：run-jp72.sh 会把仓库挂载到相同路径，
+# node_modules 不打进镜像：docker/jp72/run.sh 会把仓库挂载到相同路径，
 # 直接复用宿主 web/pipeline-editor/node_modules；缺失时在容器内 npm install。
 # ---------------------------------------------------------------------------
 RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm \

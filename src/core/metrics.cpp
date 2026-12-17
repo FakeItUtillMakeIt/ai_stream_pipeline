@@ -195,7 +195,7 @@ int processRssMb() {
 
 int processGpuMemoryMb() {
 #ifdef __linux__
-    // NvMap（GPU 专用/共享内存）按进程统计；由 run-jp72.sh 把
+    // NvMap（GPU 专用/共享内存）按进程统计；由 docker/jp72/run.sh 把
     // /sys/kernel/debug/nvmap 只读挂到 /run/nvmap。
     const char* env = std::getenv("AI_STREAM_NVMAP_CLIENTS");
     const std::string path = (env && *env) ? env : "/run/nvmap/iovmm/clients";

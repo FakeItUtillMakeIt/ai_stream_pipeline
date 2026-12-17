@@ -1,9 +1,9 @@
 # ==============================================================================
 # ai_stream_pipeline — JetPack 5.1.3 (L4T r35.5 / Xavier NX) 开发 + 运行镜像
 #
-# 构建（在仓库根目录执行，或使用 docker/build-jp5.sh）：
-#   docker/build-jp5.sh
-#   IMAGE=my/ai_stream:jp5 JOBS=8 docker/build-jp5.sh
+# 构建（在仓库根目录执行，或使用 docker/jp5/build.sh）：
+#   docker/jp5/build.sh
+#   IMAGE=my/ai_stream:jp5 JOBS=8 docker/jp5/build.sh
 #
 # 说明：
 #   - 基础镜像 ubuntu:20.04（focal），NVIDIA 组件来自 Jetson 官方 apt 源
@@ -20,7 +20,7 @@
 #
 # 运行容器时必须让 NVIDIA runtime 挂载宿主机的 Jetson 库和设备：
 #   NVIDIA_VISIBLE_DEVICES=all
-# 镜像已设置该 ENV；docker/run-jp5.sh 也会显式传入。
+# 镜像已设置该 ENV；docker/jp5/run.sh 也会显式传入。
 # ==============================================================================
 ARG BASE_IMAGE=ubuntu:20.04
 FROM ${BASE_IMAGE}

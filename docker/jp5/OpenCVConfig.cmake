@@ -7,7 +7,7 @@
 # modules used by ai_stream_pipeline makes find_package(OpenCV) fail while it
 # checks for files that are not installed.
 #
-# This config imports just the modules installed in docker/Dockerfile.jp5:
+# This config imports just the modules installed in docker/jp5/Dockerfile:
 #   core imgproc imgcodecs videoio dnn (+ optional freetype)
 # It exposes the imported targets the project links against and preserves the
 # upstream inter-module link dependencies (e.g. videoio -> imgcodecs), plus

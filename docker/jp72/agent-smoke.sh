@@ -5,8 +5,8 @@
 # 本脚本不访问真实 LLM：dummy base URL 故意不可达，/agent/health 仍应返回 200。
 #
 # 用法：
-#   docker/agent-smoke.sh                 # 构建 dev + runtime 镜像后执行冒烟
-#   SKIP_BUILD=1 docker/agent-smoke.sh    # 复用已有镜像
+#   docker/jp72/agent-smoke.sh                 # 构建 dev + runtime 镜像后执行冒烟
+#   SKIP_BUILD=1 docker/jp72/agent-smoke.sh    # 复用已有镜像
 #
 # 检查项：
 #   1. runtime 镜像内 agent/、agent-venv/、agent_state/ 与 venv 依赖可用；
@@ -15,7 +15,7 @@
 #   4. audit 写入 bind mount 的 agent_state，容器重启后仍在。
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEV_IMAGE="${DEV_IMAGE:-ai_stream_pipeline:jp72}"
 RUNTIME_IMAGE="${RUNTIME_IMAGE:-ai_stream_pipeline:jp72-runtime}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
@@ -78,11 +78,11 @@ for port in 8080 8090; do
 done
 
 if [ "$SKIP_BUILD" != "1" ]; then
-    "$ROOT/docker/build-jp72.sh"
-    "$ROOT/docker/build-jp72-runtime.sh"
+    "$ROOT/docker/jp72/build.sh"
+    "$ROOT/docker/jp72/build-runtime.sh"
 fi
 docker image inspect "$RUNTIME_IMAGE" >/dev/null 2>&1 \
-    || fail "缺少运行镜像 $RUNTIME_IMAGE（先执行 docker/build-jp72.sh 与 build-jp72-runtime.sh）"
+    || fail "缺少运行镜像 $RUNTIME_IMAGE（先执行 docker/jp72/build.sh 与 build-runtime.sh）"
 
 GPU_ARGS=()
 if docker info -f '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"'; then

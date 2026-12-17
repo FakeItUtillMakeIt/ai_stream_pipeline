@@ -216,8 +216,8 @@ curl -s -H 'Authorization: Bearer yanfa' http://127.0.0.1:8080/api/v1/whoami
 镜像里 C++ 和 Agent 同容器，`start-ai-stream.sh` 会启动 mediamtx、Agent（8090）和 C++（8080）；`AI_STREAM_AGENT_URL` 由镜像/启动脚本指向 `127.0.0.1:8090`。
 
 ```bash
-docker/build-jp72.sh
-WITH_RUNTIME=1 docker/build-jp72.sh
+docker/jp72/build.sh
+WITH_RUNTIME=1 docker/jp72/build.sh
 
 IMAGE=ai_stream_pipeline:jp72-runtime \
 AI_STREAM_API_TOKEN=yanfa \
@@ -226,12 +226,12 @@ AGENT_LLM_BASE_URL=https://www.juapi.net/v1 \
 AGENT_LLM_API_KEY='<你的 key>' \
 AGENT_LLM_MODEL=gpt-6-sol \
 AGENT_AUDIT_DIR=/opt/ai_stream/agent_state \
-NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
+NO_MOUNT=1 HW_CODEC=1 docker/jp72/run.sh
 ```
 
 - `agent_state` 需要持久卷/挂载，审计才能跨容器重启保留；
-- 不要把 key 写进镜像；`run-jp72.sh` 从环境变量透传；
-- 首次在 JP72 上构建后跑 `docker/agent-smoke.sh` 验证 8080/8090/健康/审计持久化。
+- 不要把 key 写进镜像；`docker/jp72/run.sh` 从环境变量透传；
+- 首次在 JP72 上构建后跑 `docker/jp72/agent-smoke.sh` 验证 8080/8090/健康/审计持久化。
 
 ## 8. 常见问题
 

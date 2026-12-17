@@ -2,23 +2,42 @@
 
 本目录提供两套构建与运行镜像，源码对应当前 `main` 分支：
 
-- **JetPack 5.1.3（L4T r35.5 / Xavier NX）**：`Dockerfile.jp5` / `Dockerfile.jp5-runtime`
-- **JetPack 7.2（L4T r39.2 / Orin）**：`Dockerfile.jp72` / `Dockerfile.jp72-runtime`
+- **JetPack 5.1.3（L4T r35.5 / Xavier NX）**：`jp5/Dockerfile` / `jp5/Dockerfile.runtime`
+- **JetPack 7.2（L4T r39.2 / Orin）**：`jp72/Dockerfile` / `jp72/Dockerfile.runtime`
 
 | 文件 | 说明 |
 |---|---|
-| `Dockerfile.jp5` | Ubuntu 20.04 + Jetson r35.5 源（CUDA 11.4 / TensorRT 8.5.2 / cuDNN 8.6）+ OpenCV 4.2 + FFmpeg + GStreamer，编译并安装到 `/opt/ai_stream` |
-| `Dockerfile.jp5-runtime` | 基于 JP5 dev 镜像的 slim 运行镜像（多阶段） |
-| `build-jp5.sh` / `build-jp5-runtime.sh` | JP5 dev / slim 运行镜像构建脚本 |
-| `run-jp5.sh` | 启动 JP5 容器（GPU、编解码设备、源码挂载、Agent 环境变量与状态目录） |
+| `jp5/Dockerfile` | Ubuntu 20.04 + Jetson r35.5 源（CUDA 11.4 / TensorRT 8.5.2 / cuDNN 8.6）+ OpenCV 4.2 + FFmpeg + GStreamer，编译并安装到 `/opt/ai_stream` |
+| `jp5/Dockerfile.runtime` | 基于 JP5 dev 镜像的 slim 运行镜像（多阶段） |
+| `jp5/build.sh` / `jp5/build-runtime.sh` | JP5 dev / slim 运行镜像构建脚本 |
+| `jp5/run.sh` | 启动 JP5 容器（GPU、编解码设备、源码挂载、Agent 环境变量与状态目录） |
 | `jp5/` | JP5 使用的 OpenCV 4.2 最小 CMake 配置与模块头 |
-| `Dockerfile.jp72` | Ubuntu 24.04 + Jetson apt 源（CUDA 13.2 / TensorRT 10.16 / cuDNN）+ OpenCV 4.6 + FFmpeg + GStreamer，编译并安装到 `/opt/ai_stream` |
-| `build-jp72.sh` | 构建 JP72 镜像的封装脚本（自动执行 stage-assets） |
-| `stage-assets.sh` | 把模型/mediamtx 暂存到 `docker/assets/`（不入库） |
-| `run-jp72.sh` | 启动 JP72 容器（GPU、编解码设备、源码挂载、Agent 环境变量与状态目录） |
-| `agent-smoke.sh` | JP72 上的 Agent 打包冒烟（镜像布局、health、持久化） |
-| `assets/` | 测试视频、demo 管道配置、mediamtx 配置、启动脚本 |
-| `build-in-container.sh` | 容器内 `build-ai-stream` 命令：对挂载的源码增量编译 |
+| `jp72/Dockerfile` | Ubuntu 24.04 + Jetson apt 源（CUDA 13.2 / TensorRT 10.16 / cuDNN）+ OpenCV 4.6 + FFmpeg + GStreamer，编译并安装到 `/opt/ai_stream` |
+| `jp72/Dockerfile.runtime` | 基于 JP72 dev 镜像的 slim 运行镜像（多阶段） |
+| `jp72/build.sh` / `jp72/build-runtime.sh` | JP72 dev / slim 运行镜像构建脚本（自动执行 stage-assets） |
+| `jp72/run.sh` | 启动 JP72 容器（GPU、编解码设备、源码挂载、Agent 环境变量与状态目录） |
+| `jp72/agent-smoke.sh` | JP72 上的 Agent 打包冒烟（镜像布局、health、持久化） |
+| `stage-assets.sh` | 把模型/mediamtx 暂存到 `docker/assets/`（JP5/JP72 共用，不入库） |
+| `assets/` | 测试视频、demo 管道配置、mediamtx 配置、启动脚本（JP5/JP72 共用） |
+| `build-in-container.sh` | 容器内 `build-ai-stream` 命令：对挂载的源码增量编译（共用） |
+
+目录结构：
+
+```text
+docker/
+├── README.md
+├── assets/                 # 共享运行资产（测试视频、demo 配置、mediamtx、启动脚本）
+├── stage-assets.sh         # 暂存模型/mediamtx 到 assets/（JP5/JP72 共用）
+├── build-in-container.sh   # 容器内 build-ai-stream 增量编译脚本（共用）
+├── jp5/                    # JetPack 5.1.3 专用
+│   ├── Dockerfile / Dockerfile.runtime
+│   ├── build.sh / build-runtime.sh / run.sh
+│   └── OpenCVConfig.cmake / opencv_modules.hpp
+└── jp72/                   # JetPack 7.2 专用
+    ├── Dockerfile / Dockerfile.runtime
+    ├── build.sh / build-runtime.sh / run.sh
+    └── agent-smoke.sh
+```
 
 ## JetPack 5.1.3（L4T r35.5 / Xavier NX）
 
@@ -44,12 +63,12 @@ Ubuntu 20.04（focal），NVIDIA 组件来自 Jetson r35.5 apt 源（`common` + 
 
 ```bash
 # dev 镜像（含 Node/npm、CUDA Toolkit、trtexec，可在容器内增量编译）
-docker/build-jp5.sh
+docker/jp5/build.sh
 
 # slim 运行镜像（基于 dev 镜像，不含编译器/Toolkit/源码/Node）
-docker/build-jp5-runtime.sh
+docker/jp5/build-runtime.sh
 # 或一次完成：
-WITH_RUNTIME=1 docker/build-jp5.sh
+WITH_RUNTIME=1 docker/jp5/build.sh
 
 # 国内网络可替换 Ubuntu/npm/PyPI/Node 源
 IMAGE=my/ai_stream:jp5 JOBS=6 \
@@ -57,14 +76,14 @@ UBUNTU_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports \
 NPM_REGISTRY=https://registry.npmmirror.com \
 PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
 NODE_DIST_URL=https://npmmirror.com/mirrors/node \
-    docker/build-jp5.sh
+    docker/jp5/build.sh
 
 # 直接用 docker build 时，先暂存资产：
 docker/stage-assets.sh
-docker build -f docker/Dockerfile.jp5 -t ai_stream_pipeline:jp5 .
+docker build -f docker/jp5/Dockerfile -t ai_stream_pipeline:jp5 .
 ```
 
-`build-jp5.sh` 会自动执行 `stage-assets.sh`。当前仓库缺少 demo 引用的
+`docker/jp5/build.sh` 会自动执行 `stage-assets.sh`。当前仓库缺少 demo 引用的
 `yoloe_v8s_child_wall_gate.engine`、`scene_nms.engine`、`relateanything.engine`、
 `action_recognition.rebuild.engine` 时只会 **WARN 跳过**，不会中断构建；对应
 功能在运行时会报错，完整 demo 需补齐真实 engine（Git LFS 文件先 `git lfs pull`）。
@@ -75,34 +94,34 @@ docker build -f docker/Dockerfile.jp5 -t ai_stream_pipeline:jp5 .
 
 ```bash
 # slim 运行镜像 + 镜像内置资源（推荐）
-IMAGE=ai_stream_pipeline:jp5-runtime NO_MOUNT=1 docker/run-jp5.sh
+IMAGE=ai_stream_pipeline:jp5-runtime NO_MOUNT=1 docker/jp5/run.sh
 
 # dev 镜像 + 挂载仓库源码，容器内增量编译
-IMAGE=ai_stream_pipeline:jp5 docker/run-jp5.sh bash
+IMAGE=ai_stream_pipeline:jp5 docker/jp5/run.sh bash
 # 容器内：
 SRC="$PWD" build-ai-stream
 
 # 自定义入口
-docker/run-jp5.sh /opt/ai_stream/bin/http_server 0.0.0.0 8080
+docker/jp5/run.sh /opt/ai_stream/bin/http_server 0.0.0.0 8080
 ```
 
 > JP5 的 nvidia runtime 只有设置 `NVIDIA_VISIBLE_DEVICES=all` 时才会挂载宿主的
 > `/usr/lib/aarch64-linux-gnu/tegra`、`tegra-egl` 和 `/dev/nvhost*`；镜像和
-> `run-jp5.sh` 都已设置。`HW_CODEC=1` 只额外挂载 `tegra`/`tegra-egl` 两个目录，
+> `docker/jp5/run.sh` 都已设置。`HW_CODEC=1` 只额外挂载 `tegra`/`tegra-egl` 两个目录，
 > 不会像 JP7.2 那样挂载整个 `/usr/lib/aarch64-linux-gnu`，避免宿主 OpenCV 4.5
 > 覆盖镜像内 4.2 导致程序无法启动。
 
 > **slim 镜像不能在容器内编译，也不能用 trtexec 生成 engine**；这些操作请用
 > `ai_stream_pipeline:jp5`（dev 镜像）。
 
-### 手动启动（不使用 docker/run-jp5.sh，以 slim 运行为例）
+### 手动启动（不使用 docker/jp5/run.sh，以 slim 运行为例）
 
 JP5 的手动启动流程与 JP72 基本一致，但 GPU/编解码参数有三处关键区别：
 必须设置 `NVIDIA_VISIBLE_DEVICES=all`；只挂载宿主的 `tegra`/`tegra-egl`
 两个目录（整目录挂载 `/usr/lib/aarch64-linux-gnu` 会用宿主 OpenCV 4.5 覆盖
 镜像内 4.2）；JP5 没有 `/opt/nvidia/l4t-gpu-libs/nvgpu`。
 
-下面的命令等价于 `NO_MOUNT=1 HW_CODEC=1 docker/run-jp5.sh`，使用镜像内置的
+下面的命令等价于 `NO_MOUNT=1 HW_CODEC=1 docker/jp5/run.sh`，使用镜像内置的
 程序、模型、前端和 demo 配置：
 
 ```bash
@@ -138,7 +157,7 @@ docker run -d --name ai_stream \
 说明：
 
 - `--runtime nvidia`、`NVIDIA_VISIBLE_DEVICES=all`、`/dev` 和宿主
-  `tegra`/`tegra-egl` 库是硬解/硬编/EGL 必需的，等价于 `run-jp5.sh` 的
+  `tegra`/`tegra-egl` 库是硬解/硬编/EGL 必需的，等价于 `docker/jp5/run.sh` 的
   `HW_CODEC=1`；`NVIDIA_DRIVER_CAPABILITIES=all` 让 runtime 挂载完整
   CUDA/视频能力。
 - **不要**像 JP72 那样挂载整个 `/usr/lib/aarch64-linux-gnu:ro`，否则宿主
@@ -271,7 +290,7 @@ docker rm -f ai_stream_demo     # demo（如果启动了）
 直接跑内置 demo 管道（同时拉起 mediamtx）：
 
 ```bash
-IMAGE=ai_stream_pipeline:jp5-runtime NO_MOUNT=1 HW_CODEC=1 docker/run-jp5.sh /usr/local/bin/run-demo
+IMAGE=ai_stream_pipeline:jp5-runtime NO_MOUNT=1 HW_CODEC=1 docker/jp5/run.sh /usr/local/bin/run-demo
 ```
 
 ## JetPack 7.2（L4T r39.2 / Orin）
@@ -296,42 +315,42 @@ IMAGE=ai_stream_pipeline:jp5-runtime NO_MOUNT=1 HW_CODEC=1 docker/run-jp5.sh /us
 
 ```bash
 # 联网机器
-docker/build-jp72.sh
+docker/jp72/build.sh
 docker save ai_stream_pipeline:jp72 | gzip > ai_stream_jp72.tar.gz
 
 # 目标机器
 gunzip -c ai_stream_jp72.tar.gz | docker load
 ```
 
-目标机器只需运行容器（`docker/run-jp72.sh`），无需联网或重新编译。
+目标机器只需运行容器（`docker/jp72/run.sh`），无需联网或重新编译。
 
 ## 构建
 
 ```bash
 # 在仓库根目录
-docker/build-jp72.sh
+docker/jp72/build.sh
 
 # 自定义镜像名 / 并行度 / CMake 参数
-IMAGE=my/ai_stream:jp72 JOBS=8 docker/build-jp72.sh
+IMAGE=my/ai_stream:jp72 JOBS=8 docker/jp72/build.sh
 CMAKE_ARGS="-DWITH_CUDA=ON -DWITH_TENSORRT=ON -DWITH_FTP=OFF -DWITH_VLM=OFF" \
-    docker/build-jp72.sh
+    docker/jp72/build.sh
 ```
 
 首次构建会下载 CUDA Toolkit 等依赖，耗时较长（Orin 上约 20–40 分钟），镜像约 10+ GB。
 
-> 直接用 `docker build -f docker/Dockerfile.jp72 .` 时，需要先执行
-> `docker/stage-assets.sh` 准备模型与 mediamtx；`docker/build-jp72.sh` 会自动执行。
+> 直接用 `docker build -f docker/jp72/Dockerfile .` 时，需要先执行
+> `docker/stage-assets.sh` 准备模型与 mediamtx；`docker/jp72/build.sh` 会自动执行。
 
 ## Slim 运行镜像
 
 在 dev 镜像基础上再产出一个只含运行依赖的镜像（约 **6.6 GB**，dev 镜像 28 GB）：
 
 ```bash
-docker/build-jp72-runtime.sh
+docker/jp72/build-runtime.sh
 # 指定新 tag（例如 main 适配版）：
-RUNTIME_IMAGE=ai_stream_pipeline:jp72-slim-v2 docker/build-jp72-runtime.sh
+RUNTIME_IMAGE=ai_stream_pipeline:jp72-slim-v2 docker/jp72/build-runtime.sh
 # 或构建 dev 时一并产出：
-WITH_RUNTIME=1 docker/build-jp72.sh
+WITH_RUNTIME=1 docker/jp72/build.sh
 ```
 
 - 镜像：`ai_stream_pipeline:jp72-runtime`（或 `RUNTIME_IMAGE` 指定的 tag）
@@ -346,7 +365,7 @@ WITH_RUNTIME=1 docker/build-jp72.sh
 ```bash
 IMAGE=ai_stream_pipeline:jp72-runtime \
 AI_STREAM_API_TOKEN=yanfa AI_STREAM_IMPL_TOKEN=shishi \
-NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
+NO_MOUNT=1 HW_CODEC=1 docker/jp72/run.sh
 ```
 
 ## 运行（不挂载仓库，镜像已自包含）
@@ -376,9 +395,9 @@ NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
 ```bash
 # 不需要挂载任何东西（带接口鉴权 token）
 AI_STREAM_API_TOKEN=yanfa AI_STREAM_IMPL_TOKEN=shishi \
-    NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
+    NO_MOUNT=1 HW_CODEC=1 docker/jp72/run.sh
 
-# 不使用 run-jp72.sh 的完整 docker run 命令见下一节「手动启动」。
+# 不使用 docker/jp72/run.sh 的完整 docker run 命令见下一节「手动启动」。
 ```
 
 > 页面指标口径：
@@ -389,7 +408,7 @@ AI_STREAM_API_TOKEN=yanfa AI_STREAM_IMPL_TOKEN=shishi \
 
 浏览器访问 `http://<IP>:8080/`。
 
-### 手动启动（不使用 docker/run-jp72.sh，以 slim-v2 为例）
+### 手动启动（不使用 docker/jp72/run.sh，以 slim-v2 为例）
 
 `slim-v2` 镜像可以直接用一条 `docker run` 启动，不依赖仓库里的脚本。
 它等价于 `NO_MOUNT=1 HW_CODEC=1`：使用镜像内置的程序、模型、前端和 demo 配置。
@@ -422,7 +441,7 @@ docker run -d --name ai_stream \
 
 - `--runtime nvidia`、`/dev`、宿主 `/usr/lib/aarch64-linux-gnu` 和
   `LD_LIBRARY_PATH` 里的 `tegra-egl` 是硬解/硬编/EGL 必需的，等价于
-  `run-jp72.sh` 的 `HW_CODEC=1`。
+  `docker/jp72/run.sh` 的 `HW_CODEC=1`。
 - `--group-add 44/993` 对应 Jetson 的 `video`/`render` 组；其他系统用
   `getent group video render` 查实际 GID。
 - `--pid host` 用于页面上的进程 CPU / NvMap GPU 内存统计。
@@ -536,20 +555,20 @@ docker rm -f ai_stream_demo     # demo（如果启动了）
 直接跑内置 demo 管道（同时拉起 mediamtx）：
 
 ```bash
-NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh /usr/local/bin/run-demo
+NO_MOUNT=1 HW_CODEC=1 docker/jp72/run.sh /usr/local/bin/run-demo
 ```
 
 ## 运行（挂载仓库 / 开发）
 
 ```bash
 # 进入容器 shell（仓库挂载在宿主相同绝对路径）
-docker/run-jp72.sh bash
+docker/jp72/run.sh bash
 
 # 挂载仓库并启动服务
-docker/run-jp72.sh /usr/local/bin/start-ai-stream
+docker/jp72/run.sh /usr/local/bin/start-ai-stream
 ```
 
-`run-jp72.sh` 会：
+`docker/jp72/run.sh` 会：
 
 - `--gpus all`，并挂载 JP7 的 `/opt/nvidia/l4t-gpu-libs/nvgpu`（若存在）
 - 挂载 `/dev/v4l2-nvdec`、`/dev/v4l2-nvenc`、`/dev/nvmap`、`/dev/dri`（存在才挂）
@@ -566,7 +585,7 @@ docker/run-jp72.sh /usr/local/bin/start-ai-stream
 用 `MOUNT_DIR` 额外挂载该目录（容器内保持相同绝对路径）：
 
 ```bash
-MOUNT_DIR=/home/nvidia/lj HW_CODEC=1 docker/run-jp72.sh \
+MOUNT_DIR=/home/nvidia/lj HW_CODEC=1 docker/jp72/run.sh \
     /opt/ai_stream/bin/simple_detection \
     /home/nvidia/lj/ai_stream_pipeline/build/api_state/templates/child_intrusion_fighting_fusion.json
 ```
@@ -589,7 +608,7 @@ MOUNT_DIR=/home/nvidia/lj HW_CODEC=1 docker/run-jp72.sh \
 
 ```bash
 # 挂载仓库后
-docker/run-jp72.sh bash
+docker/jp72/run.sh bash
 # 容器内（编译挂载进来的仓库，产物安装到 /opt/ai_stream）：
 SRC="$PWD" build-ai-stream
 SRC="$PWD" build-ai-stream -DWITH_FTP=OFF   # 追加参数
@@ -613,7 +632,7 @@ OpenCV 4.8（无 contrib）抢占。
 
 ```bash
 # 默认 CMD 就是 start-ai-stream（mediamtx + http_server + 前端）
-NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
+NO_MOUNT=1 HW_CODEC=1 docker/jp72/run.sh
 ```
 
 浏览器直接访问 `http://<设备IP>:8080/`，前端与 `/api` 同源，无需 npm。
@@ -624,13 +643,13 @@ NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
 挂载仓库后可以编译后端：
 
 ```bash
-docker/run-jp72.sh bash -lc 'cd "$PWD" && SRC="$PWD" build-ai-stream'
+docker/jp72/run.sh bash -lc 'cd "$PWD" && SRC="$PWD" build-ai-stream'
 ```
 
 前端热更新（可选）：
 
 ```bash
-docker/run-jp72.sh bash -lc \
+docker/jp72/run.sh bash -lc \
   'cd "$PWD/web/pipeline-editor" && npm run dev -- --host 0.0.0.0'
 ```
 
@@ -662,7 +681,7 @@ Agent 挂掉或未启用不影响主服务：`/agent/*` 返回 503（C++ 代理�
 
 ### 配置
 
-`run-jp72.sh` 在 `AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_LLM_MODEL`
+`docker/jp72/run.sh` 在 `AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_LLM_MODEL`
 三项都非空时自动启用 Agent；缺任一项默认关闭（`AGENT_ENABLED=0`）。
 也可以显式设置 `AGENT_ENABLED=1` 强制启动（health 会标记 LLM 未配置）。
 
@@ -676,7 +695,7 @@ Agent 挂掉或未启用不影响主服务：`/agent/*` 返回 503（C++ 代理�
 | `AGENT_AUDIT_DIR` | `/opt/ai_stream/agent_state` | 容器内审计目录 |
 | `AI_STREAM_AGENT_URL` | `http://127.0.0.1:8090` | 镜像 ENV，C++ 的 `/agent/*` 代理目标 |
 
-`run-jp72.sh` 识别 `AGENT_ENABLED`、`AGENT_LLM_*`，并用 `AGENT_STATE_DIR`
+`docker/jp72/run.sh` 识别 `AGENT_ENABLED`、`AGENT_LLM_*`，并用 `AGENT_STATE_DIR`
 （宿主持久化目录）/`AGENT_AUDIT_DIR`（容器内审计目录）做绑定挂载。其余
 `AGENT_BACKEND_URL`、`AGENT_TZ`、`AGENT_SESSION_TTL_MIN`、
 `AGENT_PENDING_TTL_S`、`AGENT_MAX_TOOL_CALLS`、`AGENT_MAX_MODEL_TURNS`、
@@ -691,14 +710,14 @@ AGENT_LLM_BASE_URL=https://www.juapi.net/v1 \
 AGENT_LLM_API_KEY=sk-... \
 AGENT_LLM_MODEL=<tool-capable-model> \
 AI_STREAM_API_TOKEN=yanfa AI_STREAM_IMPL_TOKEN=shishi \
-NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
+NO_MOUNT=1 HW_CODEC=1 docker/jp72/run.sh
 ```
 
 挂载仓库时同样生效；审计写到宿主 `<repo>/agent_state`（已 `.gitignore`），
 容器重启后保留。若要放到别处：
 
 ```bash
-AGENT_STATE_DIR=/data/ai_stream_agent_state docker/run-jp72.sh ...
+AGENT_STATE_DIR=/data/ai_stream_agent_state docker/jp72/run.sh ...
 ```
 
 ### 安全与数据出域
@@ -725,8 +744,8 @@ AGENT_STATE_DIR=/data/ai_stream_agent_state docker/run-jp72.sh ...
 在 JP72（aarch64 + Docker）主机上：
 
 ```bash
-docker/agent-smoke.sh                  # 先构建 dev + runtime，再冒烟
-SKIP_BUILD=1 docker/agent-smoke.sh     # 复用已有镜像
+docker/jp72/agent-smoke.sh                  # 先构建 dev + runtime，再冒烟
+SKIP_BUILD=1 docker/jp72/agent-smoke.sh     # 复用已有镜像
 ```
 
 脚本会检查 runtime 镜像内的 agent/venv/agent_state、`http_server --help`、
@@ -747,7 +766,7 @@ SKIP_BUILD=1 docker/agent-smoke.sh     # 复用已有镜像
 使用 **HW_CODEC 模式**（挂载宿主机的 `/usr/lib/aarch64-linux-gnu` 与 `/dev`）：
 
 ```bash
-HW_CODEC=1 docker/run-jp72.sh /opt/ai_stream/bin/simple_detection \
+HW_CODEC=1 docker/jp72/run.sh /opt/ai_stream/bin/simple_detection \
     /home/nvidia/lj/ai_stream_pipeline/build/api_state/templates/child_intrusion_fighting_fusion.json
 ```
 
@@ -766,6 +785,6 @@ HW_CODEC=1 docker/run-jp72.sh /opt/ai_stream/bin/simple_detection \
 ## 备注
 
 - 时区默认 `TZ=Asia/Shanghai`（`/etc/localtime` 指向上海），日志与证据文件名均为北京时间；
-  如需覆盖：`TZ=UTC docker/run-jp72.sh ...`（run 脚本会透传 `TZ`）。
+  如需覆盖：`TZ=UTC docker/jp72/run.sh ...`（run 脚本会透传 `TZ`）。
 - 本镜像仅适用于 aarch64 + JetPack 7.2；x86 请直接在宿主机编译。
 - 日志、证据、`api_state/` 写在挂载目录，持久化在宿主机。

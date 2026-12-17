@@ -2,9 +2,9 @@
 # 启动 ai_stream_pipeline JetPack 5.1.3（L4T r35.5）容器
 #
 # 用法：
-#   docker/run-jp5.sh                                  # 进入默认 CMD
-#   docker/run-jp5.sh /opt/ai_stream/bin/http_server 0.0.0.0 8080
-#   docker/run-jp5.sh /opt/ai_stream/bin/simple_detection config/pipelines/xxx.json
+#   docker/jp5/run.sh                                  # 进入默认 CMD
+#   docker/jp5/run.sh /opt/ai_stream/bin/http_server 0.0.0.0 8080
+#   docker/jp5/run.sh /opt/ai_stream/bin/simple_detection config/pipelines/xxx.json
 #
 # 环境变量：
 #   IMAGE        镜像名，默认 ai_stream_pipeline:jp5
@@ -23,7 +23,7 @@
 #   AGENT_AUDIT_DIR          容器内审计目录，默认 /opt/ai_stream/agent_state
 set -euo pipefail
 
-REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 IMAGE="${IMAGE:-ai_stream_pipeline:jp5}"
 DOCKER_USER="${DOCKER_USER:-$(id -u):$(id -g)}"
 
@@ -98,7 +98,7 @@ ENV_ARGS+=(-e "AGENT_AUDIT_DIR=$AGENT_AUDIT_DIR")
 AGENT_STATE_MOUNT=(-v "$AGENT_STATE_DIR:$AGENT_AUDIT_DIR")
 
 # 额外挂载目录（同一路径）。例如视频素材在仓库外：
-#   MOUNT_DIR=/home/nvidia/lj docker/run-jp5.sh ...
+#   MOUNT_DIR=/home/nvidia/lj docker/jp5/run.sh ...
 MOUNT_ARGS=()
 [ -n "${MOUNT_DIR:-}" ] && MOUNT_ARGS+=(-v "$MOUNT_DIR:$MOUNT_DIR")
 

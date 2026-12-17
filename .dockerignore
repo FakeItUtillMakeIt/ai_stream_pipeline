@@ -18,12 +18,12 @@ __pycache__
 # 排除后修改 Dockerfile/脚本/文档不会让 COPY . . 缓存失效、重复编译源码。
 docs
 readme.md
-docker/Dockerfile.jp72
-docker/Dockerfile.*
 docker/README.md
-docker/run-jp72.sh
-docker/run-jp5.sh
-docker/build-jp72.sh
-docker/build-jp72-runtime.sh
-docker/build-jp5.sh
-docker/build-jp5-runtime.sh
+# JP72 目录只含构建/运行脚本与文档，不参与镜像 COPY
+docker/jp72
+# JP5 目录中的 OpenCV 配置（OpenCVConfig.cmake / opencv_modules.hpp）需要进入构建上下文
+docker/jp5/Dockerfile
+docker/jp5/Dockerfile.runtime
+docker/jp5/build.sh
+docker/jp5/build-runtime.sh
+docker/jp5/run.sh

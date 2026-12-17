@@ -75,7 +75,7 @@ docker/assets/mediamtx
 auto.crt
 auto.key
 
-# Agent 服务本地开发/运行产物（agent_state 同时是 run-jp72.sh 的默认持久化目录）
+# Agent 服务本地开发/运行产物（agent_state 同时是 docker/jp72/run.sh 的默认持久化目录）
 .venv-agent/
 agent_state/
 .pytest_cache/
