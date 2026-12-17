@@ -22,4 +22,8 @@ docker/Dockerfile.jp72
 docker/Dockerfile.*
 docker/README.md
 docker/run-jp72.sh
+docker/run-jp5.sh
 docker/build-jp72.sh
+docker/build-jp72-runtime.sh
+docker/build-jp5.sh
+docker/build-jp5-runtime.sh

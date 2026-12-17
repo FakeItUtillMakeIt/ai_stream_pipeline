@@ -1,16 +1,103 @@
-# docker — JetPack 7.2 镜像
+# docker — JetPack 镜像（JP5.1.3 / JP7.2）
 
-本目录提供基于 **JetPack 7.2（L4T r39.2 / Orin）** 的构建与运行镜像，源码对应当前 `main` 分支。
+本目录提供两套构建与运行镜像，源码对应当前 `main` 分支：
+
+- **JetPack 5.1.3（L4T r35.5 / Xavier NX）**：`Dockerfile.jp5` / `Dockerfile.jp5-runtime`
+- **JetPack 7.2（L4T r39.2 / Orin）**：`Dockerfile.jp72` / `Dockerfile.jp72-runtime`
 
 | 文件 | 说明 |
 |---|---|
+| `Dockerfile.jp5` | Ubuntu 20.04 + Jetson r35.5 源（CUDA 11.4 / TensorRT 8.5.2 / cuDNN 8.6）+ OpenCV 4.2 + FFmpeg + GStreamer，编译并安装到 `/opt/ai_stream` |
+| `Dockerfile.jp5-runtime` | 基于 JP5 dev 镜像的 slim 运行镜像（多阶段） |
+| `build-jp5.sh` / `build-jp5-runtime.sh` | JP5 dev / slim 运行镜像构建脚本 |
+| `run-jp5.sh` | 启动 JP5 容器（GPU、编解码设备、源码挂载、Agent 环境变量与状态目录） |
+| `jp5/` | JP5 使用的 OpenCV 4.2 最小 CMake 配置与模块头 |
 | `Dockerfile.jp72` | Ubuntu 24.04 + Jetson apt 源（CUDA 13.2 / TensorRT 10.16 / cuDNN）+ OpenCV 4.6 + FFmpeg + GStreamer，编译并安装到 `/opt/ai_stream` |
-| `build-jp72.sh` | 构建镜像的封装脚本（自动执行 stage-assets） |
+| `build-jp72.sh` | 构建 JP72 镜像的封装脚本（自动执行 stage-assets） |
 | `stage-assets.sh` | 把模型/mediamtx 暂存到 `docker/assets/`（不入库） |
-| `run-jp72.sh` | 启动容器（GPU、编解码设备、源码挂载、Agent 环境变量与状态目录） |
+| `run-jp72.sh` | 启动 JP72 容器（GPU、编解码设备、源码挂载、Agent 环境变量与状态目录） |
 | `agent-smoke.sh` | JP72 上的 Agent 打包冒烟（镜像布局、health、持久化） |
 | `assets/` | 测试视频、demo 管道配置、mediamtx 配置、启动脚本 |
 | `build-in-container.sh` | 容器内 `build-ai-stream` 命令：对挂载的源码增量编译 |
+
+## JetPack 5.1.3（L4T r35.5 / Xavier NX）
+
+适用于当前板子（Xavier NX 16GB，JetPack 5.1.3 / L4T 35.5.0）。基础镜像为
+Ubuntu 20.04（focal），NVIDIA 组件来自 Jetson r35.5 apt 源（`common` + `t194`）：
+
+| 组件 | 镜像内版本 |
+|---|---|
+| CUDA | 11.4（`cuda-cudart-11-4` 11.4.298） |
+| TensorRT | 8.5.2（`8.5.2-1+cuda11.4`） |
+| cuDNN | 8.6.0.166（`8.6.0.166-1+cuda11.4`） |
+| OpenCV | Ubuntu focal 4.2.0+dfsg-5（contrib/freetype） |
+| Python | 3.10.15（源码编译到 `/opt/python3.10`） |
+| Node | 20.18.0（仅 dev 镜像，用于构建前端） |
+
+> OpenCV 固定为 Ubuntu focal 的 4.2，而不是 NVIDIA 源的 4.5.4：focal 的
+> `libopencv-contrib4.2` 带 `opencv_freetype`，中文面板需要；NVIDIA 4.5.4 未编
+> freetype。镜像只安装项目用到的 `core/imgproc/imgcodecs/videoio/dnn` 模块，
+> freetype 头文件和 30KB 运行库从 contrib deb 中提取，避免拉入整套
+> VTK/Qt/Java 开发依赖。
+
+### 构建
+
+```bash
+# dev 镜像（含 Node/npm、CUDA Toolkit、trtexec，可在容器内增量编译）
+docker/build-jp5.sh
+
+# slim 运行镜像（基于 dev 镜像，不含编译器/Toolkit/源码/Node）
+docker/build-jp5-runtime.sh
+# 或一次完成：
+WITH_RUNTIME=1 docker/build-jp5.sh
+
+# 国内网络可替换 Ubuntu/npm/PyPI/Node 源
+IMAGE=my/ai_stream:jp5 JOBS=6 \
+UBUNTU_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports \
+NPM_REGISTRY=https://registry.npmmirror.com \
+PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
+NODE_DIST_URL=https://npmmirror.com/mirrors/node \
+    docker/build-jp5.sh
+
+# 直接用 docker build 时，先暂存资产：
+docker/stage-assets.sh
+docker build -f docker/Dockerfile.jp5 -t ai_stream_pipeline:jp5 .
+```
+
+`build-jp5.sh` 会自动执行 `stage-assets.sh`。当前仓库缺少 demo 引用的
+`yoloe_v8s_child_wall_gate.engine`、`scene_nms.engine`、`relateanything.engine`、
+`action_recognition.rebuild.engine` 时只会 **WARN 跳过**，不会中断构建；对应
+功能在运行时会报错，完整 demo 需补齐真实 engine（Git LFS 文件先 `git lfs pull`）。
+检测功能可用当前已有的 9 类引擎
+`20260921_sevnce_9_cls_nms_trans_640` 验证。
+
+### 运行
+
+```bash
+# slim 运行镜像 + 镜像内置资源（推荐）
+IMAGE=ai_stream_pipeline:jp5-runtime NO_MOUNT=1 docker/run-jp5.sh
+
+# dev 镜像 + 挂载仓库源码，容器内增量编译
+IMAGE=ai_stream_pipeline:jp5 docker/run-jp5.sh bash
+# 容器内：
+SRC="$PWD" build-ai-stream
+
+# 自定义入口
+docker/run-jp5.sh /opt/ai_stream/bin/http_server 0.0.0.0 8080
+```
+
+> JP5 的 nvidia runtime 只有设置 `NVIDIA_VISIBLE_DEVICES=all` 时才会挂载宿主的
+> `/usr/lib/aarch64-linux-gnu/tegra`、`tegra-egl` 和 `/dev/nvhost*`；镜像和
+> `run-jp5.sh` 都已设置。`HW_CODEC=1` 只额外挂载 `tegra`/`tegra-egl` 两个目录，
+> 不会像 JP7.2 那样挂载整个 `/usr/lib/aarch64-linux-gnu`，避免宿主 OpenCV 4.5
+> 覆盖镜像内 4.2 导致程序无法启动。
+
+> **slim 镜像不能在容器内编译，也不能用 trtexec 生成 engine**；这些操作请用
+> `ai_stream_pipeline:jp5`（dev 镜像）。
+
+## JetPack 7.2（L4T r39.2 / Orin）
+
+以下为原有的 JP72 构建/运行说明。
 
 ## 前提
 

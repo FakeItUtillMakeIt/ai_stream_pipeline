@@ -1,0 +1,159 @@
+# ==============================================================================
+# ai_stream_pipeline — JetPack 5.1.3 (L4T r35.5) 运行镜像（slim）
+#
+# 只包含运行期依赖 + 程序/模型/前端/mediamtx/Agent venv，不含编译器、
+# CUDA Toolkit、TensorRT 静态库/builder resources、源码 /src、node/npm。
+#
+# 构建顺序：
+#   docker/build-jp5.sh            # 先构建完整 dev 镜像
+#   docker/build-jp5-runtime.sh    # 基于 dev 镜像产出 slim 运行镜像
+#
+# 或：WITH_RUNTIME=1 docker/build-jp5.sh
+#
+# 注意：slim 镜像不能在容器内编译，也不能用 trtexec 生成 engine；
+# 需要编译/转模型请使用 ai_stream_pipeline:jp5（dev 镜像）。
+# ==============================================================================
+ARG BASE_IMAGE=ubuntu:20.04
+ARG BUILDER_IMAGE=ai_stream_pipeline:jp5
+
+FROM ${BUILDER_IMAGE} AS builder
+
+FROM ${BASE_IMAGE}
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG NVIDIA_REPO=https://repo.download.nvidia.com/jetson
+ARG L4T_MAJOR=35
+ARG L4T_MINOR=5
+# 与 dev 镜像保持完全一致的运行库版本（JP 5.1.3 / L4T 35.5）
+ARG CUDA_CUDART_VERSION=11.4.298-1
+ARG LIBCUBLAS_VERSION=11.6.6.84-1
+ARG CUDA_NVRTC_VERSION=11.4.300-1
+ARG LIBCUDLA_VERSION=11.4.298-1
+ARG CUDNN_VERSION=8.6.0.166-1+cuda11.4
+ARG TRT_PKG_VERSION=8.5.2-1+cuda11.4
+ARG OPENCV_PKG_VERSION=4.2.0+dfsg-5
+ARG UBUNTU_MIRROR=
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    DEBIAN_FRONTEND=noninteractive \
+    TZ=Asia/Shanghai \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=all
+
+# ---------------------------------------------------------------------------
+# 1. Ubuntu（可选镜像源）+ Jetson apt 源（common + t194）
+# ---------------------------------------------------------------------------
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates wget gnupg; \
+    if [ -n "${UBUNTU_MIRROR}" ]; then \
+        sed -i \
+            -e "s|http://ports.ubuntu.com/ubuntu-ports|${UBUNTU_MIRROR}|g" \
+            -e "s|http://archive.ubuntu.com/ubuntu|${UBUNTU_MIRROR}|g" \
+            -e "s|http://security.ubuntu.com/ubuntu|${UBUNTU_MIRROR}|g" \
+            /etc/apt/sources.list; \
+        apt-get update; \
+    fi; \
+    wget -qO /usr/share/keyrings/jetson-ota-public.asc \
+        "${NVIDIA_REPO}/jetson-ota-public.asc"; \
+    for c in common t194; do \
+        echo "deb [arch=arm64 signed-by=/usr/share/keyrings/jetson-ota-public.asc] ${NVIDIA_REPO}/$c r${L4T_MAJOR}.${L4T_MINOR} main"; \
+    done > /etc/apt/sources.list.d/nvidia-jetson.list; \
+    apt-get update
+
+# ---------------------------------------------------------------------------
+# 2. 运行期依赖（不含 -dev、编译器、CUDA Toolkit）
+#
+# OpenCV 固定 focal 4.2（只装项目使用的模块，freetype 从 builder 拷贝）；
+# TensorRT/cuDNN 与 dev 镜像/宿主 engine 完全一致。安装后删除只有“构建
+# engine”才需要的 builder resources 与 lean/dispatch/vc 运行时。
+# ---------------------------------------------------------------------------
+RUN printf 'Package: libopencv*\nPin: version %s\nPin-Priority: 1001\n\nPackage: libnvinfer*\nPin: version %s\nPin-Priority: 1001\n\nPackage: libnvonnxparsers*\nPin: version %s\nPin-Priority: 1001\n\nPackage: libcudnn8*\nPin: version %s\nPin-Priority: 1001\n' \
+        "${OPENCV_PKG_VERSION}" "${TRT_PKG_VERSION}" "${TRT_PKG_VERSION}" "${CUDNN_VERSION}" \
+        > /etc/apt/preferences.d/jetson-pin \
+    && mkdir -p /opt/nvidia/l4t-packages \
+    && touch /opt/nvidia/l4t-packages/.nv-l4t-disable-boot-fw-update-in-preinstall \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        tzdata python3 \
+        cuda-cudart-11-4="${CUDA_CUDART_VERSION}" \
+        libcublas-11-4="${LIBCUBLAS_VERSION}" \
+        cuda-nvrtc-11-4="${CUDA_NVRTC_VERSION}" \
+        libcudla-11-4="${LIBCUDLA_VERSION}" \
+        libcudnn8="${CUDNN_VERSION}" \
+        libnvinfer8="${TRT_PKG_VERSION}" \
+        libnvinfer-plugin8="${TRT_PKG_VERSION}" \
+        libnvonnxparsers8="${TRT_PKG_VERSION}" \
+        libopencv-core4.2="${OPENCV_PKG_VERSION}" \
+        libopencv-imgproc4.2="${OPENCV_PKG_VERSION}" \
+        libopencv-imgcodecs4.2="${OPENCV_PKG_VERSION}" \
+        libopencv-videoio4.2="${OPENCV_PKG_VERSION}" \
+        libopencv-dnn4.2="${OPENCV_PKG_VERSION}" \
+        libavcodec58 libavformat58 libavutil56 libswscale5 libswresample3 \
+        libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 \
+        gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+        nvidia-l4t-gstreamer \
+        libcurl4 libssl1.1 zlib1g libgomp1 libfreetype6 libharfbuzz0b \
+        libreadline8 libbz2-1.0 liblzma5 libsqlite3-0 libffi7 libexpat1 \
+        libncursesw6 libtinfo6 libuuid1 \
+    && rm -f /usr/lib/aarch64-linux-gnu/libnvinfer_builder_resource* \
+             /usr/lib/aarch64-linux-gnu/libnvinfer_lean* \
+             /usr/lib/aarch64-linux-gnu/libnvinfer_dispatch* \
+             /usr/lib/aarch64-linux-gnu/libnvinfer_vc_plugin* \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man
+
+# ---------------------------------------------------------------------------
+# 3. CUDA / EGL / Python 运行路径
+# ---------------------------------------------------------------------------
+RUN set -eux; \
+    mkdir -p /etc/ld.so.conf.d; \
+    printf '/usr/local/cuda-11.4/targets/aarch64-linux/lib\n/opt/python3.10/lib\n' \
+        > /etc/ld.so.conf.d/cuda-python.conf; \
+    if [ -d /usr/local/cuda-11.4 ]; then \
+        ln -sfn /usr/local/cuda-11.4 /usr/local/cuda; \
+    fi; \
+    ldconfig; \
+    mkdir -p /usr/share/glvnd/egl_vendor.d /usr/lib/aarch64-linux-gnu/tegra-egl; \
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}' \
+        > /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+
+# 时区
+RUN ln -sfn /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+    && echo "Asia/Shanghai" > /etc/timezone
+
+# ---------------------------------------------------------------------------
+# 4. 从 dev 镜像拷贝 Python 3.10、OpenCV freetype、程序/模型/前端/Agent
+# ---------------------------------------------------------------------------
+COPY --from=builder /opt/python3.10 /opt/python3.10
+COPY --from=builder /usr/lib/aarch64-linux-gnu/libopencv_freetype.so.4.2.0 \
+     /usr/lib/aarch64-linux-gnu/
+
+RUN set -eux; \
+    ln -sfn libopencv_freetype.so.4.2.0 /usr/lib/aarch64-linux-gnu/libopencv_freetype.so.4.2; \
+    ln -sfn libopencv_freetype.so.4.2 /usr/lib/aarch64-linux-gnu/libopencv_freetype.so; \
+    ldconfig
+
+COPY --from=builder /opt/ai_stream /opt/ai_stream
+COPY --from=builder /usr/local/bin/mediamtx /usr/local/bin/mediamtx
+COPY --from=builder /etc/mediamtx.yml /etc/mediamtx.yml
+COPY --from=builder /usr/local/bin/start-ai-stream /usr/local/bin/start-ai-stream
+COPY --from=builder /usr/local/bin/run-demo /usr/local/bin/run-demo
+
+RUN set -eux; \
+    cd /opt/ai_stream; \
+    ln -sfn share/ai_stream_pipeline/config config; \
+    mkdir -p logs api_state evidence draw_snapshot alerts agent_state; \
+    chmod -R a+rwX logs api_state evidence draw_snapshot alerts agent_state; \
+    chmod +x /usr/local/bin/mediamtx /usr/local/bin/start-ai-stream /usr/local/bin/run-demo
+
+WORKDIR /opt/ai_stream
+
+ENV PATH=/opt/python3.10/bin:${PATH} \
+    AI_STREAM_WEB_ROOT=/opt/ai_stream/web \
+    AI_STREAM_AGENT_URL=http://127.0.0.1:8090 \
+    AGENT_AUDIT_DIR=/opt/ai_stream/agent_state \
+    LD_LIBRARY_PATH=/opt/ai_stream/lib:/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra-egl
+
+CMD ["/usr/local/bin/start-ai-stream"]
