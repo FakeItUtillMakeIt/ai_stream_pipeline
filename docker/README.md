@@ -152,6 +152,49 @@ docker run -d --name ai_stream \
 - 默认 CMD 是 `/usr/local/bin/start-ai-stream`，会依次启动 mediamtx、
   （`AGENT_ENABLED=1` 时）Agent、`http_server`。
 
+#### 以 root 用户启动（JP5）
+
+如果不需要在容器内保留普通用户身份，也可以直接以 root 运行：去掉
+`--user`、`--group-add` 和 `-e HOME=/tmp`，root 自带设备访问权限，
+`HOME` 默认为可写的 `/root`。不挂载 `agent_state` 时审计只保存在容器内；
+如果挂载宿主机目录，生成的文件会属于 root。
+
+```bash
+docker rm -f ai_stream 2>/dev/null || true
+
+docker run -d --name ai_stream \
+  --runtime nvidia --privileged \
+  --net host --ipc host --pid host \
+  -v /dev:/dev \
+  -v /usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra:ro \
+  -v /usr/lib/aarch64-linux-gnu/tegra-egl:/usr/lib/aarch64-linux-gnu/tegra-egl:ro \
+  -v /sys/kernel/debug/nvmap:/run/nvmap:ro \
+  -e NVIDIA_VISIBLE_DEVICES=all \
+  -e NVIDIA_DRIVER_CAPABILITIES=all \
+  -e LD_LIBRARY_PATH=/opt/ai_stream/lib:/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra-egl \
+  -e AI_STREAM_API_TOKEN=yanfa \
+  -e AI_STREAM_IMPL_TOKEN=shishi \
+  ai_stream_pipeline:jp5-runtime
+```
+
+`run-demo` 方式同理，去掉 `--user`、`--group-add` 和 `-e HOME=/tmp`
+即可用 root 运行：
+
+```bash
+docker run -d --rm --name ai_stream_demo \
+  --runtime nvidia --privileged \
+  --net host --ipc host --pid host \
+  -v /dev:/dev \
+  -v /usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra:ro \
+  -v /usr/lib/aarch64-linux-gnu/tegra-egl:/usr/lib/aarch64-linux-gnu/tegra-egl:ro \
+  -v /sys/kernel/debug/nvmap:/run/nvmap:ro \
+  -e NVIDIA_VISIBLE_DEVICES=all \
+  -e NVIDIA_DRIVER_CAPABILITIES=all \
+  -e LD_LIBRARY_PATH=/opt/ai_stream/lib:/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra-egl \
+  --entrypoint /usr/local/bin/run-demo \
+  ai_stream_pipeline:jp5-runtime
+```
+
 启动后检查：
 
 ```bash
@@ -387,6 +430,44 @@ docker run -d --name ai_stream \
   读取，demo 配置和测试视频也来自镜像。
 - 默认 CMD 是 `/usr/local/bin/start-ai-stream`，会依次启动 mediamtx、
   （`AGENT_ENABLED=1` 时）Agent、`http_server`。
+
+#### 以 root 用户启动（JP72）
+
+也可以去掉 `--user`、`--group-add` 和 `-e HOME=/tmp`，直接以 root 运行
+（root 自带设备访问权限，HOME 为可写的 `/root`；如挂载宿主机 `agent_state`
+等目录，生成的文件会属于 root）：
+
+```bash
+docker rm -f ai_stream 2>/dev/null || true
+
+docker run -d --name ai_stream \
+  --runtime nvidia --privileged \
+  --net host --ipc host --pid host \
+  -v /dev:/dev \
+  -v /usr/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:ro \
+  -v /opt/nvidia/l4t-gpu-libs/nvgpu:/opt/nvidia/l4t-gpu-libs/nvgpu:ro \
+  -v /sys/kernel/debug/nvmap:/run/nvmap:ro \
+  -e LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/nvidia:/opt/ai_stream/lib:/usr/local/cuda/lib64:/opt/nvidia/l4t-gpu-libs/nvgpu:/usr/lib/aarch64-linux-gnu/tegra-egl \
+  -e AI_STREAM_API_TOKEN=yanfa \
+  -e AI_STREAM_IMPL_TOKEN=shishi \
+  ai_stream_pipeline:jp72-slim-v2
+```
+
+`run-demo` 方式同样可以去掉 `--user`、`--group-add` 和 `-e HOME=/tmp`
+以 root 运行：
+
+```bash
+docker run -d --rm --name ai_stream_demo \
+  --runtime nvidia --privileged \
+  --net host --ipc host --pid host \
+  -v /dev:/dev \
+  -v /usr/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:ro \
+  -v /opt/nvidia/l4t-gpu-libs/nvgpu:/opt/nvidia/l4t-gpu-libs/nvgpu:ro \
+  -v /sys/kernel/debug/nvmap:/run/nvmap:ro \
+  -e LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/nvidia:/opt/ai_stream/lib:/usr/local/cuda/lib64:/opt/nvidia/l4t-gpu-libs/nvgpu:/usr/lib/aarch64-linux-gnu/tegra-egl \
+  --entrypoint /usr/local/bin/run-demo \
+  ai_stream_pipeline:jp72-slim-v2
+```
 
 启动后检查：
 
