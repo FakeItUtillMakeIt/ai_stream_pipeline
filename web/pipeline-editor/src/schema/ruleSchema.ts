@@ -7,9 +7,44 @@ export interface RuleTypeDef {
   fields: Record<string, FieldDef>;
 }
 
+// 告警类型默认代码，与后端 AlertType 枚举值保持一致。
+export const DEFAULT_ALARM_CODES: Record<string, number> = {
+  person_intrusion: 1,
+  missing_helmet: 2,
+  missing_work_clothes: 3,
+  phone_call: 4,
+  moving_phone_call: 4,
+  smoking: 5,
+  fall_down: 6,
+  falling: 6,
+  missing_safety_belt: 7,
+  human_gathering: 8,
+  absence: 9,
+  sleep_on_duty: 10,
+  climbing: 11,
+  clambing: 11,
+  rising: 11,
+  fighting: 12,
+  unlicensed_verdor: 13,
+  photographer: 14,
+  fire_lane_occupancy: 15,
+  discover_crystal: 16,
+  discover_visible_fire: 17,
+  discover_smoke: 18,
+  discover_hose_cutoff: 19,
+  child_near_boundary: 20,
+  person_loitering: 21,
+  action_recognition: 100,
+};
+
+export function defaultAlarmCode(type: string): number {
+  return DEFAULT_ALARM_CODES[type] ?? 0;
+}
+
 // 所有规则都有的公共字段
 const COMMON: Record<string, FieldDef> = {
   name: { type: 'string', label: '规则名', required: true },
+  alarm_code: { type: 'int', label: '告警代码', min: 0, hint: '上报 report 的 alert.alarm_code；默认=告警类型编号，可按平台要求修改' },
   rule_zones: { type: 'json', label: '区域(多边形数组)', hint: '[[[x,y],[x,y],...]]；空=全域' },
   // 基类 AlertRuleBase::parseZones() 对所有规则统一解析
   alert_duration_ms: { type: 'int', label: '告警确认(ms)', hint: '持续超过该时长才上报；留空用规则默认（动作类500/跌倒300/其它1000）' },
@@ -128,5 +163,7 @@ export function defaultRule(type: string): { type: string; params: Record<string
       if (f.default !== undefined && k !== 'name') params[k] = JSON.parse(JSON.stringify(f.default));
     }
   }
+  const code = defaultAlarmCode(type);
+  if (code > 0) params.alarm_code = code;
   return { type, params };
 }

@@ -33,6 +33,8 @@ namespace ai_stream
 
             virtual void setName(const std::string& name) {alert_name_=name;}
             virtual std::string getName() const { return alert_name_.empty()?alertTypeMap[getType()]:alert_name_; };
+            virtual void setAlarmCode(int code) { alarm_code_ = code; has_alarm_code_ = true; }
+            virtual int getAlarmCode() const { return has_alarm_code_ ? alarm_code_ : static_cast<int>(getType()); }
             virtual AlertType getType() const = 0;
             virtual AlertItemType getAlertItemType() const = 0;
             virtual void reset() = 0;
@@ -53,6 +55,8 @@ namespace ai_stream
             std::map<uint8_t, ZonePoints> valid_intrusion_zones_;
             mutable std::mutex mutex_;
             std::string alert_name_;
+            int alarm_code_ = 0;
+            bool has_alarm_code_ = false;
             ActionRecongnitionType action_recognition_mode_ = ActionRecongnitionType::ACTION_RECOGNITION_UNKNOWN;
         };
 

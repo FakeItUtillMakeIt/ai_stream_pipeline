@@ -258,6 +258,27 @@ namespace ai_stream
                                      v, static_cast<int>(max_disappear_count_));
                     }
                 }
+                if (config.contains("alarm_code"))
+                {
+                    if (config["alarm_code"].is_number_integer())
+                    {
+                        int code = config["alarm_code"].get<int>();
+                        if (code >= 0)
+                        {
+                            setAlarmCode(code);
+                        }
+                        else
+                        {
+                            LOG_WARN_FMT("AlertRuleBase: alarm_code={} out of range, using default {}",
+                                         code, static_cast<int>(getType()));
+                        }
+                    }
+                    else
+                    {
+                        LOG_WARN_FMT("AlertRuleBase: alarm_code must be an integer, using default {}",
+                                     static_cast<int>(getType()));
+                    }
+                }
 
                 try
                 {
@@ -320,6 +341,7 @@ namespace ai_stream
                     alert_target.non_update_count = 0;
                     alert_target.duration_ms = 0;
                     alert_target.object_ids = object_ids;
+                    alert_target.alarm_code = getAlarmCode();
                     zone_alert_map_.insert(std::make_pair(zone_no, alert_target));
                 }
                 else
@@ -381,6 +403,7 @@ namespace ai_stream
                         it->second.alert_name = getName();
                         it->second.alert_type = getType();
                         it->second.alert_item_type = getAlertItemType();
+                        it->second.alarm_code = getAlarmCode();
                     }
                     if (it->second.status != AlertStatus::ALERT_STATUS_DEFAULT &&
                         it->second.non_update_count == max_disappear_count_)

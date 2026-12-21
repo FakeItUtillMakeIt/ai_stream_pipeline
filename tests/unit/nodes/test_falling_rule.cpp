@@ -85,6 +85,75 @@ TEST(FallingRuleTest, PersonThenDownPersistTriggersAlert) {
     EXPECT_TRUE(hasObject(r, 1));
 }
 
+// alarm_code 可在规则配置中覆盖默认告警类型编号，并一路进入事件 JSON
+TEST(FallingRuleTest, ConfiguredAlarmCodeFlowsToAlertEvent) {
+    FallingRule rule;
+    nlohmann::json cfg = {
+        {"name", "falling"},
+        {"alarm_code", 9001},
+        {"down_confirm_ms", 100},
+        {"alert_duration_ms", 0},
+        {"track_timeout_ms", 10000}
+    };
+    ASSERT_TRUE(rule.initialize(cfg));
+
+    auto fire = [&](int64_t ts, const std::string& cls) {
+        AlertResult r;
+        rule.process(makePacket(ts, {makeBox(1, cls)}), r, ts);
+        return r;
+    };
+
+    fire(0, "person");
+    fire(50, "person");
+    fire(100, "down");
+    fire(150, "down");
+    fire(250, "down");
+    fire(300, "down");
+    AlertResult r = fire(350, "down");
+
+    ASSERT_EQ(countOccur(r), 1);
+    bool checked = false;
+    for (const auto& e : r.alert_events) {
+        if (e.status != AlertStatus::ALERT_STATUS_OCCUR) continue;
+        EXPECT_EQ(e.toJson()["alarm_code"], 9001);
+        checked = true;
+    }
+    EXPECT_TRUE(checked);
+}
+
+// 未配置 alarm_code 时默认使用告警类型枚举值
+TEST(FallingRuleTest, DefaultAlarmCodeUsesAlertType) {
+    FallingRule rule;
+    ASSERT_TRUE(rule.initialize({
+        {"down_confirm_ms", 100},
+        {"alert_duration_ms", 0},
+        {"track_timeout_ms", 10000}
+    }));
+
+    auto fire = [&](int64_t ts, const std::string& cls) {
+        AlertResult r;
+        rule.process(makePacket(ts, {makeBox(1, cls)}), r, ts);
+        return r;
+    };
+
+    fire(0, "person");
+    fire(50, "person");
+    fire(100, "down");
+    fire(150, "down");
+    fire(250, "down");
+    fire(300, "down");
+    AlertResult r = fire(350, "down");
+
+    ASSERT_EQ(countOccur(r), 1);
+    bool checked = false;
+    for (const auto& e : r.alert_events) {
+        if (e.status != AlertStatus::ALERT_STATUS_OCCUR) continue;
+        EXPECT_EQ(e.toJson()["alarm_code"], static_cast<int>(AlertType::FALL_DOWN));
+        checked = true;
+    }
+    EXPECT_TRUE(checked);
+}
+
 // 从未观测到 person 的 down 不告警（要求完整转移过程）
 TEST(FallingRuleTest, DownWithoutPriorPersonNoAlert) {
     FallingRule rule;

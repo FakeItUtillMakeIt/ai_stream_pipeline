@@ -186,6 +186,7 @@ namespace rules
         std::string alert_name;
         AlertItemType alert_item_type = AlertItemType::ITEM_MASTER_UNKNOWN;
         AlertType alert_type = AlertType::ALERT_UNKNOWN;
+        int alarm_code = -1;          // 上报代码；-1=未配置，回退到 alert_type 枚举值
         std::string description;
         AlertStatus status;
         nlohmann::json extra_data;
@@ -209,6 +210,7 @@ namespace rules
             j["alert_id"] = alert_id;
             j["alert_name"] = alert_name;
             j["alert_type"] = static_cast<int>(alert_type);
+            j["alarm_code"] = alarm_code >= 0 ? alarm_code : static_cast<int>(alert_type);
             auto type_it = alertTypeMap.find(alert_type);
             if (type_it != alertTypeMap.end()) {
                 j["alert_type_name"] = type_it->second;

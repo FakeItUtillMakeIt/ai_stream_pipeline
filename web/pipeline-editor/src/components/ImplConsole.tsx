@@ -3,7 +3,7 @@ import { ApiSettings, api, listPipelines, PipelineInfo, waitState } from '../api
 import { useRuntimeStats, EncoderBadge } from '../hooks/useRuntimeStats';
 import { PipelineDoc, getPath, setPath, deletePath, Overrides, TemplateDef, detectOverrides } from '../types';
 import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
-import { RULE_SCHEMA } from '../schema/ruleSchema';
+import { RULE_SCHEMA, defaultAlarmCode } from '../schema/ruleSchema';
 import {
   ALERT_CATEGORIES, RULE_META, categoryLabel,
   collectModelCapabilities, ruleUnavailableReason, severityTone,
@@ -409,6 +409,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
     const rule = edit.rules.find((r) => r.type === t);
     const tk = rule ? THRESH_KEYS.find((x) => typeof rule.params[x] === 'number') : undefined;
     const dur = rule?.params?.alert_duration_ms;
+    const code = rule?.params?.alarm_code;
     const reason = editCaps ? ruleUnavailableReason(t, editCaps) : null;
     const meta = RULE_META[t];
     return (
@@ -448,6 +449,13 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                 placeholder={`默认 ${alertDurationDefault(t)}`}
                 onChange={(e) => setRuleParam(t, 'alert_duration_ms', e.target.value === '' ? undefined : Number(e.target.value))} />
               <span className="impl-unit">ms</span>
+            </label>
+            <label className="impl-cfg">
+              <span title="report 上报的 alert.alarm_code">告警代码</span>
+              <input type="number" min={0} step={1}
+                value={code === undefined || code === null ? '' : String(code)}
+                placeholder={`默认 ${defaultAlarmCode(t)}`}
+                onChange={(e) => setRuleParam(t, 'alarm_code', e.target.value === '' ? undefined : Number(e.target.value))} />
             </label>
           </div>
         )}
@@ -733,7 +741,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                       {unknownRuleTypes.map((t) => renderImplRule(t))}
                     </div>
                   )}
-                  <div className="impl-hint">未绑定对应模型的告警项不可开启；确认时长留空=规则默认（动作类 500/跌倒 300/其它 1000ms）；关系分阈值越高越严格。区域/类别等由模板锁定，如需增改请回研发模式。</div>
+                  <div className="impl-hint">未绑定对应模型的告警项不可开启；确认时长留空=规则默认（动作类 500/跌倒 300/其它 1000ms）；告警代码留空=类型默认编号；关系分阈值越高越严格。区域/类别等由模板锁定，如需增改请回研发模式。</div>
                 </div>
               )}
 

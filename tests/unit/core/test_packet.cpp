@@ -52,6 +52,7 @@ TEST(AlertEventTest, ToJsonContainsAllFields) {
     EXPECT_EQ(j["alert_id"], "alert-001");
     EXPECT_EQ(j["alert_name"], "smoking");
     EXPECT_EQ(j["alert_type"], static_cast<int>(rules::AlertType::SMOKING));
+    EXPECT_EQ(j["alarm_code"], static_cast<int>(rules::AlertType::SMOKING));
     EXPECT_EQ(j["alert_type_name"], "smoking");
     EXPECT_EQ(j["alert_item_type"], static_cast<int>(rules::AlertItemType::ITEM_PERSON_BEHAVIOR));
     EXPECT_EQ(j["level"], static_cast<int>(rules::AlertLevel::WARNING));
@@ -72,6 +73,7 @@ TEST(AlertEventTest, ToJsonDefaultsAndOptionalFields) {
     rules::AlertEvent e;
     auto j = e.toJson();
     EXPECT_EQ(j["alert_type"], static_cast<int>(rules::AlertType::ALERT_UNKNOWN));
+    EXPECT_EQ(j["alarm_code"], static_cast<int>(rules::AlertType::ALERT_UNKNOWN));
     EXPECT_EQ(j["alert_item_type"], static_cast<int>(rules::AlertItemType::ITEM_MASTER_UNKNOWN));
     EXPECT_EQ(j["status_name"], "default");
     // extra_data 为 null 时不输出
