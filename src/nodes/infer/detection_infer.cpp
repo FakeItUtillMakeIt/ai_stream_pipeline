@@ -105,14 +105,12 @@ void DetectionInferNode::setBatchSize(int batch_size) {
     }
     batch_size_ = batch_size;
     max_batch_size_ = batch_size;
-    // batched 客户端每帧同步 submit，队列需要吸收 worker 的合批等待。
-    // 队列里的每个包都持有 GPU 预处理帧（约 5MB），16 路时 32 深队列
-    // 会额外占 2GB+ 显存并反过来拖慢推理；8 帧已足够覆盖 25ms 合批窗口。
+    // 配置阶段先设置默认值；若启动时获得共享 worker，再按活跃路数估算。
     const size_t queue_capacity = batch_inference_enabled_.load()
         ? 8
-        : static_cast<size_t>(batch_size > 0 ? batch_size * 4 : 64);
+        : (batch_size > 0 ? static_cast<size_t>(batch_size) * 4 : 64);
     setQueueCapacity(queue_capacity);
-    LOG_INFO_FMT("[DetectionInfer] Set batch size: {} (queue={})", batch_size, queue_capacity);
+    LOG_INFO_FMT("[DetectionInfer] Set batch size: {} (queue={})", batch_size, queueCapacity());
 }
 
 std::pair<int, int> DetectionInferNode::getInputSize() const {
@@ -192,7 +190,7 @@ bool DetectionInferNode::onStartup() {
     }
     if (batch_worker_) {
         // worker 用活跃客户端数动态选择 batch 上限和等待窗口。
-        // 队列随路数放大，避免 30 FPS 源在 worker 合批期间被 drop。
+        // 仅在未显式设置 queue.capacity 时根据活跃客户端数估算队列容量。
         if (!worker_client_registered_) {
             batch_worker_->addClient();
             worker_client_registered_ = true;
@@ -201,14 +199,10 @@ bool DetectionInferNode::onStartup() {
             32, static_cast<size_t>(batch_worker_->activeClients()) * 8);
         setQueueCapacity(queue_capacity);
         LOG_INFO_FMT("[DetectionInfer] Shared batch clients={} queue={}",
-                     batch_worker_->activeClients(), queue_capacity);
+                     batch_worker_->activeClients(), queueCapacity());
     }
     // 防御性清理：上一轮 stop 可能留下未满批次。
-    batch_frames_.clear();
-    batch_decision_ts_.clear();
-    batch_active_ = false;
-    batch_start_ms_ = 0;
-    // 批次超时 flush 依赖 onIdle，把空闲轮询间隔设为批次窗口
+    batch_.clear();
     setPollTimeout(batch_timeout_ms_);
     if (inference_scheduling_enabled_) {
         scheduled_pipeline_id_ = pipelineId();
@@ -245,10 +239,7 @@ void DetectionInferNode::onShutdown() {
     scheduled_node_id_.clear();
     last_detections_.clear();
     // stop 不会 flush 未满批次；丢弃半批，避免重启后旧帧混入新批次。
-    batch_frames_.clear();
-    batch_decision_ts_.clear();
-    batch_active_ = false;
-    batch_start_ms_ = 0;
+    batch_.clear();
     LOG_INFO_FMT("[DetectionInfer] Stopped");
 }
 
@@ -262,33 +253,35 @@ void DetectionInferNode::processPacket(std::shared_ptr<core::BasePacket> packet)
         broadcast(packet);
         return;
     }
-    if (packet->type != core::PacketType::DECODED_FRAME) {
-        return;
-    }
-
-    auto frame = std::static_pointer_cast<core::VideoFramePacket>(packet);
-    if (!batch_active_) {
-        batch_active_ = true;
-        batch_start_tp_ = std::chrono::steady_clock::now();
-        batch_start_ms_ = utils::TimeUtil::currentTimeMs();
-    }
-    int64_t decision_ts = utils::TimeUtil::currentTimeMs();
-    if (!batch_decision_ts_.empty() && decision_ts <= batch_decision_ts_.back()) {
-        decision_ts = batch_decision_ts_.back() + 1;
-    }
-    batch_decision_ts_.push_back(decision_ts);
-    batch_frames_.push_back(std::move(frame));
-    if (static_cast<int>(batch_frames_.size()) >= max_batch_size_.load()) {
+    // 按首帧到达时间固定本批的截止点，持续进帧时也不能延长等待窗口。
+    const auto now = std::chrono::steady_clock::now();
+    const auto decision_ms = utils::TimeUtil::currentTimeMs();
+    if (!batch_.empty() && now >= batch_.front().arrived + batch_timeout_ms_) {
         flushBatch();
     }
+    if (packet->type == core::PacketType::DECODED_FRAME) {
+        batch_.push_back({std::static_pointer_cast<core::VideoFramePacket>(packet),
+                          now, decision_ms});
+    }
+    updateBatchDeadline();
 }
 
 void DetectionInferNode::onIdle() {
-    if (!batch_active_) return;
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - batch_start_tp_).count();
-    if (elapsed >= batch_timeout_ms_.count()) {
+    updateBatchDeadline();
+}
+
+void DetectionInferNode::updateBatchDeadline() {
+    if (batch_.empty()) return;
+    if (static_cast<int>(batch_.size()) >= max_batch_size_.load()) {
         flushBatch();
+        return;
+    }
+    const auto remaining = batch_.front().arrived + batch_timeout_ms_
+                         - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero()) {
+        flushBatch();
+    } else {
+        setPollTimeout(std::chrono::ceil<std::chrono::milliseconds>(remaining));
     }
 }
 
@@ -296,17 +289,9 @@ void DetectionInferNode::onIdle() {
 // 批次处理 - 支持 CUDA Graph 快速路径
 // ============================================================
 void DetectionInferNode::flushBatch() {
-    if (batch_frames_.empty()) {
-        batch_active_ = false;
-        return;
-    }
-    auto batch_frames = std::move(batch_frames_);
-    auto batch_ts = std::move(batch_decision_ts_);
-    batch_frames_.clear();
-    batch_decision_ts_.clear();
-    batch_active_ = false;
-
-    const int actual_batch = static_cast<int>(batch_frames.size());
+    if (batch_.empty()) return;
+    setPollTimeout(batch_timeout_ms_);
+    const int actual_batch = static_cast<int>(batch_.size());
     LOG_DEBUG_FMT("[DetectionInfer] Batch collected: {}/{}", actual_batch, max_batch_size_.load());
 
     const auto makeResult = [](const std::shared_ptr<core::VideoFramePacket>& frame) {
@@ -326,22 +311,15 @@ void DetectionInferNode::flushBatch() {
     // 先按帧到达时间决定哪些帧真正推理；跳过的帧仍保留在输出序列中。
     // ai_sampler 已决策的帧直接使用标志；未决策的帧保留旧 scheduler 门控。
     std::vector<size_t> run_indices;
-    std::vector<bool> should_infer(actual_batch, true);
     const std::string pid = pipelineId();
     const bool scheduler_gate = scheduler_registered_ && inference_scheduling_enabled_;
     run_indices.reserve(actual_batch);
     for (int b = 0; b < actual_batch; ++b) {
-        bool infer = true;
-        if (batch_frames[b]->ai_sample_decided) {
-            infer = batch_frames[b]->ai_sample;
-        } else if (scheduler_gate) {
-            // 使用帧到达时间而不是媒体 PTS：目标 FPS 是墙钟口径的 GPU 预算。
-            const int64_t ts_ms = b < static_cast<int>(batch_ts.size())
-                ? batch_ts[b]
-                : static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
-            infer = core::InferenceScheduler::instance().shouldRun(pid, name_, ts_ms);
-        }
-        should_infer[b] = infer;
+        const auto& item = batch_[b];
+        const bool infer = item.frame->ai_sample_decided
+            ? item.frame->ai_sample
+            : !scheduler_gate || core::InferenceScheduler::instance().shouldRun(
+                  pid, name_, item.decision_ms);
         if (infer) run_indices.push_back(static_cast<size_t>(b));
     }
 
@@ -349,11 +327,10 @@ void DetectionInferNode::flushBatch() {
         static_cast<size_t>(actual_batch));
 
     float batch_infer_ms = 0.0f;
-    bool run_failed = false;
     if (!run_indices.empty()) {
         std::vector<std::shared_ptr<core::VideoFramePacket>> run_frames;
         run_frames.reserve(run_indices.size());
-        for (size_t idx : run_indices) run_frames.push_back(batch_frames[idx]);
+        for (size_t idx : run_indices) run_frames.push_back(batch_[idx].frame);
 
         std::vector<std::shared_ptr<core::InferenceResultPacket>> run_results;
         auto t0 = std::chrono::high_resolution_clock::now();
@@ -365,21 +342,14 @@ void DetectionInferNode::flushBatch() {
             }
         } catch (const std::exception& e) {
             // submit 超时或 worker 内推理异常：本轮结果不可用，保留上一轮缓存。
-            run_failed = true;
             LOG_ERROR_FMT("[DetectionInfer] Shared batch inference failed: {}", e.what());
         }
         auto t1 = std::chrono::high_resolution_clock::now();
         batch_infer_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
 
-        if (!run_failed) {
-            const size_t mapped = std::min(run_indices.size(), run_results.size());
-            for (size_t i = 0; i < mapped; ++i) {
-                auto& result = run_results[i];
-                const size_t batch_idx = run_indices[i];
-                if (!result) continue;
-                ordered[batch_idx] = result;
-                last_detections_[streamKey(*batch_frames[batch_idx])] = result->detections;
-            }
+        const size_t mapped = std::min(run_indices.size(), run_results.size());
+        for (size_t i = 0; i < mapped; ++i) {
+            ordered[run_indices[i]] = std::move(run_results[i]);
         }
         core::InferenceScheduler::instance().reportInference(
             pid, name_,
@@ -394,37 +364,35 @@ void DetectionInferNode::flushBatch() {
             batch_worker_->activeClients());
     }
 
-    // 跳过的帧（以及本轮推理失败的帧）复用对应流最近一次检测结果，
-    // 保证画框连续、输出帧数不减；失败时绝不能清空缓存。
+    // 按输入顺序推进每路缓存。跳帧或缺失结果只能使用该帧之前的检测框。
+    const auto completed = std::chrono::steady_clock::now();
     for (int b = 0; b < actual_batch; ++b) {
-        if (!run_failed && should_infer[b]) continue;
+        const auto& item = batch_[b];
+        const auto key = streamKey(*item.frame);
         auto& result = ordered[b];
-        if (!result) result = makeResult(batch_frames[b]);
-        result->inference_skipped = true;
-        auto it = last_detections_.find(streamKey(*batch_frames[b]));
-        if (it != last_detections_.end()) {
-            result->detections = it->second;
-            for (auto& det : result->detections) det.stale = true;
+        if (result) {
+            last_detections_[key] = result->detections;
+        } else {
+            result = makeResult(item.frame);
+            result->inference_skipped = true;
+            auto it = last_detections_.find(key);
+            if (it != last_detections_.end()) {
+                result->detections = it->second;
+                for (auto& det : result->detections) det.stale = true;
+            }
         }
+        result->cost_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            completed - item.arrived).count();
+        result->cost_time_map = item.frame->cost_time_map;
+        result->cost_time_map[name_] = result->cost_ms;
     }
-    // 推理异常时也补齐结果，避免下游因单帧失败丢帧。
-    for (int b = 0; b < actual_batch; ++b) {
-        if (!ordered[b]) ordered[b] = makeResult(batch_frames[b]);
-    }
+    batch_.clear();
 
     LOG_DEBUG_FMT("[DetectionInfer] Batch done: total={} infer={} skip={} infer_total={:.2f}ms",
                  actual_batch, run_indices.size(),
                  actual_batch - static_cast<int>(run_indices.size()), batch_infer_ms);
 
-    const auto frame_cost_map = batch_frames.front()->cost_time_map;
-    const uint64_t now_ms = utils::TimeUtil::currentTimeMs();
-    for (auto& result : ordered) {
-        if (!result) continue;
-        result->cost_ms = now_ms - batch_start_ms_;
-        result->cost_time_map = frame_cost_map;
-        result->cost_time_map.insert({name_, result->cost_ms});
-        broadcast(result);
-    }
+    for (auto& result : ordered) broadcast(std::move(result));
 }
 
 // ============================================================
@@ -463,7 +431,8 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
     }
 
     if (!engine_) {
-        // Mock 模式
+        // 显式空类别列表无法生成模拟检测框，仍为每帧返回有效的空结果。
+        if (class_names_.empty()) return results;
         for (int b = 0; b < actual_batch; ++b) {
             int frame_count = mock_frame_count_.fetch_add(1);
             for (int i = 0; i < 3; ++i) {

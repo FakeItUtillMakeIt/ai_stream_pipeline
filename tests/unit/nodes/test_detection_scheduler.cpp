@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -609,4 +610,140 @@ TEST_F(DetectionSchedulerTest, BatchedExistingModelStillFallsBackToMockWhenUnsup
     infer->stop();
 
     std::remove(path.c_str());
+}
+
+TEST_F(DetectionSchedulerTest, EmptyMockClassesReturnEmptyResults) {
+    DetectionInferNode infer;
+    ASSERT_TRUE(infer.configure("empty", {
+        {"detector_config", {{"model_class_names", nlohmann::json::array()}}}
+    }));
+    auto out = infer.processBatchForShared({makeFrame(1, 40), makeFrame(2, 80)});
+    ASSERT_EQ(out.size(), 2u);
+    for (const auto& result : out) {
+        ASSERT_TRUE(result);
+        EXPECT_TRUE(result->detections.empty());
+    }
+}
+
+TEST_F(DetectionSchedulerTest, SkippedFrameOnlyReusesEarlierDetections) {
+    DetectionInferNode infer;
+    infer.setBatchInferenceEnabled(false);
+    infer.setBatchSize(4);
+    auto collect = std::make_shared<CollectNode>();
+    infer.addDownstream(collect);
+    for (int i = 0; i < 4; ++i) {
+        auto frame = makeFrame(i, i * 40);
+        frame->ai_sample_decided = true;
+        frame->ai_sample = i == 1 || i == 3;
+        infer.processPacket(frame);
+    }
+    ASSERT_EQ(collect->size(), 4u);
+    auto result = [&](size_t i) {
+        return std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->at(i));
+    };
+    EXPECT_TRUE(result(0)->inference_skipped);
+    EXPECT_TRUE(result(0)->detections.empty());
+    for (int i = 1; i < 4; ++i) ASSERT_FALSE(result(i)->detections.empty());
+    EXPECT_NE(result(1)->detections.front().x, result(3)->detections.front().x);
+    EXPECT_EQ(result(2)->detections.front().x, result(1)->detections.front().x);
+    EXPECT_TRUE(result(2)->detections.front().stale);
+    EXPECT_FALSE(result(1)->detections.front().stale);
+}
+
+TEST_F(DetectionSchedulerTest, InterleavedStreamsKeepIndependentDetectionHistory) {
+    DetectionInferNode infer;
+    infer.setBatchInferenceEnabled(false);
+    infer.setBatchSize(2);
+    auto collect = std::make_shared<CollectNode>();
+    infer.addDownstream(collect);
+    for (int i = 0; i < 4; ++i) {
+        auto frame = makeFrame(i, i * 40);
+        frame->stream_id = i % 2 + 1;
+        frame->source_id = i % 2 == 0 ? "cam1" : "cam2";
+        frame->ai_sample_decided = true;
+        frame->ai_sample = i == 0 || i == 3;
+        infer.processPacket(frame);
+    }
+    auto end = std::make_shared<core::BasePacket>();
+    end->type = core::PacketType::STREAM_END;
+    infer.processPacket(end);
+    ASSERT_EQ(collect->size(), 5u);
+    auto result = [&](size_t i) {
+        return std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->at(i));
+    };
+    EXPECT_TRUE(result(1)->detections.empty());
+    ASSERT_FALSE(result(0)->detections.empty());
+    ASSERT_FALSE(result(2)->detections.empty());
+    EXPECT_EQ(result(2)->detections.front().x, result(0)->detections.front().x);
+    EXPECT_TRUE(result(2)->inference_skipped);
+}
+
+TEST_F(DetectionSchedulerTest, PerFrameCostsPreserveUpstreamMetrics) {
+    DetectionInferNode infer;
+    infer.setBatchInferenceEnabled(false);
+    infer.setBatchSize(2);
+    auto collect = std::make_shared<CollectNode>();
+    infer.addDownstream(collect);
+    for (int i = 0; i < 2; ++i) {
+        auto frame = makeFrame(i, i * 40);
+        frame->cost_time_map["decode"] = 10 + i;
+        infer.processPacket(frame);
+        if (i == 0) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    // 若测试进程被抢占超过合批窗口，交付剩余的帧。
+    auto end = std::make_shared<core::BasePacket>();
+    end->type = core::PacketType::STREAM_END;
+    infer.processPacket(end);
+    ASSERT_EQ(collect->size(), 3u);
+    EXPECT_EQ(collect->at(0)->cost_time_map.at("decode"), 10u);
+    EXPECT_EQ(collect->at(1)->cost_time_map.at("decode"), 11u);
+    EXPECT_GT(collect->at(0)->cost_ms, collect->at(1)->cost_ms);
+    EXPECT_EQ(collect->at(1)->cost_time_map.at(infer.getName()), collect->at(1)->cost_ms);
+}
+
+TEST_F(DetectionSchedulerTest, BatchDeadlineDoesNotRequireIdle) {
+    DetectionInferNode infer;
+    infer.setBatchInferenceEnabled(false);
+    infer.setBatchSize(16);
+    auto collect = std::make_shared<CollectNode>();
+    infer.addDownstream(collect);
+    // 模拟 worker 一直有数据可读，从不触发 onIdle。
+    infer.processPacket(makeFrame(1, 40));
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    infer.processPacket(makeFrame(2, 80));
+    ASSERT_EQ(collect->size(), 1u);
+    EXPECT_EQ(collect->at(0)->frame_id, 1);
+}
+
+TEST_F(DetectionSchedulerTest, ExplicitQueueCapacitySurvivesSharedWorkerStartup) {
+    std::promise<void> entered, release;
+    auto gate = release.get_future().share();
+    auto worker = std::make_shared<SharedBatchWorker>("capacity", 2, 0,
+        [&](const auto& frames) {
+            if (frames.front()->frame_id == 1) {
+                entered.set_value();
+                gate.wait_for(std::chrono::seconds(3));
+            }
+            return echoInference(frames);
+        });
+    auto infer = std::make_shared<DetectionInferNode>();
+    infer->setName("capacity_test");
+    ASSERT_TRUE(infer->configure("capacity_test", {
+        {"queue", {{"capacity", 2}, {"drop_policy", "drop_newest"}}},
+        {"detector_config", {{"batch_size", 8}, {"batch_inference", true}}}
+    }));
+    infer->setBatchWorkerForTest(worker);
+    auto collect = std::make_shared<CollectNode>();
+    infer->addDownstream(collect);
+    ASSERT_TRUE(infer->start());
+    infer->pushData(makeFrame(1, 40));
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    auto& metrics = core::MetricsCollector::instance();
+    const auto before = metrics.getNodeMetrics("", "capacity_test").dropped_packets;
+    for (int i = 2; i <= 5; ++i) infer->pushData(makeFrame(i, i * 40));
+    EXPECT_EQ(metrics.getNodeMetrics("", "capacity_test").dropped_packets - before, 2u);
+    release.set_value();
+    EXPECT_TRUE(waitUntil([&] { return collect->size() >= 3; }));
+    infer->stop();
+    EXPECT_EQ(collect->size(), 3u);
 }

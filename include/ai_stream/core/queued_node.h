@@ -49,9 +49,12 @@ public:
     }
 
     bool configure(const std::string& node_id, const nlohmann::json& params) final {
+        configured_capacity_ = 0;
         if (params.contains("queue") && params["queue"].is_object()) {
             const auto& q = params["queue"];
-            queue_capacity_ = static_cast<size_t>(std::max(1, q.value("capacity", static_cast<int>(queue_capacity_))));
+            if (q.contains("capacity")) {
+                configured_capacity_ = static_cast<size_t>(std::max(1, q.at("capacity").get<int>()));
+            }
             push_timeout_ms_ = q.value("push_timeout_ms", push_timeout_ms_);
             std::string policy = q.value("drop_policy", std::string("drop_newest"));
             if (policy == "drop_oldest") {
@@ -84,7 +87,7 @@ public:
             std::lock_guard<std::mutex> lock(lifecycle_mutex_);
             shutdown_done_ = false;   // 新一轮生命周期，允许 onShutdown 再次执行
         }
-        queue_.setMaxSize(queue_capacity_);
+        queue_.setMaxSize(queueCapacity());
         queue_.reset();
         this->running_ = true;
         worker_ = std::thread(&QueuedNode::workerLoop, this);
@@ -128,10 +131,13 @@ protected:
     // 调整空闲轮询间隔（影响 onIdle 的调用频率与批次 flush 时延）
     void setPollTimeout(std::chrono::milliseconds timeout) { poll_timeout_ = timeout; }
 
-    // 运行时调整队列容量（需在 start 前调用）
+    // 派生类在配置或启动阶段提供默认值，显式 queue.capacity 始终优先。
     void setQueueCapacity(size_t capacity) {
-        queue_capacity_ = capacity;
-        queue_.setMaxSize(capacity);
+        default_capacity_ = std::max<size_t>(1, capacity);
+    }
+
+    size_t queueCapacity() const {
+        return configured_capacity_ ? configured_capacity_ : default_capacity_;
     }
 
     // 生命周期钩子：资源初始化/释放（对应原 start/stop 中的非线程逻辑）
@@ -181,7 +187,8 @@ private:
 
     BoundedQueue<std::shared_ptr<BasePacket>> queue_{64};
     std::thread worker_;
-    size_t queue_capacity_ = 64;
+    size_t default_capacity_ = 64;
+    size_t configured_capacity_ = 0;
     DropPolicy drop_policy_ = DropPolicy::DROP_NEWEST;
     int push_timeout_ms_ = 10;
     std::chrono::milliseconds poll_timeout_{100};

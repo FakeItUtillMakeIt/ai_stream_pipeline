@@ -180,6 +180,7 @@ public:
     }
 
 private:
+    void updateBatchDeadline();
     void flushBatch();
     bool initEngine(const std::string& engine_path);
 
@@ -315,11 +316,12 @@ private:
     };
 
     // 批次收集（仅在 worker 线程内访问，无需锁）
-    std::vector<std::shared_ptr<core::VideoFramePacket>> batch_frames_;
-    std::chrono::steady_clock::time_point batch_start_tp_;
-    uint64_t batch_start_ms_ = 0;
-    bool batch_active_ = false;
-
+    struct PendingFrame {
+        std::shared_ptr<core::VideoFramePacket> frame;
+        std::chrono::steady_clock::time_point arrived;
+        int64_t decision_ms;  // 调度使用到达时的墙钟时间，避免媒体 PTS 回退
+    };
+    std::vector<PendingFrame> batch_;
     std::chrono::milliseconds batch_timeout_ms_{20};
     std::atomic<int> max_batch_size_{1};
 
@@ -334,9 +336,6 @@ private:
     std::string scheduled_node_id_;
     std::unordered_map<std::string, std::vector<core::InferenceResultPacket::BBox>>
         last_detections_;
-    // 调度使用帧到达本节点的墙钟时间（与 GPU 负载的时间口径一致），
-    // 不直接使用媒体 PTS：B 帧解码顺序或文件循环会让 PTS 回退。
-    std::vector<int64_t> batch_decision_ts_;
 
     // 置信度阈值（全局）
     float confidence_threshold_ = 0.25f;
