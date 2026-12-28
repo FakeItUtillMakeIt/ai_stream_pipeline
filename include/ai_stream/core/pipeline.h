@@ -22,7 +22,9 @@ public:
     ~Pipeline();
 
     // 从 JSON 配置构建管道
-    bool buildFromJson(const nlohmann::json& config);
+    bool buildFromJson(const nlohmann::json& config, bool publish_metrics = true);
+    // 覆盖重建时延迟到候选图接管后再发布，避免覆盖运行中管道的指标。
+    void publishMetrics() const;
     
     // 启动/停止管道
     bool start();

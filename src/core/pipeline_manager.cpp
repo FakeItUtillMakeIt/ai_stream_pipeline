@@ -17,7 +17,13 @@ namespace ai_stream
             stop();
         }
 
-        bool Pipeline::buildFromJson(const nlohmann::json &config)
+        void Pipeline::publishMetrics() const
+        {
+            for (const auto& [id, node] : nodes_)
+                MetricsCollector::instance().setNodeType(id_, id, node->getType());
+        }
+
+        bool Pipeline::buildFromJson(const nlohmann::json &config, bool publish_metrics)
         {
             ScopedLogContext log_ctx(id_, "pipeline");
             build_error_.clear();
@@ -47,6 +53,10 @@ namespace ai_stream
                     return false;
                 }
 
+                if (config["nodes"].empty()) {
+                    build_error_ = "管道至少需要一个节点";
+                    return false;
+                }
                 for (const auto &node_cfg : config["nodes"])
                 {
                     std::string id = node_cfg.value("id", "");
@@ -91,7 +101,6 @@ namespace ai_stream
                     // 节点名统一为配置 id：日志/指标/producer_id 均以此区分同类节点实例
                     node->setName(id);
                     node->setType(type);
-                    core::MetricsCollector::instance().setNodeType(id_, id, type);
 
                     nodes_[id] = node;
                     LOG_INFO_FMT("[Pipeline {}] Created node: {} (type: {})", id_, id, type);
@@ -168,6 +177,7 @@ namespace ai_stream
                 {
                     node->setPipeline(weak_self);
                 }
+                if (publish_metrics) publishMetrics();
 
                 return true;
             }
@@ -228,6 +238,7 @@ namespace ai_stream
         bool Pipeline::start()
         {
             ScopedLogContext log_ctx(id_, "pipeline");
+            if (topo_order_.empty()) return false;
             if (running_)
             {
                 bool any_running = false;

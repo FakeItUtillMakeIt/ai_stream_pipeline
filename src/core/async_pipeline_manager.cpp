@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include <stdexcept>
 #include <algorithm>
 
 #ifdef WITH_CUDA
@@ -37,7 +38,10 @@ AsyncPipelineManager::AsyncPipelineManager() {
 }
 
 AsyncPipelineManager::~AsyncPipelineManager() {
-    running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        running_ = false;
+    }
     task_cv_.notify_all();
 
     if (worker_thread_.joinable()) {
@@ -58,144 +62,104 @@ AsyncPipelineManager::~AsyncPipelineManager() {
 }
 
 std::string AsyncPipelineManager::loadPipelineAsync(const std::string& config_path) {
-    auto task = std::make_unique<PipelineTask>();
-    task->type = PipelineTask::Type::LOAD;
-    task->config_path = config_path;
-    task->promise = std::make_shared<std::promise<std::string>>();
-
-    auto future = task->promise->get_future();
-    {
-        std::lock_guard<std::mutex> lock(task_mutex_);
-        task_queue_.push(std::move(task));
-    }
-    task_cv_.notify_one();
-
     try {
+        std::ifstream file(config_path);
+        auto config = nlohmann::json::parse(file);
+        auto task = std::make_unique<PipelineTask>();
+        task->type = PipelineTask::Type::LOAD;
+        task->pipeline_id = config.value("id", "pipeline_" +
+            std::to_string(std::hash<std::string>{}(config_path)));
+        task->config = std::move(config);
+        task->promise = std::make_shared<std::promise<std::string>>();
+        auto future = task->promise->get_future();
+        if (!enqueueLoad(std::move(task), false)) return {};
         return future.get();
     } catch (const std::exception& e) {
         LOG_ERROR_FMT("[AsyncPipelineManager] Failed to load pipeline: {}", e.what());
-        return "";
+        return {};
     }
 }
 
-std::string AsyncPipelineManager::loadPipelineFromJsonAsync(const nlohmann::json& config) {
-    if (!config.is_object() || !config.contains("id") || !config["id"].is_string()) {
-        LOG_ERROR_FMT("[AsyncPipelineManager] Invalid config: missing 'id'");
-        return "";
-    }
-    std::string pipeline_id = config["id"].get<std::string>();
-    if (pipeline_id.empty()) {
-        return "";
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (states_.count(pipeline_id)) {
-            LOG_ERROR_FMT("[AsyncPipelineManager] Pipeline id already exists: {}", pipeline_id);
-            return "";
-        }
-        states_[pipeline_id] = PipelineState::LOADING;
-    }
-
+std::string AsyncPipelineManager::loadPipelineFromJsonAsync(
+        const nlohmann::json& config, bool replace, Commit commit) {
+    if (!config.contains("id") || !config["id"].is_string()) return {};
+    const auto id = config["id"].get<std::string>();
     auto task = std::make_unique<PipelineTask>();
     task->type = PipelineTask::Type::LOAD;
-    task->pipeline_id = pipeline_id;
+    task->pipeline_id = id;
     task->config = config;
-
-    {
-        std::lock_guard<std::mutex> lock(task_mutex_);
-        task_queue_.push(std::move(task));
-    }
-    task_cv_.notify_one();
-
-    LOG_INFO_FMT("[AsyncPipelineManager] Load task submitted for pipeline: {}", pipeline_id);
-    return pipeline_id;
+    task->commit = std::move(commit);
+    return enqueueLoad(std::move(task), replace) ? id : std::string();
 }
 
-bool AsyncPipelineManager::startPipelineAsync(const std::string& pipeline_id) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!states_.count(pipeline_id)) {
-            return false;
-        }
-    }
-
-    auto task = std::make_unique<PipelineTask>();
-    task->type = PipelineTask::Type::START;
-    task->pipeline_id = pipeline_id;
-
-    {
-        std::lock_guard<std::mutex> lock(task_mutex_);
-        task_queue_.push(std::move(task));
-    }
-    task_cv_.notify_one();
-    return true;
-}
-
-bool AsyncPipelineManager::stopPipelineAsync(const std::string& pipeline_id) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!states_.count(pipeline_id)) {
-            return false;
-        }
-    }
-
-    auto task = std::make_unique<PipelineTask>();
-    task->type = PipelineTask::Type::STOP;
-    task->pipeline_id = pipeline_id;
-
-    {
-        std::lock_guard<std::mutex> lock(task_mutex_);
-        task_queue_.push(std::move(task));
-    }
-    task_cv_.notify_one();
-    return true;
-}
-
-bool AsyncPipelineManager::removePipeline(const std::string& pipeline_id) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!states_.count(pipeline_id)) {
-            return false;
-        }
-    }
-
-    auto task = std::make_unique<PipelineTask>();
-    task->type = PipelineTask::Type::REMOVE;
-    task->pipeline_id = pipeline_id;
-
-    {
-        std::lock_guard<std::mutex> lock(task_mutex_);
-        task_queue_.push(std::move(task));
-    }
-    task_cv_.notify_one();
-    return true;
-}
-
-bool AsyncPipelineManager::getPipelineState(const std::string& pipeline_id) const {
+bool AsyncPipelineManager::enqueueLoad(std::unique_ptr<PipelineTask> task, bool replace) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = pipelines_.find(pipeline_id);
-    if (it != pipelines_.end() && it->second) {
-        return it->second->isRunning();
-    }
-    return false;
+    const auto& id = task->pipeline_id;
+    if (!running_ || id.empty() || removing_.count(id) || loading_.count(id)) return false;
+    if (pipelines_.count(id) && !replace) return false;
+    // 重建是一项任务，旧实例保留到新图构建成功。失败的首次加载允许同名重试。
+    task->load = std::make_shared<LoadResult>();
+    loading_[id] = task->load;
+    states_.try_emplace(id, PipelineState::LOADING);
+    last_errors_.erase(id);
+    task_queue_.push(std::move(task));
+    task_cv_.notify_one();
+    return true;
+}
+
+bool AsyncPipelineManager::enqueueControl(PipelineTask::Type type, const std::string& id,
+                                          Commit commit) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!running_ || !states_.count(id) || removing_.count(id)) return false;
+    if (type == PipelineTask::Type::REMOVE) removing_.insert(id);
+    else if (!pipelines_.count(id) && !loading_.count(id)) return false;
+    auto task = std::make_unique<PipelineTask>();
+    task->type = type;
+    task->pipeline_id = id;
+    task->commit = std::move(commit);
+    auto pending = loading_.find(id);
+    if (pending != loading_.end()) task->load = pending->second;
+    else last_errors_.erase(id);
+    task_queue_.push(std::move(task));
+    task_cv_.notify_one();
+    return true;
+}
+
+bool AsyncPipelineManager::startPipelineAsync(const std::string& id, Commit commit) {
+    return enqueueControl(PipelineTask::Type::START, id, std::move(commit));
+}
+
+bool AsyncPipelineManager::stopPipelineAsync(const std::string& id, Commit commit) {
+    return enqueueControl(PipelineTask::Type::STOP, id, std::move(commit));
+}
+
+bool AsyncPipelineManager::removePipeline(const std::string& id, Commit commit) {
+    return enqueueControl(PipelineTask::Type::REMOVE, id, std::move(commit));
+}
+
+AsyncPipelineManager::Status AsyncPipelineManager::status(const std::string& id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto state = states_.find(id);
+    if (state == states_.end()) return {};
+    Status result;
+    const auto pipeline = pipelines_.find(id);
+    result.running = pipeline != pipelines_.end() && pipeline->second->isRunning();
+    result.state = loading_.count(id) ? PipelineState::LOADING : state->second;
+    if (result.state == PipelineState::RUNNING && !result.running)
+        result.state = PipelineState::STOPPED; // STREAM_END 自停
+    const auto error = last_errors_.find(id);
+    if (error != last_errors_.end() && result.state != PipelineState::LOADING)
+        result.last_error = error->second;
+    return result;
+}
+
+bool AsyncPipelineManager::getPipelineState(const std::string& id) const {
+    return status(id).running;
 }
 
 AsyncPipelineManager::PipelineState AsyncPipelineManager::getPipelineLifecycleState(
-    const std::string& pipeline_id) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = states_.find(pipeline_id);
-    if (it == states_.end()) {
-        return PipelineState::UNKNOWN;
-    }
-    // 运行状态以 Pipeline 实际状态为准（节点可能因 STREAM_END 自停）
-    if (it->second == PipelineState::RUNNING) {
-        auto pit = pipelines_.find(pipeline_id);
-        if (pit == pipelines_.end() || !pit->second || !pit->second->isRunning()) {
-            return PipelineState::STOPPED;
-        }
-    }
-    return it->second;
+    const std::string& id) const {
+    return status(id).state;
 }
 
 bool AsyncPipelineManager::hasPipeline(const std::string& pipeline_id) const {
@@ -219,11 +183,6 @@ std::vector<std::string> AsyncPipelineManager::getAllPipelineIds() const {
     return ids;
 }
 
-void AsyncPipelineManager::setLifecycleState(const std::string& pipeline_id, PipelineState state) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    states_[pipeline_id] = state;
-}
-
 AsyncPipelineManager::ResourceStats AsyncPipelineManager::getResourceStats() const {
     ResourceStats stats;
     stats.gpu_memory_mb = gpu_memory_mb_.load();
@@ -240,228 +199,119 @@ AsyncPipelineManager::ResourceStats AsyncPipelineManager::getResourceStats() con
 }
 
 void AsyncPipelineManager::taskWorker() {
-    while (running_) {
+    for (;;) {
         std::unique_ptr<PipelineTask> task;
         {
-            std::unique_lock<std::mutex> lock(task_mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
             task_cv_.wait(lock, [this] { return !task_queue_.empty() || !running_; });
-
-            if (!running_ && task_queue_.empty()) {
-                break;
-            }
-
+            if (task_queue_.empty()) break;
             task = std::move(task_queue_.front());
             task_queue_.pop();
         }
-
         processTask(*task);
     }
 }
 
+void AsyncPipelineManager::failLoad(PipelineTask& task, const std::string& reason) {
+    const auto& id = task.pipeline_id;
+    LOG_ERROR_FMT("[AsyncPipelineManager] Load failed '{}': {}", id, reason);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        loading_.erase(id);
+        if (!pipelines_.count(id)) states_[id] = PipelineState::LOAD_FAILED;
+        last_errors_[id] = reason;
+    }
+    if (task.promise) task.promise->set_value("");
+}
+
 void AsyncPipelineManager::processTask(PipelineTask& task) {
-    // 复用 worker 线程：按任务所属管道注入日志上下文
-    ScopedLogContext log_ctx(task.pipeline_id, "async");
+    using Type = PipelineTask::Type;
+    const auto& id = task.pipeline_id;
+    ScopedLogContext log_ctx(id, "async");
     try {
-        switch (task.type) {
-            case PipelineTask::Type::LOAD:
-                processLoadTask(task);
-                break;
-
-            case PipelineTask::Type::START: {
-                LOG_INFO_FMT("[AsyncPipelineManager] Starting pipeline: {}", task.pipeline_id);
-
-                std::shared_ptr<Pipeline> pipeline;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    auto it = pipelines_.find(task.pipeline_id);
-                    if (it != pipelines_.end()) {
-                        pipeline = it->second;
-                    }
-                }
-
-                if (pipeline) {
-                    if (pipeline->isRunning()) {
-                        LOG_INFO_FMT("[AsyncPipelineManager] Pipeline already running: {}", task.pipeline_id);
-                        break;
-                    }
-
-                    // P2 容量准入：路数与 GPU 空闲显存不足时拒绝启动，
-                    // 避免先 OOM/卡死再排障。阈值可用环境变量调整。
-                    // 路数在 load 阶段已限制；这里排除自身，主要检查启动瞬时的 GPU 余量。
-                    int loaded = 0;
-                    {
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        for (const auto& [_, state] : states_) {
-                            if (state != PipelineState::LOAD_FAILED) loaded++;
-                        }
-                    }
-                    int free_mb = gpu_free_mb_.load();
-#ifdef WITH_CUDA
-                    {
-                        size_t free_mem = 0, total_mem = 0;
-                        if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
-                            free_mb = static_cast<int>(free_mem / (1024 * 1024));
-                        }
-                    }
-#endif
-                    auto admission = InferenceScheduler::instance().canAdmit(
-                        std::max(0, loaded - 1), free_mb);
-                    if (!admission.ok) {
-                        setLifecycleState(task.pipeline_id, PipelineState::STOPPED);
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            last_errors_[task.pipeline_id] = admission.reason;
-                        }
-                        LOG_ERROR_FMT("[AsyncPipelineManager] Start rejected '{}': {}",
-                                      task.pipeline_id, admission.reason);
-                        break;
-                    }
-
-                    if (pipeline->start()) {
-                        setLifecycleState(task.pipeline_id, PipelineState::RUNNING);
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            last_errors_.erase(task.pipeline_id);
-                        }
-                        LOG_INFO_FMT("[AsyncPipelineManager] Pipeline started: {}", task.pipeline_id);
-                    } else {
-                        setLifecycleState(task.pipeline_id, PipelineState::STOPPED);
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            last_errors_[task.pipeline_id] = "启动失败，请查看服务日志";
-                        }
-                        LOG_ERROR_FMT("[AsyncPipelineManager] Failed to start pipeline: {}", task.pipeline_id);
-                    }
-                } else {
-                    LOG_ERROR_FMT("[AsyncPipelineManager] Pipeline not found: {}", task.pipeline_id);
-                }
-                break;
-            }
-
-            case PipelineTask::Type::STOP: {
-                LOG_INFO_FMT("[AsyncPipelineManager] Stopping pipeline: {}", task.pipeline_id);
-
-                std::shared_ptr<Pipeline> pipeline;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    auto it = pipelines_.find(task.pipeline_id);
-                    if (it != pipelines_.end()) {
-                        pipeline = it->second;
-                    }
-                }
-
-                if (pipeline) {
-                    pipeline->stop();
-                    setLifecycleState(task.pipeline_id, PipelineState::STOPPED);
-                    LOG_INFO_FMT("[AsyncPipelineManager] Pipeline stopped: {}", task.pipeline_id);
-                } else {
-                    LOG_ERROR_FMT("[AsyncPipelineManager] Pipeline not found: {}", task.pipeline_id);
-                }
-                break;
-            }
-
-            case PipelineTask::Type::REMOVE: {
-                LOG_INFO_FMT("[AsyncPipelineManager] Removing pipeline: {}", task.pipeline_id);
-
-                std::shared_ptr<Pipeline> pipeline;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    states_.erase(task.pipeline_id);
-                    last_errors_.erase(task.pipeline_id);
-                    auto it = pipelines_.find(task.pipeline_id);
-                    if (it != pipelines_.end()) {
-                        pipeline = it->second;
-                        pipelines_.erase(it);
-                    }
-                }
-
-                if (pipeline) {
-                    if (pipeline->isRunning()) {
-                        pipeline->stop();
-                    }
-                    // 清理该管道的指标，避免 metrics_ 随反复创建/销毁无界增长
-                    MetricsCollector::instance().reset(task.pipeline_id);
-                    LOG_INFO_FMT("[AsyncPipelineManager] Pipeline removed: {}", task.pipeline_id);
-                } else {
-                    LOG_ERROR_FMT("[AsyncPipelineManager] Pipeline not found: {}", task.pipeline_id);
-                }
-                break;
-            }
+        if (task.type == Type::LOAD) {
+            processLoadTask(task);
+            return;
         }
+        std::shared_ptr<Pipeline> pipeline;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            // 新图失败时，随它提交的启停命令不能作用于保留下来的旧图。
+            if (task.type != Type::REMOVE && task.load && !task.load->succeeded) return;
+            auto it = pipelines_.find(id);
+            if (it != pipelines_.end()) pipeline = it->second;
+        }
+        if (task.type == Type::REMOVE) {
+            if (task.commit && !task.commit()) throw std::runtime_error("删除记录未能保存");
+            if (pipeline) pipeline->stop();
+            MetricsCollector::instance().reset(id);
+            std::lock_guard<std::mutex> lock(mutex_);
+            pipelines_.erase(id);
+            states_.erase(id);
+            removing_.erase(id);
+            last_errors_.erase(id);
+            return;
+        }
+        if (!pipeline) return;
+
+        const bool start = task.type == Type::START;
+        const bool starting = start && !pipeline->isRunning();
+        if (starting) {
+            auto admission = admissionFor(id);
+            if (!admission.ok) throw std::runtime_error(admission.reason);
+            if (!pipeline->start()) throw std::runtime_error("启动失败，请查看服务日志");
+        } else if (!start) {
+            pipeline->stop();
+        }
+        const bool saved = !task.commit || task.commit();
+        if (!saved && starting) pipeline->stop();
+        std::lock_guard<std::mutex> lock(mutex_);
+        states_[id] = start && (saved || !starting) ? PipelineState::RUNNING : PipelineState::STOPPED;
+        if (saved) last_errors_.erase(id);
+        else last_errors_[id] = "运行状态未能保存";
     } catch (const std::exception& e) {
-        LOG_ERROR_FMT("[AsyncPipelineManager] Exception in task processing: {}", e.what());
+        if (task.type == Type::LOAD) {
+            failLoad(task, e.what());
+            return;
+        }
+        LOG_ERROR_FMT("[AsyncPipelineManager] Task failed '{}': {}", id, e.what());
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (task.type == Type::REMOVE) removing_.erase(id);
+        last_errors_[id] = e.what();
     }
 }
 
-void AsyncPipelineManager::processLoadTask(PipelineTask& task) {
-    // 1. 获取配置：内联 JSON 优先，否则从文件读取
-    nlohmann::json config;
-    if (!task.config.is_null()) {
-        config = task.config;
-    } else {
-        LOG_INFO_FMT("[AsyncPipelineManager] Loading pipeline from: {}", task.config_path);
-        std::ifstream file(task.config_path);
-        if (!file.is_open()) {
-            LOG_ERROR_FMT("[AsyncPipelineManager] Failed to open config: {}", task.config_path);
-            if (task.promise) task.promise->set_value("");
-            return;
-        }
-        try {
-            config = nlohmann::json::parse(file);
-        } catch (const std::exception& e) {
-            LOG_ERROR_FMT("[AsyncPipelineManager] Failed to parse config: {}", e.what());
-            if (task.promise) task.promise->set_value("");
-            return;
-        }
+InferenceScheduler::Admission AsyncPipelineManager::admissionFor(const std::string& id) const {
+    int others = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // 只有 worker 创建的实例占用容量。排队任务和同名旧实例不重复计数。
+        others = static_cast<int>(pipelines_.size() - pipelines_.count(id));
     }
+    int free_mb = gpu_free_mb_.load();
+#ifdef WITH_CUDA
+    size_t free_mem = 0, total_mem = 0;
+    if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess)
+        free_mb = static_cast<int>(free_mem / (1024 * 1024));
+#endif
+    return InferenceScheduler::instance().canAdmit(others, free_mb);
+}
 
-    auto failLoad = [&](const std::string& reason) {
-        LOG_ERROR_FMT("[AsyncPipelineManager] {}", reason);
-        if (!task.pipeline_id.empty()) {
-            setLifecycleState(task.pipeline_id, PipelineState::LOAD_FAILED);
-        }
-        if (task.promise) task.promise->set_value("");
-    };
-
-    // 2. 兼容两种格式：{"id", "graph":{nodes,edges}} 与扁平 {id, nodes, edges}
-    std::string pipeline_id = task.pipeline_id.empty()
-        ? config.value("id", "pipeline_" + std::to_string(std::hash<std::string>{}(task.config_path)))
-        : task.pipeline_id;
+void AsyncPipelineManager::processLoadTask(PipelineTask& task) {
+    const auto& pipeline_id = task.pipeline_id;
+    const auto& config = task.config;
     nlohmann::json graph = config.contains("graph") ? config["graph"] : config;
 
-    // 2.5 容量准入放在加载模型之前：build 阶段就会分配引擎/显存，
-    // 等 start 再拒绝已经太晚。已加载（含停止待命）的管道也计入路数。
-    {
-        int loaded = 0;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (const auto& [_, state] : states_) {
-                if (state != PipelineState::LOAD_FAILED) loaded++;
-            }
-        }
-        int free_mb = gpu_free_mb_.load();
-#ifdef WITH_CUDA
-        {
-            size_t free_mem = 0, total_mem = 0;
-            if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
-                free_mb = static_cast<int>(free_mem / (1024 * 1024));
-            }
-        }
-#endif
-        auto admission = InferenceScheduler::instance().canAdmit(loaded, free_mb);
-        if (!admission.ok) {
-            if (!pipeline_id.empty()) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                last_errors_[pipeline_id] = admission.reason;
-            }
-            failLoad(admission.reason);
-            return;
-        }
-    }
+    auto admission = admissionFor(pipeline_id);
+    if (!admission.ok) return failLoad(task, admission.reason);
 
-    // 3. 【加速优化】动态批处理配置：根据 GPU 显存自动调整推理节点 batch_size
+    // 动态批处理配置：根据 GPU 显存自动调整推理节点 batch_size
     if (config.contains("optimization")) {
         const auto& opt_cfg = config["optimization"];
+        if (!opt_cfg.is_object() ||
+            (opt_cfg.contains("auto_batch") && !opt_cfg["auto_batch"].is_boolean())) {
+            return failLoad(task, "optimization 必须是对象，auto_batch 必须是布尔值");
+        }
         if (opt_cfg.value("auto_batch", false)) {
             int recommended_batch = 1;
             size_t free_mem_mb = 0;
@@ -528,18 +378,27 @@ void AsyncPipelineManager::processLoadTask(PipelineTask& task) {
         }
     }
 
-    // 4. 构建流水线
+    // 先构建候选图，再切换实例
     auto pipeline = std::make_shared<Pipeline>(pipeline_id);
-    if (!pipeline->buildFromJson(graph)) {
-        failLoad("Failed to build pipeline: " + pipeline_id);
-        return;
-    }
+    if (!pipeline->buildFromJson(graph, false)) return failLoad(task, pipeline->buildError());
+    if (task.commit && !task.commit()) return failLoad(task, "配置保存失败");
 
+    std::shared_ptr<Pipeline> old;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = pipelines_.find(pipeline_id);
+        if (it != pipelines_.end()) old = it->second;
+    }
+    if (old) old->stop();
+    MetricsCollector::instance().reset(pipeline_id);
+    pipeline->publishMetrics();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         pipelines_[pipeline_id] = pipeline;
         states_[pipeline_id] = PipelineState::STOPPED;
         last_errors_.erase(pipeline_id);
+        task.load->succeeded = true;
+        loading_.erase(pipeline_id);
     }
 
     LOG_INFO_FMT("[AsyncPipelineManager] Pipeline loaded: {}", pipeline_id);
