@@ -104,6 +104,10 @@ bool InferenceScheduler::shouldRun(const std::string& pipeline_id,
     if (it == nodes_.end()) return true;
 
     auto& st = it->second;
+    const bool first = st.infer_count == 0;
+    const bool backward = !first && now_ms < st.last_seen_ms;
+    const bool jumped = !first && !backward && now_ms - st.last_seen_ms > 5000;
+    st.last_seen_ms = now_ms;
     if (st.target_fps <= 0.0) {
         st.last_run_ms = now_ms;
         st.infer_count++;
@@ -111,16 +115,13 @@ bool InferenceScheduler::shouldRun(const std::string& pipeline_id,
     }
 
     const double interval_ms = 1000.0 / st.target_fps;
-    const bool first = st.last_run_ms <= 0;
-    const bool backward = !first && now_ms < st.last_run_ms;
-    const bool jumped = !first && !backward && (now_ms - st.last_run_ms) > 5000;
-    const bool stale = first || backward || jumped;
-    if (stale || static_cast<double>(now_ms - st.last_run_ms) >= interval_ms) {
-        if (stale) {
-            st.stale_count++;
-            if (backward) st.backward_count++;
-            if (jumped) st.jump_count++;
-        }
+    // 时钟异常按相邻输入判断；长时间未执行推理可能只是预算低，不能绕过限频。
+    if (first || backward || jumped) {
+        st.stale_count++;
+        if (backward) st.backward_count++;
+        if (jumped) st.jump_count++;
+    }
+    if (first || backward || static_cast<double>(now_ms - st.last_run_ms) >= interval_ms) {
         st.last_run_ms = now_ms;
         st.infer_count++;
         return true;

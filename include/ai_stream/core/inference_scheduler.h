@@ -83,6 +83,7 @@ private:
         double measured_fps = 0.0;    // 最近调度周期的真实推理 FPS
         double measured_skip_fps = 0.0;
         int64_t last_run_ms = 0;
+        int64_t last_seen_ms = 0;     // 包含被限频跳过的帧
         int64_t last_tick_ms = 0;
         uint64_t infer_count = 0;
         uint64_t skip_count = 0;

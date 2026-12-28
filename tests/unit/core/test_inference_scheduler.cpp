@@ -296,3 +296,18 @@ TEST_F(InferenceSchedulerTest, AdmissionRejectsWhenGpuMemoryIsTight) {
     EXPECT_TRUE(scheduler().canAdmit(1, 4096).ok);
     EXPECT_TRUE(scheduler().canAdmit(1, -1).ok);
 }
+
+TEST_F(InferenceSchedulerTest, LowRateBudgetDoesNotTreatSkippedFramesAsClockJumps) {
+    scheduler().registerNode("video", "infer", 4, 0, 1, true, "worker", "stream");
+    scheduler().registerNode("analysis", "infer", 1, 0, 1, true, "worker", "analyze");
+    scheduler().setBatchedCapacity("worker", 2.0, 2);
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    int runs = 0;
+    for (int t = 1000; t < 101000; t += 40)
+        if (scheduler().shouldRun("analysis", "infer", t)) ++runs;
+    auto stats = findNode(scheduler().snapshot(), "analysis", "infer");
+    EXPECT_DOUBLE_EQ(stats.at("target_fps").get<double>(), 0.01);
+    EXPECT_EQ(runs, 1);
+    EXPECT_EQ(stats.at("jump_count").get<int>(), 0);
+    EXPECT_TRUE(scheduler().shouldRun("analysis", "infer", 101000));
+}
