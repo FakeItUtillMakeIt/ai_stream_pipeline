@@ -165,6 +165,7 @@ bool DetectionInferNode::onStartup() {
         spec.input_nv12 = input_nv12_;
         spec.class_names = class_names_;
         spec.confidence = confidence_threshold_;
+        spec.class_thresholds.insert(class_thresholds_.begin(), class_thresholds_.end());
 
         batch_worker_ = SharedBatchWorkerPool::instance().acquire(spec);
         if (batch_worker_) {

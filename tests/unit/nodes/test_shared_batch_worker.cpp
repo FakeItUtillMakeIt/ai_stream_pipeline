@@ -488,6 +488,19 @@ TEST(SharedBatchWorkerPoolTest, KeyCoversEverySpecField) {
     EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.input_nv12 = true; }));
     EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.class_names.push_back("vest"); }));
     EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.confidence = 0.5f; }));
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.class_thresholds["person"] = 0.4f; }));
+}
+
+TEST(SharedBatchWorkerPoolTest, PerClassThresholdsSeparateWorkersRegardlessOfConfigOrder) {
+    SharedBatchWorkerSpec a, b;
+    a.class_names = b.class_names = {"person", "helmet"};
+    a.class_thresholds = {{"person", 0.35f}, {"helmet", 0.6f}};
+    b.class_thresholds = {{"helmet", 0.6f}, {"person", 0.35f}};
+    EXPECT_EQ(a.key(), b.key());
+    EXPECT_EQ(detail::workerLabel(a), detail::workerLabel(b));
+    b.class_thresholds["helmet"] = 0.6000001f;
+    EXPECT_NE(a.key(), b.key());
+    EXPECT_NE(detail::workerLabel(a), detail::workerLabel(b));
 }
 
 TEST(SharedBatchWorkerPoolTest, PrometheusMetadataEmittedOnceWithoutWorkers) {

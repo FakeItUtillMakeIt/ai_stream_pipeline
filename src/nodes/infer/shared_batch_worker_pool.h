@@ -3,6 +3,7 @@
 // pool 只持 weak_ptr，实际生命周期由各调用节点的 shared_ptr lease 决定。
 #pragma once
 
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -27,8 +28,9 @@ struct SharedBatchWorkerSpec {
     bool input_nv12 = false;
     std::vector<std::string> class_names;
     float confidence = 0.25f;
+    std::map<std::string, float> class_thresholds;
 
-    // 由 model_path|input|precision|device|backend|nv12|class_names|confidence
+    // 由 model_path|input|precision|device|backend|nv12|class_names|confidence|class_thresholds
     // 组成；max_batch 不参与 key，实际批次在 acquire 时按后端能力收敛。
     std::string key() const;
 };
