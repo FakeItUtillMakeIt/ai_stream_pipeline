@@ -10,15 +10,17 @@ namespace ai_stream {
 namespace core {
 
 /**
- * @brief 告警历史存储（单例）
+ * @brief 告警历史存储
  *  - 由 report_sink 在告警发生时 append（按 uid upsert，含 snapshot/vlm 等完整字段）
  *  - 由 ApiServer 提供查询/确认接口
- *  - 事件持久化到 <state>/alerts.jsonl（追加），处理状态到 <state>/alert_proc.json（覆盖）
+ *  - 事件追加到 <state>/alerts-YYYYMMDD[.N].jsonl，处理状态写入 <state>/alert_proc.json
  *  - 内存保留最近 cap 条用于快速检索
  */
 class AlertStore {
 public:
     static AlertStore& instance();
+    // 独立状态目录可使用独立实例。同一目录只能有一个写入实例。
+    explicit AlertStore(const std::string& state_dir) { init(state_dir); }
 
     // 统一 uid 生成：alert_id 非空用 pipeline#alert_id；否则用 pipeline#type#detect_ms
     // （detect_ms 在一次告警存续期稳定，occur/last/end 归并为一行，不同告警分开）
@@ -41,6 +43,8 @@ public:
                          const std::string& q, int limit, int offset, int& total_out);
 
     // 更新处理状态：proc ∈ new|ack|dismiss|resolve
+    enum class ProcResult { Updated, NotFound, StorageError };
+    ProcResult updateProc(const std::string& uid, const std::string& proc, const std::string& note, const std::string& by);
     bool setProc(const std::string& uid, const std::string& proc, const std::string& note, const std::string& by);
 
     // 各处理状态计数：{new, ack, dismiss, resolve}
@@ -57,7 +61,8 @@ public:
 private:
     AlertStore() = default;
     void loadLocked();
-    void persistProcLocked();
+    bool persistProcLocked(const std::string& uid, const nlohmann::json& status);
+    bool upsertLocked(const std::string& uid, const nlohmann::json& patch, bool existing_only);
     std::string uidOf(const nlohmann::json& r);
     std::string todayStr() const;                 // 本地 YYYYMMDD
     std::string currentEventsFileLocked();        // 当天文件(必要时按量切片 .N)，必要时轮转
@@ -68,7 +73,7 @@ private:
     std::map<std::string, nlohmann::json> proc_;// uid -> {proc,note,by,ts}
     std::string state_dir_, proc_path_;
     std::string cur_date_;                       // 当前写入的日期串
-    int cur_slice_ = 0;                          // 当天第几个切片
+    int64_t cur_slice_ = 0;                      // 当天第几个切片
     bool inited_ = false;
     size_t cap_ = 500;                          // 内存保留条数
     long max_file_bytes_ = 50L * 1024 * 1024;    // 单文件上限(超出当天内切片)

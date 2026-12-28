@@ -121,9 +121,7 @@ TEST_F(AlertHistory, BadLinesSkipped) {
     EXPECT_FALSE(truncated);
 }
 
-// Task 1 审查遗留：aggregateAlertHistory 已被直接覆盖，但 statsRange 包装器
-// 尚未走过真实的 alert_proc.json -> proc_ 路径。单例只初始化一次，因此用
-// 独立状态目录并写入当天的 JSONL，避免固定夹具日期日后被保留期清理。
+// 独立目录中写入当天的 JSONL，避免固定夹具日期被保留期清理。
 TEST_F(AlertHistory, StoreStatsRangeMergesProcFile) {
     const fs::path store = dir_ / "store";
     fs::create_directories(store);
@@ -146,14 +144,133 @@ TEST_F(AlertHistory, StoreStatsRangeMergesProcFile) {
         out << R"({"s#a":{"proc":"ack"}})";
     }
 
-    AlertStore::instance().init(store.string());
+    AlertStore alerts(store.string());
 
     bool truncated = true;
-    const json s = AlertStore::instance().statsRange(now - 1000, now + 1000, "", "", truncated,
-                                                     200000);
+    const json s = alerts.statsRange(now - 1000, now + 1000, "", "", truncated);
     EXPECT_EQ(s.at("total").get<int>(), 1);
     EXPECT_EQ(s.at("by_status").at("ack").get<int>(), 1);
     EXPECT_EQ(s.at("by_status").at("new").get<int>(), 0);
     EXPECT_EQ(s.at("by_pipeline").at("s").get<int>(), 1);
     EXPECT_FALSE(truncated);
+}
+
+class AlertStoreDisk : public ::testing::Test {
+protected:
+    fs::path dir;
+    std::string base;
+
+    void SetUp() override {
+        auto pattern = (fs::temp_directory_path() / "alert_store_XXXXXX").string();
+        ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+        dir = pattern;
+        const auto now = std::time(nullptr);
+        std::tm local{};
+        localtime_r(&now, &local);
+        char day[16];
+        std::strftime(day, sizeof(day), "%Y%m%d", &local);
+        base = "alerts-" + std::string(day);
+    }
+
+    void TearDown() override { if (!dir.empty()) fs::remove_all(dir); }
+
+    json items(AlertStore& store) {
+        int total = 0;
+        return store.query("", "", "", "", 0, 0, "", 10, 0, total).at("items");
+    }
+};
+
+TEST_F(AlertStoreDisk, RestartReadsAndAppendsInNumericSliceOrder) {
+    for (int i : {0, 2, 10}) {
+        const auto suffix = i == 0 ? ".jsonl" : "." + std::to_string(i) + ".jsonl";
+        std::ofstream(dir / (base + suffix)) << json{{"uid","a"},{"ts",100+i},{"type",std::to_string(i)}} << '\n';
+    }
+    {
+        AlertStore store(dir.string());
+        EXPECT_EQ(items(store).at(0).at("type"), "10");
+        store.append({{"uid","a"},{"ts",120},{"type","updated"}});
+        bool truncated = false;
+        EXPECT_EQ(store.statsRange(0, 0, "", "updated", truncated).at("total"), 1);
+    }
+    AlertStore reopened(dir.string());
+    EXPECT_EQ(items(reopened).at(0).at("type"), "updated");
+}
+
+TEST_F(AlertStoreDisk, CleanupOnlyRemovesExpiredEventFiles) {
+    for (const auto& name : {"alerts-20000101.jsonl", "alerts-20000101.2.jsonl",
+                             "alerts-20000101.jsonl.bak", "alerts-20000101.notes", "alerts-20000230.jsonl"})
+        std::ofstream(dir / name) << R"({"uid":"old","ts":1})" << '\n';
+    fs::create_directory(dir / "alerts-20000101.3.jsonl");
+    std::ofstream(dir / (base + ".jsonl.bak")) << R"({"uid":"backup","ts":20})" << '\n';
+    AlertStore store(dir.string());
+    EXPECT_FALSE(fs::exists(dir / "alerts-20000101.jsonl"));
+    EXPECT_FALSE(fs::exists(dir / "alerts-20000101.2.jsonl"));
+    EXPECT_TRUE(fs::exists(dir / "alerts-20000101.jsonl.bak"));
+    EXPECT_TRUE(fs::exists(dir / "alerts-20000101.notes"));
+    EXPECT_TRUE(fs::exists(dir / "alerts-20000230.jsonl"));
+    EXPECT_TRUE(fs::is_directory(dir / "alerts-20000101.3.jsonl"));
+    EXPECT_TRUE(items(store).empty());
+}
+
+TEST_F(AlertStoreDisk, MalformedFieldsDoNotPreventRecovery) {
+    std::ofstream(dir / (base + ".jsonl"))
+        << R"({"uid":"a","ts":100,"pipeline":"p","type":"ok"})" << '\n'
+        << R"({"uid":"a","ts":"bad","type":"wrong"})" << '\n'
+        << R"({"uid":"b","ts":200,"pipeline":"p","type":null})" << '\n'
+        << R"({"uid":"c","ts":50,"pipeline":"p"})" << '\n';
+    std::ofstream(dir / "alert_proc.json") << R"({"a":{"proc":123},"b":{"proc":"ack"},"c":{"proc":"total"}})";
+    AlertStore store(dir.string());
+    auto result = items(store);
+    ASSERT_EQ(result.size(), 3u);
+    EXPECT_EQ(result.at(1).at("type"), "ok");
+    EXPECT_EQ(store.stats("p").at("total"), 3);
+    EXPECT_EQ(store.stats("p").at("new"), 2);
+    EXPECT_EQ(store.stats("p").at("ack"), 1);
+    EXPECT_EQ(store.recent().at("p").at("ts"), 200);
+    bool truncated = false;
+    EXPECT_EQ(store.statsRange(0, 0, "p", "ok", truncated).at("total"), 1);
+}
+
+TEST_F(AlertStoreDisk, UpdatesAndBackfillsKeepNewestFirst) {
+    AlertStore store(dir.string());
+    store.append({{"uid","a"},{"pipeline","p"},{"ts",100}});
+    store.append({{"uid","b"},{"pipeline","p"},{"ts",200}});
+    store.append({{"uid","a"},{"pipeline","p"},{"ts",300}});
+    EXPECT_EQ(store.recent().at("p").at("ts"), 300);
+    store.append({{"uid","c"},{"pipeline","p"},{"ts",50}});
+    EXPECT_EQ(items(store).at(0).at("uid"), "a");
+    ASSERT_TRUE(store.patchExisting("a", {{"ts",150}}));
+    EXPECT_EQ(items(store).at(0).at("uid"), "b");
+    EXPECT_EQ(items(store).at(1).at("uid"), "a");
+}
+
+TEST_F(AlertStoreDisk, FailedAcknowledgementPreservesPreviousStatus) {
+    AlertStore store(dir.string());
+    store.append({{"uid","a"},{"ts",123}});
+    ASSERT_TRUE(store.setProc("a", "ack", "", "test"));
+    fs::rename(dir / "alert_proc.json", dir / "previous.json");
+    fs::create_directory(dir / "alert_proc.json");
+    EXPECT_FALSE(store.setProc("a", "resolve", "", "test"));
+    EXPECT_EQ(items(store).at(0).at("proc"), "ack");
+    bool truncated = false;
+    EXPECT_EQ(store.statsRange(0, 0, "", "", truncated).at("by_status").at("ack"), 1);
+}
+
+TEST_F(AlertStoreDisk, CacheKeepsNewestAndRestoresStatusAfterEviction) {
+    {
+        AlertStore store(dir.string());
+        store.append({{"uid","first"},{"ts",1}});
+        ASSERT_TRUE(store.setProc("first", "ack", "checked", "test"));
+        for (int i = 2; i <= 501; ++i)
+            store.append({{"uid",std::to_string(i)},{"ts",i}});
+        EXPECT_FALSE(store.patchExisting("first", {{"event_clip","old.mp4"}}));
+        store.append({{"uid","late"},{"ts",1}});
+        EXPECT_FALSE(store.patchExisting("late", {{"event_clip","late.mp4"}}));
+        store.append({{"uid","first"},{"ts",502}});
+        EXPECT_EQ(items(store).at(0).at("proc"), "ack");
+    }
+    AlertStore reopened(dir.string());
+    EXPECT_EQ(reopened.stats("").at("total"), 500);
+    EXPECT_EQ(items(reopened).at(0).at("uid"), "first");
+    EXPECT_EQ(items(reopened).at(0).at("proc"), "ack");
 }
