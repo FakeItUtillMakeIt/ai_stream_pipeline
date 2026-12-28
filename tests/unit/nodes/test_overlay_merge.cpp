@@ -179,3 +179,36 @@ TEST(LatestOverlayMergeTest, ExpiresStaleOverlay) {
     merge->stop();
     collect->stop();
 }
+
+TEST(LatestOverlayMergeTest, EmitsOneEndAfterTailFrameAndRestartsWithoutStop) {
+    auto merge = std::make_shared<LatestOverlayMergeNode>();
+    auto collect = std::make_shared<CollectNode>();
+    merge->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    auto end = [] {
+        auto packet = std::make_shared<core::BasePacket>();
+        packet->type = core::PacketType::STREAM_END;
+        return packet;
+    };
+
+    for (size_t round = 0; round < 3; ++round) {
+        ASSERT_TRUE(merge->start());
+        ASSERT_TRUE(merge->isRunning());
+        merge->pushData("overlay", end());
+        merge->pushData("overlay", end()); // 同一端口重复结束不能关闭另一个端口
+        merge->pushData("frame", makeFrame(1, 1000));
+        ASSERT_TRUE(collect->waitFor(round * 2 + 1));
+        ASSERT_NE(std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->last()), nullptr);
+        EXPECT_TRUE(merge->isRunning());
+
+        merge->pushData("frame", end());
+        ASSERT_TRUE(collect->waitFor(round * 2 + 2));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (merge->isRunning() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_FALSE(merge->isRunning());
+        EXPECT_EQ(collect->size(), round * 2 + 2);
+        EXPECT_EQ(collect->last()->type, core::PacketType::STREAM_END);
+    }
+    merge->stop();
+}

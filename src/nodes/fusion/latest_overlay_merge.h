@@ -21,7 +21,7 @@ namespace nodes {
 class LatestOverlayMergeNode : public core::MultiInputQueuedNode {
 public:
     LatestOverlayMergeNode();
-    ~LatestOverlayMergeNode() override = default;
+    ~LatestOverlayMergeNode() override { stop(); }
 
     bool configureImpl(const std::string& node_id,
                        const nlohmann::json& params) override;
