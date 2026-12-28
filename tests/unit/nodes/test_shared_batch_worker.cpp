@@ -16,6 +16,7 @@
 #include <exception>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -604,4 +605,29 @@ TEST(SharedBatchWorkerPoolTest, WorkerLabelDisambiguatesSameModelConfig) {
     EXPECT_NE(detail::workerLabel(a), detail::workerLabel(b));
     EXPECT_EQ(detail::workerLabel(a).rfind(a.model_path + "#", 0), 0u);
     EXPECT_EQ(detail::workerLabel(b).rfind(b.model_path + "#", 0), 0u);
+}
+
+TEST(SharedBatchWorkerTest, TimedOutQueuedRequestIsRemovedBeforeDispatch) {
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    std::vector<int64_t> processed;
+    SharedBatchWorker worker("expiry", 1, 0, [&](const auto& frames) {
+        processed.push_back(frames.front()->frame_id);
+        if (frames.front()->frame_id == 1) {
+            entered.set_value();
+            gate.wait_for(std::chrono::seconds(10));
+        }
+        return echoProcess(frames);
+    });
+    auto first = std::async(std::launch::async, [&] {
+        return worker.submit({makeTestFrame(1)});
+    });
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_THROW(worker.submit({makeTestFrame(2)}), std::runtime_error);
+    EXPECT_EQ(worker.snapshot().at("queue_depth").get<size_t>(), 0u);
+    EXPECT_THROW(first.get(), std::runtime_error);
+    release.set_value();
+    ASSERT_EQ(worker.submit({makeTestFrame(3)}).size(), 1u);
+    EXPECT_EQ(processed, (std::vector<int64_t>{1, 3}));
+    EXPECT_EQ(worker.snapshot().at("frames").get<int>(), 2);
 }

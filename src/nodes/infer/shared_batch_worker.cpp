@@ -157,7 +157,11 @@ SharedBatchWorker::submit(std::vector<std::shared_ptr<core::VideoFramePacket>> f
     }
     cv_.notify_one();
 
-    if (future.wait_for(kSubmitTimeout) != std::future_status::ready) {
+    if (future.wait_until(request->enqueued_at + kSubmitTimeout) != std::future_status::ready) {
+        // 排队中的帧立即释放；已取出但仍在凑批的请求由派发前的检查过滤。
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = std::find(queue_.begin(), queue_.end(), request);
+        if (it != queue_.end()) queue_.erase(it);
         throw std::runtime_error(
             "SharedBatchWorker(" + label_ + "): submit timed out after 5s");
     }
@@ -248,17 +252,15 @@ void SharedBatchWorker::run() {
         }
 
         std::vector<std::shared_ptr<Request>> batch;
-        size_t batch_frames = 0;
         const int wait_ms = effectiveWaitMs();
         const size_t max_batch = static_cast<size_t>(effectiveMaxBatch());
 
-        auto first = queue_.front();
+        batch.push_back(std::move(queue_.front()));
         queue_.pop_front();
-        batch.push_back(first);
-        batch_frames += first->frames.size();
+        size_t batch_frames = batch.front()->frames.size();
 
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        const auto deadline = std::min(batch.front()->enqueued_at + kSubmitTimeout,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms));
         while (batch_frames < max_batch) {
             const bool ready = cv_.wait_until(lock, deadline, [this] {
                 return !running_ || !queue_.empty();
@@ -288,6 +290,14 @@ void SharedBatchWorker::run() {
         }
 
         const auto dispatched_at = std::chrono::steady_clock::now();
+        // 在同一把队列锁内确定本批成员，避免超时请求进入后端或吞吐统计。
+        batch.erase(std::remove_if(batch.begin(), batch.end(), [&](const auto& request) {
+            if (dispatched_at < request->enqueued_at + kSubmitTimeout) return false;
+            batch_frames -= request->frames.size();
+            failBatch({request}, "submit timed out after 5s");
+            return true;
+        }), batch.end());
+        if (batch.empty()) continue;
         {
             std::lock_guard<std::mutex> stats_lock(stats_mutex_);
             batches_ += 1;
