@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { MediaImg, LivePlayer, StreamVideo } from './Media';
 import type { LivePlayerStatus, LivePlayerMeta } from './Media';
-import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
+import { ApiSettings, api, listPipelines, PipelineInfo, startPipeline, stopPipeline } from '../api/client';
 
 export type PreviewTab = 'preview' | 'evidence' | 'metrics' | 'status';
 type Tab = PreviewTab;
@@ -553,8 +553,8 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
     }
     let alive = true;
     const load = async () => {
-      const r = await api.alerts(settings, { pipeline: sel, limit: 5, offset: 0 });
-      if (alive && r.ok) setPreviewAlerts(Array.isArray(r.json?.items) ? r.json.items : []);
+      const r = await api.alerts(settings, { pipeline: sel, limit: 5, offset: 0 }).catch(() => null);
+      if (alive && r?.ok) setPreviewAlerts(Array.isArray(r.json?.items) ? r.json.items : []);
     };
     load();
     const timer = window.setInterval(load, 10000);
@@ -671,31 +671,15 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
     }
   };
 
-  const startPipeline = async () => {
+  const changeRunning = async (start: boolean) => {
     if (!sel || pipeBusy) return;
     setPipeBusy(true);
     setPipeErr('');
     try {
-      const r = await api.start(settings, sel);
-      if (!r.ok) throw new Error(r.json?.error || r.text || `HTTP ${r.status}`);
+      await (start ? startPipeline : stopPipeline)(settings, sel);
       await refreshPipelines(true);
     } catch (e: any) {
-      setPipeErr('启动失败：' + (e?.message || e));
-    } finally {
-      setPipeBusy(false);
-    }
-  };
-
-  const stopPipeline = async () => {
-    if (!sel || pipeBusy) return;
-    setPipeBusy(true);
-    setPipeErr('');
-    try {
-      const r = await api.stop(settings, sel);
-      if (!r.ok) throw new Error(r.json?.error || r.text || `HTTP ${r.status}`);
-      await refreshPipelines(true);
-    } catch (e: any) {
-      setPipeErr('停止失败：' + (e?.message || e));
+      setPipeErr(e?.message || String(e));
     } finally {
       setPipeBusy(false);
     }
@@ -797,7 +781,7 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                 title="管道未运行"
                 desc="启动管道后，实时预览会自动重新加载；当前不会显示播放器，避免误判为黑屏。"
                 icon="■"
-                action={<button className="btn sm primary" onClick={startPipeline} disabled={pipeBusy}>{pipeBusy ? '启动中…' : '启动管道'}</button>}
+                action={<button className="btn sm primary" onClick={() => changeRunning(true)} disabled={pipeBusy}>{pipeBusy ? '启动中…' : '启动管道'}</button>}
               />
             ) : !cur.play_url ? (
               <StateBlock title="未配置播放地址" desc="在 sink 节点的“播放地址”里填入 HLS 地址后重新构建。" icon="◇" />
@@ -828,7 +812,7 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                     <button className="btn tiny" onClick={() => setPreviewNonce((n) => n + 1)}>重连</button>
                     <button className="btn tiny" onClick={copyStream}>复制地址</button>
                     <a className="btn tiny" href={streamUrl} target="_blank" rel="noreferrer">打开流</a>
-                    <button className="btn tiny danger" onClick={stopPipeline} disabled={pipeBusy}>{pipeBusy ? '停止中…' : '停止'}</button>
+                    <button className="btn tiny danger" onClick={() => changeRunning(false)} disabled={pipeBusy}>{pipeBusy ? '停止中…' : '停止'}</button>
                   </div>
                 </div>
                 <div className="pv-live-wrap">

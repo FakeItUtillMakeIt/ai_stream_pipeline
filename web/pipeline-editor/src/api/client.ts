@@ -97,8 +97,9 @@ export async function listPipelines(s: ApiSettings): Promise<PipelineInfo[]> {
   // 失败必须抛出：轮询方（实施台 6s 自动同步等）据此保留旧数据，
   // 否则一次后端不可达就会用空列表把已有界面静默清空。
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  const arr = r.json?.pipelines || [];
-  return (Array.isArray(arr) ? arr : []).map((it: any) => ({
+  const arr = r.json?.pipelines;
+  if (!Array.isArray(arr)) throw new Error('管道列表响应格式异常');
+  return arr.map((it: any) => ({
     id: it.id,
     running: it.running === true || deriveState(it) === 'running',
     state: deriveState(it) || (it.running ? 'running' : 'stopped'),
@@ -151,4 +152,10 @@ export async function startPipeline(s: ApiSettings, id: string) {
   const r = await api.start(s, id);
   if (!r.ok) throw new Error(r.json?.error || `启动失败 (HTTP ${r.status})`);
   if (r.status === 202) await waitState(s, id, ['running']);
+}
+
+export async function stopPipeline(s: ApiSettings, id: string) {
+  const r = await api.stop(s, id);
+  if (!r.ok) throw new Error(r.json?.error || `停止失败 (HTTP ${r.status})`);
+  if (r.status === 202) await waitState(s, id, ['stopped']);
 }

@@ -184,7 +184,12 @@ export default function WallView({ settings, onBack }: Props) {
     return map;
   }, [inferNodes]);
 
-  const cells = Array.from({ length: grid }, (_, i) => pipelines[i] || null);
+  // 先排能播放的管道，避免纯分析或离线实例占满小网格。
+  const ordered = useMemo(() => {
+    const rank = (p: PipelineInfo) => p.running ? (p.play_url ? 0 : 1) : 2;
+    return [...pipelines].sort((a, b) => rank(a) - rank(b));
+  }, [pipelines]);
+  const cells = Array.from({ length: grid }, (_, i) => ordered[i] || null);
 
   const enterFullscreen = () => {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
@@ -380,7 +385,7 @@ export default function WallView({ settings, onBack }: Props) {
                           ? '加载失败'
                           : p.last_error
                             ? '启动失败'
-                            : '离线')
+                            : p.running ? '未配置播放地址' : '离线')
                         : '未接入'}
                     </span>
                   </div>

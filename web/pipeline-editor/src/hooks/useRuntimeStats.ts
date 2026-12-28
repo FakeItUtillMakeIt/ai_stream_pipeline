@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ApiSettings, api } from '../api/client';
 
 /**
@@ -130,12 +130,13 @@ export function mapMetrics(mt: any): RuntimeStats {
 
 // 模块级共享轮询：多个组件挂载同一 settings 时只开一个定时器。
 type Listener = (s: RuntimeStats) => void;
-interface SharedPoll { timer: number; subs: Set<Listener>; last: RuntimeStats }
+interface SharedPoll { timer: number; pending: boolean; subs: Set<Listener>; last: RuntimeStats }
 const pollers = new Map<string, SharedPoll>();
 
 function fetchInto(key: string, settings: ApiSettings) {
   const poll = pollers.get(key);
-  if (!poll) return;
+  if (!poll || poll.pending) return;
+  poll.pending = true;
   api.metrics(settings)
     .then((r) => {
       const stats = r.ok ? mapMetrics(r.json) : { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求失败' };
@@ -143,30 +144,28 @@ function fetchInto(key: string, settings: ApiSettings) {
       poll.subs.forEach((fn) => fn(stats));
     })
     .catch(() => {
-      poll.subs.forEach((fn) => fn({ ...poll.last, error: 'metrics 请求异常' }));
-    });
+      poll.last = { ...poll.last, error: 'metrics 请求异常' };
+      poll.subs.forEach((fn) => fn(poll.last));
+    })
+    .finally(() => { poll.pending = false; });
 }
 
 export function useRuntimeStats(s: ApiSettings, intervalMs = 2000): RuntimeStats {
   const key = `${s.baseUrl}|${s.token}`;
   const [stats, setStats] = useState<RuntimeStats>({ pipelines: {}, inferNodes: [], batchWorkers: [] });
-  const lastRef = useRef<RuntimeStats | null>(null);
 
   useEffect(() => {
-    lastRef.current = null;   // 换服务器：丢弃旧服务器快照，避免闪现
-    setStats({ pipelines: {}, inferNodes: [], batchWorkers: [] });
     let poll = pollers.get(key);
     if (!poll) {
-      poll = { timer: window.setInterval(() => fetchInto(key, s), intervalMs), subs: new Set(), last: { pipelines: {}, inferNodes: [], batchWorkers: [] } };
+      poll = { pending: false, timer: window.setInterval(() => fetchInto(key, s), intervalMs), subs: new Set(), last: { pipelines: {}, inferNodes: [], batchWorkers: [] } };
       pollers.set(key, poll);
       fetchInto(key, s);
     }
-    const listener: Listener = (st) => { lastRef.current = st; setStats(st); };
-    poll.subs.add(listener);
-    if (lastRef.current) setStats(lastRef.current);
+    poll.subs.add(setStats);
+    setStats(poll.last);
     const p = poll;
     return () => {
-      p.subs.delete(listener);
+      p.subs.delete(setStats);
       if (p.subs.size === 0) {
         window.clearInterval(p.timer);
         pollers.delete(key);

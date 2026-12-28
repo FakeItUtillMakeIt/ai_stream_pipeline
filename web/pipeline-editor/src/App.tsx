@@ -23,7 +23,7 @@ import { toFlow, fromFlow } from './graph/flow';
 import { layoutDAG } from './graph/layout';
 import { validate, hasErrors, Issue } from './graph/validation';
 import { PipelineDoc, NodeDef, detectOverrides, Overrides, TemplateDef } from './types';
-import { api, ApiSettings, buildPipeline, startPipeline, deriveState, resolveWhoami } from './api/client';
+import { api, ApiSettings, buildPipeline, startPipeline, stopPipeline, listPipelines, resolveWhoami } from './api/client';
 
 const nodeTypes = { pipelineNode: PipelineNode };
 
@@ -383,44 +383,53 @@ function Editor() {
   const guard = (): boolean => { if (!activeId) { appendLog('未选择管道', 'error'); return false; } const iss = validate(currentDoc()); setIssues(iss); return !hasErrors(iss); };
   const markSaved = (id: string) => { const doc = id === activeId ? currentDoc() : store[id]; if (doc) setSavedSig((s) => ({ ...s, [id]: sig(doc) })); };
 
-  const refreshStatus = async () => {
-    const r = await api.list(settings);
-    if (r.ok && r.json?.pipelines) {
+  const syncVersion = useRef(0);
+  const syncFromServer = async (silent = false, importMissing = true) => {
+    const version = ++syncVersion.current;
+    try {
+      const arr = await listPipelines(settings);
+      if (version !== syncVersion.current) return;
       const map: Record<string, SrvInfo> = {};
-      for (const it of r.json.pipelines) {
-        const id = it.id; if (!id) continue;
-        const state = deriveState(it) || 'stopped';
-        map[id] = { running: it.running === true || state === 'running', state };
+      for (const { id, running, state } of arr) {
+        if (id) map[id] = { running, state };
       }
-      setServerState(map); appendLog('已刷新服务器管道状态');
-    } else appendLog('List → ' + JSON.stringify(r.json), 'error');
-  };
-
-  // 同步服务器：刷新运行态 + 把"服务器有、本地无"的管道配置导入编辑器
-  const syncFromServer = async (silent = false) => {
-    const r = await api.list(settings);
-    if (!r.ok || !r.json?.pipelines) { if (!silent) appendLog('同步失败: ' + JSON.stringify(r.json), 'error'); return; }
-    const arr = r.json.pipelines as any[];
-    const map: Record<string, SrvInfo> = {};
-    for (const it of arr) {
-      const id = it.id; if (!id) continue;
-      const state = deriveState(it) || 'stopped';
-      map[id] = { running: it.running === true || state === 'running', state };
+      setServerState(map);
+      if (!importMissing) return;
+      let imported = 0;
+      for (const { id } of arr) {
+        if (!id || store[id]) continue;
+        const c = await api.getConfig(settings, id);
+        if (version !== syncVersion.current) return;
+        if (c.ok && c.json?.graph) {
+          setStore(s => s[id] ? s : { ...s, [id]: { id, graph: c.json.graph } });
+          imported++;
+        }
+      }
+      if (!silent) appendLog(`同步服务器：${arr.length} 个管道${imported ? `，导入 ${imported} 个新管道` : ''}`);
+    } catch (e: any) {
+      if (!silent && version === syncVersion.current) appendLog(`同步失败 ${e.message}`, 'error');
     }
-    setServerState(map);
-    let imported = 0;
-    for (const it of arr) {
-      const id = it.id; if (!id || store[id]) continue;
-      const c = await api.getConfig(settings, id);
-      if (c.ok && c.json?.graph) { setStore((s) => (s[id] ? s : { ...s, [id]: { id, graph: c.json.graph } })); imported++; }
-    }
-    if (!silent) appendLog(`同步服务器：${arr.length} 个管道${imported ? `，导入 ${imported} 个新管道` : ''}`);
   };
+  const refreshStatus = () => syncFromServer(false, false);
 
-  // 定时静默同步：外部(Apipost/平台)的 build/start/stop/delete 自动反映到编辑器
-  const syncRef = useRef<() => void>(() => {});
-  syncRef.current = () => { void syncFromServer(true); };
-  useEffect(() => { const t = setInterval(() => syncRef.current(), 6000); return () => clearInterval(t); }, []);
+  // 其他页面自己轮询，离开编辑器后停止后台导入，丢弃旧连接的在途响应。
+  const syncRef = useRef(syncFromServer);
+  syncRef.current = syncFromServer;
+  useEffect(() => {
+    if (!checked || role !== 'dev' || view !== 'editor') return;
+    let alive = true;
+    let timer: number;
+    const poll = async () => {
+      await syncRef.current(true);
+      if (alive) timer = window.setTimeout(poll, 6000);
+    };
+    timer = window.setTimeout(poll, 6000);
+    return () => {
+      alive = false;
+      syncVersion.current++;
+      window.clearTimeout(timer);
+    };
+  }, [checked, role, view, settings.baseUrl, settings.token]);
 
   const doBuild = async () => {
     if (!guard()) return;
@@ -452,15 +461,22 @@ function Editor() {
   };
   const doStop = async () => {
     if (!activeId) return;
-    const r = await api.stop(settings, activeId);
-    appendLog(`Stop ${activeId} → ${r.status} ${JSON.stringify(r.json)}`, r.ok ? 'info' : 'error');
-    if (r.ok) setStatus('waiting'); refreshStatus();
+    try {
+      await stopPipeline(settings, activeId);
+      appendLog(`管道 ${activeId} 已停止`);
+      setStatus('waiting');
+    } catch (e: any) {
+      setStatus('error');
+      appendLog(`停止失败 ${activeId} · ${e.message}`, 'error');
+    }
+    void refreshStatus();
   };
   const doDelete = async () => {
     if (!activeId) return;
     if (!window.confirm(`删除管道 ${activeId}？`)) return;
     const gone = activeId;
-    const r = await api.del(settings, gone);
+    const r = await api.del(settings, gone).catch(() => null);
+    if (!r) { appendLog('删除失败，请检查服务连接', 'error'); return; }
     const serverGone = r.ok || r.status === 404;   // 404=服务器本就没有，允许清理本地
     appendLog(`Delete ${gone} → ${r.status} ${JSON.stringify(r.json)}${r.status === 404 ? '（服务器无此管道，仅清理本地）' : ''}`, serverGone ? 'info' : 'error');
     if (serverGone) {
@@ -475,7 +491,8 @@ function Editor() {
   const doSave = async () => {
     if (!guard()) return;
     commitActive();
-    const r = await api.saveConfig(settings, currentDoc());
+    const r = await api.saveConfig(settings, currentDoc()).catch(() => null);
+    if (!r) { appendLog('保存失败，请检查服务连接', 'error'); return; }
     appendLog(`保存到服务器 ${activeId} → ${r.status} ${JSON.stringify(r.json)}`, r.ok ? 'info' : 'error');
     if (r.ok) markSaved(activeId);
   };
@@ -496,7 +513,8 @@ function Editor() {
     if (pub.expose.push && pub.ov.push) ov.push = pub.ov.push;
     if (pub.expose.alerts && pub.ov.alerts) ov.alerts = pub.ov.alerts;
     const tpl: TemplateDef = { name, version: pub.version.trim() || '1', description: pub.description, doc: currentDoc(), overrides: ov };
-    const r = await api.templateSave(settings, tpl);
+    const r = await api.templateSave(settings, tpl).catch(() => null);
+    if (!r) { appendLog('发布模板失败，请检查服务连接', 'error'); return; }
     appendLog(`发布模板 ${name} → ${r.status} ${JSON.stringify(r.json)}`, r.ok ? 'info' : 'error');
     if (r.ok) setPub(null);
   };

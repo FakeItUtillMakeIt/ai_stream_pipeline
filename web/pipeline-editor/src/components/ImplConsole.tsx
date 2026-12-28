@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ApiSettings, api, listPipelines, PipelineInfo, buildPipeline, startPipeline } from '../api/client';
+import { ApiSettings, api, listPipelines, PipelineInfo, buildPipeline, startPipeline, stopPipeline } from '../api/client';
 import { useRuntimeStats, EncoderBadge } from '../hooks/useRuntimeStats';
 import { PipelineDoc, getPath, setPath, deletePath, Overrides, TemplateDef, detectOverrides } from '../types';
 import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
@@ -163,7 +163,11 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   const [tpls, setTpls] = useState<{ name: string; version: string; description: string }[]>([]);
   const [pickTpl, setPickTpl] = useState<{ name: string; version: string; description: string }[] | null>(null);
   const [viewMode, setViewMode] = useState<'card' | 'list'>(() => (localStorage.getItem('implViewMode') === 'list' ? 'list' : 'card'));
-  const [sys, setSys] = useState({ ok: false, cpu: 0, gpu: 0 });
+  const sys = {
+    ok: !!runtime.system && !runtime.error,
+    cpu: Number(runtime.system?.cpu_percent) || 0,
+    gpu: Number(runtime.system?.gpu_memory_mb ?? -1),
+  };
   const [fStatus, setFStatus] = useState('all');   // all|running|load_failed|pending
   const [fPush, setFPush] = useState('all');        // all|on|off
   const [fQ, setFQ] = useState('');
@@ -173,34 +177,19 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   useEffect(() => { localStorage.setItem('implViewMode', viewMode); }, [viewMode]);
   const inflight = useRef(false);
 
-  const loadTpls = async (): Promise<{ name: string; version: string; description: string }[]> => {
-    const r = await api.templates(settings);
-    const t = r.ok && Array.isArray(r.json?.templates) ? r.json.templates : [];
+  const loadTpls = async (): Promise<{ name: string; version: string; description: string }[] | null> => {
+    const r = await api.templates(settings).catch(() => null);
+    if (!r?.ok) { setErr('模板列表加载失败，请检查服务连接'); return null; }
+    const t = Array.isArray(r.json?.templates) ? r.json.templates : [];
     setTpls(t); return t;
   };
   useEffect(() => { loadTpls(); /* eslint-disable-next-line */ }, [settings.baseUrl, settings.token]);
 
-  useEffect(() => {
-    let alive = true;
-    const load = async () => {
-      const [h, m] = await Promise.all([api.health(settings), api.metrics(settings)]);
-      if (!alive) return;
-      const system = m.ok ? (m.json?.system || {}) : {};
-      setSys({
-        ok: h.ok,
-        cpu: Number(system.cpu_percent) || 0,
-        gpu: Number(system.gpu_memory_mb ?? 0),
-      });
-    };
-    load();
-    const timer = window.setInterval(load, 5000);
-    return () => { alive = false; window.clearInterval(timer); };
-  }, [settings.baseUrl, settings.token]);
-
   const fetchSc = async (id: string) => {
     setInsts((prev) => prev.map((p) => (p.id === id ? { ...p, scBusy: true } : p)));
-    const r = await api.selfcheck(settings, id);
-    const sc: CheckItem[] = r.ok && Array.isArray(r.json?.checks) ? r.json.checks : [];
+    const r = await api.selfcheck(settings, id).catch(() => null);
+    const sc: CheckItem[] = r?.ok && Array.isArray(r.json?.checks) ? r.json.checks
+      : [{ key: 'api', label: '自检', level: 'warn', detail: '无法获取自检结果，请重试' }];
     setInsts((prev) => prev.map((p) => (p.id === id ? { ...p, sc, scBusy: false } : p)));
   };
 
@@ -254,8 +243,14 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
     }
   };
   const doStart = (id: string) => runOperation(id, 'start', () => startPipeline(settings, id));
-  const doStop = async (id: string) => { setB(id, 'stop'); await api.stop(settings, id); setB(id, ''); applyList(true); };
-  const doDel = async (id: string) => { if (!window.confirm(`删除 ${id}？`)) return; setB(id, 'del'); await api.del(settings, id); setB(id, ''); applyList(true); };
+  const doStop = (id: string) => runOperation(id, 'stop', () => stopPipeline(settings, id));
+  const doDel = (id: string) => {
+    if (!window.confirm(`删除 ${id}？`)) return;
+    return runOperation(id, 'del', async () => {
+      const r = await api.del(settings, id);
+      if (!r.ok) throw new Error(r.json?.error || `删除失败 (HTTP ${r.status})`);
+    });
+  };
   const doBuild = async (i: Inst, start = true) => {
     const doc = i.doc;
     if (!doc) return;
@@ -280,12 +275,13 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
     setEdit({ mode: 'new', draft: clone(doc), origId: doc.id, ov, name, url: dv.sourceUrl, push: dv.push, rules: clone(dv.rules), allRuleTypes });
   };
   const pickTemplate = async (name: string) => {
-    const r = await api.templateGet(settings, name);
-    if (!r.ok || !r.json?.doc?.graph) { setErr('读取模板失败: ' + name); return; }
+    const r = await api.templateGet(settings, name).catch(() => null);
+    if (!r?.ok || !r.json?.doc?.graph) { setErr('读取模板失败: ' + name); return; }
     startNewFromTemplate(r.json as TemplateDef);
   };
   const openNew = async () => {
     const t = await loadTpls();
+    if (!t) return;
     if (t.length === 0) { setErr('模板库为空，请先在研发模式「发布为模板」'); return; }
     if (t.length === 1) { pickTemplate(t[0].name); return; }
     setPickTpl(t);

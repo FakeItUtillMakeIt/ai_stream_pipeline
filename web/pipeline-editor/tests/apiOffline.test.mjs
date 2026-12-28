@@ -15,7 +15,7 @@ await build({
 });
 
 const require = createRequire(import.meta.url);
-const { api, listPipelines, resolveWhoami, waitState, buildPipeline, startPipeline } = require('/tmp/opencode/apiOffline.test.cjs');
+const { api, listPipelines, resolveWhoami, waitState, buildPipeline, startPipeline, stopPipeline } = require('/tmp/opencode/apiOffline.test.cjs');
 
 const reply = (status, body) => async () => ({
   ok: status >= 200 && status < 300,
@@ -27,6 +27,9 @@ const settings = { baseUrl: 'http://test', token: '' };
 // --- listPipelines：HTTP 失败必须抛出，避免实施台/大屏用 [] 覆盖旧数据 ---
 globalThis.fetch = reply(500, 'proxy error');
 await assert.rejects(() => listPipelines(settings), /500/, 'listPipelines 在 500 时仍返回空列表');
+
+globalThis.fetch = reply(200, { unexpected: true });
+await assert.rejects(() => listPipelines(settings), /格式异常/);
 
 globalThis.fetch = reply(503, {});
 await assert.rejects(() => listPipelines(settings), /503/);
@@ -68,6 +71,11 @@ globalThis.fetch = asyncReply({ state: 'stopped' });
 await buildPipeline(settings, doc, true);
 globalThis.fetch = asyncReply({ state: 'running' });
 await startPipeline(settings, doc.id);
+
+globalThis.fetch = asyncReply({ state: 'running', last_error: 'stop failed' });
+await assert.rejects(stopPipeline(settings, doc.id), /stop failed/);
+globalThis.fetch = asyncReply({ state: 'stopped' });
+await stopPipeline(settings, doc.id);
 
 // 清除 fetch stub，避免影响同进程后续测试
 delete globalThis.fetch;
