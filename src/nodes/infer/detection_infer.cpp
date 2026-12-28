@@ -361,7 +361,7 @@ void DetectionInferNode::flushBatch() {
         // 让 scheduler 用 worker 的实际推理上限和活跃路数，给每路分配
         // target FPS；容量充足时 target 高于输入帧率，不会跳帧。
         core::InferenceScheduler::instance().setBatchedCapacity(
-            batch_worker_->label(), batch_worker_->capacityFps(),
+            batch_worker_->label(), batch_worker_->schedulingCapacityFps(),
             batch_worker_->activeClients());
     }
 

@@ -122,6 +122,7 @@ bool InferenceScheduler::shouldRun(const std::string& pipeline_id,
     const bool jumped = !first && !backward && now_ms - st.last_seen_ms > 5000;
     st.last_seen_ms = now_ms;
     if (st.target_fps <= 0.0) {
+        st.late_ms = 0.0;
         st.last_run_ms = now_ms;
         st.infer_count++;
         return true;
@@ -134,7 +135,13 @@ bool InferenceScheduler::shouldRun(const std::string& pipeline_id,
         if (backward) st.backward_count++;
         if (jumped) st.jump_count++;
     }
-    if (first || backward || static_cast<double>(now_ms - st.last_run_ms) >= interval_ms) {
+    // 保留帧间量化误差，例如 25 FPS 输入采样到 2 FPS 时交替等待 13 和 12 帧。
+    // 最多补偿半个周期，断流或错过整个周期时重新起算，不积攒补帧额度。
+    const double elapsed = static_cast<double>(now_ms) - static_cast<double>(st.last_run_ms);
+    const double due = interval_ms - std::min(st.late_ms, interval_ms * 0.5);
+    if (first || backward || elapsed >= due) {
+        st.late_ms = first || backward || jumped || elapsed >= due + interval_ms
+            ? 0.0 : std::min(elapsed - due, interval_ms * 0.5);
         st.last_run_ms = now_ms;
         st.infer_count++;
         return true;

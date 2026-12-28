@@ -359,3 +359,25 @@ TEST_F(InferenceSchedulerTest, CapacityClearedOnlyWhenLastWorkerClientLeaves) {
     node = findNode(scheduler().snapshot(), "new", "infer");
     EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 20.0);
 }
+
+TEST_F(InferenceSchedulerTest, SamplingDoesNotAccumulateFrameQuantizationDelay) {
+    scheduler().registerNode("cam", "det", 2, 2, 1, true, "worker");
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    int runs = 0;
+    for (int t = 0; t < 60000; t += 40) {
+        if (scheduler().shouldRun("cam", "det", t)) ++runs;
+    }
+    EXPECT_EQ(runs, 120);
+}
+
+TEST_F(InferenceSchedulerTest, NoCatchupBurstAfterStallsOrClockReset) {
+    scheduler().registerNode("cam", "det", 2, 2, 1, true, "worker");
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    EXPECT_TRUE(scheduler().shouldRun("cam", "det", 0));
+    EXPECT_TRUE(scheduler().shouldRun("cam", "det", 520));
+    EXPECT_TRUE(scheduler().shouldRun("cam", "det", 4800));
+    EXPECT_FALSE(scheduler().shouldRun("cam", "det", 5280));
+    EXPECT_TRUE(scheduler().shouldRun("cam", "det", 5300));
+    EXPECT_TRUE(scheduler().shouldRun("cam", "det", 0));
+    EXPECT_FALSE(scheduler().shouldRun("cam", "det", 480));
+}

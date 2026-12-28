@@ -2,6 +2,8 @@
 #pragma once
 
 #include "ai_stream/nodes/i_source_node.h"
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <atomic>
 #include <string>
@@ -64,12 +66,9 @@ private:
     uint32_t my_stream_id_ = 0;
 
     std::atomic<int64_t> total_frames_{0};
-    uint8_t skip_frames_ = 1;
-
-    // 时间戳：优先使用原始 pts（保留帧间隔，利于 fusion/证据时间对齐）；
-    // loop 时通过 pts_offset_ms_ 累加，保证时间戳单调不倒退
-    int64_t pts_offset_ms_ = 0;
-    int64_t last_pkt_ms_ = 0;
+    int skip_frames_ = 1;
+    std::mutex pace_mutex_;
+    std::condition_variable pace_cv_;
 };
 
 } // namespace nodes

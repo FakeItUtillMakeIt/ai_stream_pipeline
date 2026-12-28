@@ -644,3 +644,26 @@ TEST(SharedBatchWorkerTest, TimedOutQueuedRequestIsRemovedBeforeDispatch) {
     EXPECT_EQ(processed, (std::vector<int64_t>{1, 3}));
     EXPECT_EQ(worker.snapshot().at("frames").get<int>(), 2);
 }
+
+TEST(SharedBatchWorkerTest, SchedulingCapacityExcludesIdleTimeAndFailedCalls) {
+    bool fail = false;
+    SharedBatchWorker worker("budget", 1, 0, [&](const std::vector<FramePtr>& frames) {
+        if (fail) throw std::runtime_error("backend unavailable");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return echoProcess(frames);
+    });
+    worker.addClient();
+    EXPECT_DOUBLE_EQ(worker.schedulingCapacityFps(), 0);
+    worker.submit({makeTestFrame(1)});
+    const double capacity = worker.schedulingCapacityFps();
+    EXPECT_GT(capacity, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(220));
+    EXPECT_GT(capacity, worker.capacityFps());
+    fail = true;
+    EXPECT_THROW(worker.submit({makeTestFrame(2)}), std::runtime_error);
+    EXPECT_DOUBLE_EQ(worker.schedulingCapacityFps(), capacity);
+    worker.removeClient();
+    worker.addClient();
+    EXPECT_DOUBLE_EQ(worker.schedulingCapacityFps(), 0);
+    worker.removeClient();
+}

@@ -3,6 +3,7 @@
 #include "ai_stream/core/packet.h"
 #include "registry/node_factory.h"
 #include "3rd_party/log_mgr/log_mgr.h"
+#include <algorithm>
 #include <chrono>
 
 extern "C" {
@@ -32,7 +33,7 @@ void FileSourceNode::setSourceId(const std::string& id) {
 }
 
 void FileSourceNode::setSkipFrames(int skip_frames) {
-    skip_frames_ = skip_frames > 0 ? static_cast<uint8_t>(skip_frames) : 1;
+    skip_frames_ = std::max(1, skip_frames);
 }
 
 std::string FileSourceNode::getUrl() const {
@@ -91,7 +92,12 @@ bool FileSourceNode::start() {
 }
 
 void FileSourceNode::stop() {
-    bool was_running = running_.exchange(false);
+    bool was_running;
+    {
+        std::lock_guard<std::mutex> lock(pace_mutex_);
+        was_running = running_.exchange(false);
+    }
+    pace_cv_.notify_all();
 
     // worker 可能已自行退出（EOF 非循环模式），此时 join 立即返回；
     // 无论哪种情况都必须 join，避免析构 joinable 线程触发 std::terminate
@@ -180,7 +186,11 @@ void FileSourceNode::workerFunc() {
     AVRational& time_base = fmt_ctx_->streams[video_stream_index_]->time_base;
 
     int64_t frame_count = 0;
-    int64_t base_pkt_ms = -1;
+    // DTS 可从负值开始；PTS 只用于下游显示、证据和跨路对齐。
+    int64_t base_decode_ms = AV_NOPTS_VALUE;
+    int64_t loop_offset_ms = 0;
+    int64_t first_pts_ms = AV_NOPTS_VALUE;
+    int64_t end_pts_ms = AV_NOPTS_VALUE;
     auto base_wall = std::chrono::steady_clock::now();
 
     while (running_) {
@@ -203,12 +213,17 @@ void FileSourceNode::workerFunc() {
                 break;
             }
 
-            // 循环播放：回到文件开头，重置 pacing 基准；时间戳偏移累加保持单调
+            // 最后解码的包不一定是最后显示的帧。保留完整播放时长和跨循环节拍。
+            if (av_seek_frame(fmt_ctx_, video_stream_index_, 0, AVSEEK_FLAG_BACKWARD) < 0) {
+                LOG_ERROR("[FileSource] Failed to seek to beginning");
+                running_ = false;
+                break;
+            }
             LOG_INFO_FMT("[FileSource] Looping file (stream_id={})", my_stream_id_);
-            pts_offset_ms_ += last_pkt_ms_ + 1;
-            av_seek_frame(fmt_ctx_, video_stream_index_, 0, AVSEEK_FLAG_BACKWARD);
-            base_pkt_ms = -1;
-            base_wall = std::chrono::steady_clock::now();
+            if (first_pts_ms != AV_NOPTS_VALUE) {
+                loop_offset_ms += end_pts_ms - first_pts_ms;
+                first_pts_ms = end_pts_ms = AV_NOPTS_VALUE;
+            }
             continue;
         }
 
@@ -217,31 +232,32 @@ void FileSourceNode::workerFunc() {
             continue;
         }
 
+        const int64_t pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+        const bool has_pts = pts != AV_NOPTS_VALUE;
+        int64_t pkt_ms = 0;
+        if (has_pts) {
+            pkt_ms = av_rescale_q(pts, time_base, AVRational{1, 1000});
+            const int64_t duration = av_rescale_q(pkt->duration, time_base, AVRational{1, 1000});
+            if (first_pts_ms == AV_NOPTS_VALUE || pkt_ms < first_pts_ms) first_pts_ms = pkt_ms;
+            end_pts_ms = std::max(end_pts_ms, pkt_ms + std::max<int64_t>(1, duration));
+        }
+
         frame_count++;
         if (frame_count % skip_frames_ != 0) {
             av_packet_unref(pkt);
             continue;
         }
 
-        int64_t pkt_ms = 0;
-        const bool has_pts = (pkt->pts != AV_NOPTS_VALUE) || (pkt->dts != AV_NOPTS_VALUE);
-        if (pkt->pts != AV_NOPTS_VALUE) {
-            pkt_ms = av_rescale_q(pkt->pts, time_base, AV_TIME_BASE_Q) / 1000;
-        } else if (pkt->dts != AV_NOPTS_VALUE) {
-            pkt_ms = av_rescale_q(pkt->dts, time_base, AV_TIME_BASE_Q) / 1000;
-        }
-
-        // 按原始帧率节奏推送，避免文件读取过快压垮下游
         if (realtime_ && has_pts) {
-            if (base_pkt_ms < 0) {
-                base_pkt_ms = pkt_ms;
+            const int64_t decode_ms = loop_offset_ms + (pkt->dts == AV_NOPTS_VALUE
+                ? pkt_ms : av_rescale_q(pkt->dts, time_base, AVRational{1, 1000}));
+            if (base_decode_ms == AV_NOPTS_VALUE) {
+                base_decode_ms = decode_ms;
                 base_wall = std::chrono::steady_clock::now();
             } else {
-                auto target = base_wall + std::chrono::milliseconds(pkt_ms - base_pkt_ms);
-                auto now = std::chrono::steady_clock::now();
-                if (now < target) {
-                    std::this_thread::sleep_until(target);
-                }
+                const auto target = base_wall + std::chrono::milliseconds(decode_ms - base_decode_ms);
+                std::unique_lock<std::mutex> lock(pace_mutex_);
+                pace_cv_.wait_until(lock, target, [this] { return !running_.load(); });
             }
         }
 
@@ -256,8 +272,7 @@ void FileSourceNode::workerFunc() {
         raw_pkt->frame_id = frame_count;
         // 优先使用原始 pts（+ loop 偏移）保留帧间隔；无 pts 时回退墙钟
         if (has_pts) {
-            last_pkt_ms_ = pkt_ms;
-            raw_pkt->timestamp_ms = pkt_ms + pts_offset_ms_;
+            raw_pkt->timestamp_ms = pkt_ms + loop_offset_ms;
         } else {
             raw_pkt->timestamp_ms = utils::TimeUtil::currentTimeMs();
         }

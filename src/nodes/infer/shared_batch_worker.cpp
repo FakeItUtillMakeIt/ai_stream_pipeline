@@ -61,19 +61,19 @@ SharedBatchWorker::SharedBatchWorker(std::string label, int max_batch,
 }
 
 void SharedBatchWorker::addClient() {
-    const int previous = active_clients_.fetch_add(1);
-    if (previous == 0) {
-        std::lock_guard<std::mutex> lock(stats_mutex_);
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    if (active_clients_.fetch_add(1) == 0) {
+        recent_frames_ = recent_infer_ms_ = 0.0;
         active_since_ = std::chrono::steady_clock::now();
         active_start_frames_ = frames_;
     }
 }
 
 void SharedBatchWorker::removeClient() {
-    const int previous = active_clients_.fetch_sub(1);
-    if (previous <= 1) {
-        if (previous < 1) active_clients_.store(0);
-        std::lock_guard<std::mutex> lock(stats_mutex_);
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    if (active_clients_.load() == 0) return;
+    if (active_clients_.fetch_sub(1) == 1) {
+        recent_frames_ = recent_infer_ms_ = 0.0;
         active_since_ = {};
         active_start_frames_ = 0;
     }
@@ -102,6 +102,11 @@ double SharedBatchWorker::capacityFps() const {
     const uint64_t processed = frames_ >= active_start_frames_
         ? frames_ - active_start_frames_ : 0;
     return static_cast<double>(processed) / seconds;
+}
+
+double SharedBatchWorker::schedulingCapacityFps() const {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    return recent_infer_ms_ > 0.0 ? recent_frames_ * 1000.0 / recent_infer_ms_ : 0.0;
 }
 
 double SharedBatchWorker::maxThroughputFps() const {
@@ -202,6 +207,7 @@ nlohmann::json SharedBatchWorker::snapshot() const {
     out["effective_wait_ms"] = effective_wait_ms;
     out["effective_max_batch"] = effective_max_batch;
     out["capacity_fps"] = capacity_fps;
+    out["scheduling_capacity_fps"] = schedulingCapacityFps();
     out["max_throughput_fps"] = max_throughput_fps;
     out["queue_depth"] = queue_depth;
     out["batches"] = batches;
@@ -345,6 +351,12 @@ void SharedBatchWorker::dispatchBatch(
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
         total_infer_ms_ += infer_ms;
+        // 分别平滑帧数和用时，防止短小批次的瞬时 FPS 主导预算。
+        if (!failed && outputs.size() == frame_count && infer_ms > 0.0 && active_clients_ > 0) {
+            constexpr double decay = 0.9;
+            recent_frames_ = recent_frames_ * decay + frame_count;
+            recent_infer_ms_ = recent_infer_ms_ * decay + infer_ms;
+        }
     }
 
     if (failed) {

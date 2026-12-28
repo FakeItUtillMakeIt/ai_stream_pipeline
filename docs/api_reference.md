@@ -334,7 +334,7 @@ decode → ai_sampler → resize_normalize → detection_infer
         "max_batch": 8, "wait_ms": 25, "queue_depth": 0,
         "active_clients": 4, "effective_wait_ms": 20,
         "effective_max_batch": 4, "capacity_fps": 83.7,
-        "max_throughput_fps": 181.8,
+        "scheduling_capacity_fps": 227.5, "max_throughput_fps": 242.2,
         "batches": 12, "frames": 34,
         "avg_batch": 2.83, "avg_wait_ms": 3.2, "avg_infer_ms": 11.7
       }
@@ -343,22 +343,28 @@ decode → ai_sampler → resize_normalize → detection_infer
 }
 ```
 
-`target_fps=0` 表示不限制（单路低负载保持原行为）；多路或 GPU/内存压力升高时，
-调度器会按优先级和运行路数下发目标 FPS，检测节点按帧时间戳门控推理，
-跳过的帧复用最近一次检测结果并继续输出，因此 draw/sink 帧率不下降。
+`target_fps=0` 表示不限速。检测节点根据帧到达时刻决定是否执行推理。
+当采样时刻落在两帧之间时，调度器会在下一个周期补偿最多半个周期的误差。
+例如，25 FPS 输入采样到 2 FPS 时可以交替间隔 13 帧和 12 帧。
+跳过推理的帧仍会送往绘制和输出节点，调度跳帧与队列丢包分开统计。
 
 `inference.batch_workers` 为共享批量推理 worker 快照，未启用合批时为空数组。
 `label` 由模型路径和配置哈希组成，用于 Prometheus series 区分；`avg_batch`
 为每批平均帧数，`avg_wait_ms` 为请求平均排队等待（按请求统计），`avg_infer_ms`
 为每批平均推理耗时，`queue_depth` 为当前排队请求数。
 
-合批节点的每路预算：
-- 活跃路数 `<= 4`：`target_fps=0`，不主动跳帧，少路优先满帧推理；
-- 活跃路数 `> 4`：`target_fps = min(显式 max_fps, capacity_fps / 活跃路数 * 0.9)`；
-- `capacity_fps` 是 worker 最近活跃期的实际吞吐，`max_throughput_fps` 是不含
-  合批等待的推理上限；
-- 跳过的帧仍会输出当前视频帧并复用上一轮检测/跟踪结果，因此降的是推理 FPS，
-  不是 sink 视频 FPS。
+合批 worker 提供三种速率，单位均为帧/秒。
+
+| 指标 | 含义 |
+|---|---|
+| `capacity_fps` | 本次连续活跃期间的平均实际吞吐，受输入帧率、等待和限频影响 |
+| `scheduling_capacity_fps` | 近期成功批次的平滑帧数除以平滑推理用时，排除空闲和凑批等待。最后一路退出时清零 |
+| `max_throughput_fps` | 累计帧数除以累计推理用时，供性能分析 |
+
+同一 worker 的客户端角色相同时，少于或等于 4 路且没有显式上限时默认不限速。
+超过 4 路时，预热结束后按 `0.9 × scheduling_capacity_fps / 活跃路数` 分配，
+并受每路 `min_fps` 和非零 `max_fps` 约束。混合角色优先给推流和录像分配保底帧率，
+其余预算分配给纯分析任务。估算处理能力可能高于输入速率，实际吞吐请查看帧数增量。
 
 非 detection 重模型（relation/action/pose）也会按活跃路数动态隔帧：
 

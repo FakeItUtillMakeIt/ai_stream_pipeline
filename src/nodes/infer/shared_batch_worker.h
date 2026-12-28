@@ -57,7 +57,9 @@ public:
     int effectiveMaxBatch() const;
     // 最近活跃期内的实际吞吐（frames/s）；无活跃客户端返回 0。
     double capacityFps() const;
-    // 不含 wait 的推理吞吐上限（frames/s），供 scheduler 做每路预算。
+    // 活跃期内成功批次的平滑处理速率，排除限频和凑批等待。
+    double schedulingCapacityFps() const;
+    // 不含 wait 的累计推理吞吐上限（frames/s）。
     double maxThroughputFps() const;
 
 private:
@@ -90,6 +92,8 @@ private:
     uint64_t requests_ = 0;
     double total_wait_ms_ = 0.0;
     double total_infer_ms_ = 0.0;
+    double recent_frames_ = 0.0;
+    double recent_infer_ms_ = 0.0;
 
     std::atomic<int> active_clients_{0};
     std::chrono::steady_clock::time_point active_since_{};
