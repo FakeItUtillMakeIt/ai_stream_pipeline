@@ -19,7 +19,6 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
-#include <libswscale/swscale.h>
 }
 
 namespace fs = std::filesystem;
@@ -163,45 +162,40 @@ void FFmpegDecodeNode::onShutdown() {
 }
 
 void FFmpegDecodeNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
-    if (packet->type == core::PacketType::STREAM_END) {
-        LOG_INFO("[FFmpegDecode] Stream ended");
-        // STREAM_END：由 worker 处理完本帧后基类统一 stop()；此处仅转发(broadcast)
-        broadcast(packet);
-        return;
+    const bool ending = packet->type == core::PacketType::STREAM_END;
+    std::shared_ptr<DecoderContext> ctx;
+    const auto* raw = dynamic_cast<const core::RawVideoPacket*>(packet.get());
+    if (ending) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = decoders_.find(packet->stream_id);
+        if (it != decoders_.end()) ctx = it->second;
+    } else {
+        if (!raw || raw->data.empty()) return;
+        ctx = getOrCreateDecoder(raw->stream_id, raw->codec_id, raw->extradata.data(),
+                                 static_cast<int>(raw->extradata.size()), raw->width, raw->height);
     }
 
-    in_time_ms_ = utils::TimeUtil::currentTimeMs();
-    if (packet->type != core::PacketType::RAW_VIDEO) return;
-    in_time_ms_ = utils::TimeUtil::currentTimeMs();
-    auto raw_pkt = std::dynamic_pointer_cast<core::RawVideoPacket>(packet);
-    if (!raw_pkt || raw_pkt->data.empty()) return;
-
-    uint32_t stream_id = raw_pkt->stream_id;
-
-    auto decoder_ctx = getOrCreateDecoder(stream_id, raw_pkt->codec_id,
-                                          raw_pkt->extradata.data(),
-                                          static_cast<int>(raw_pkt->extradata.size()),
-                                          raw_pkt->width, raw_pkt->height);
-    if (!decoder_ctx) {
-        LOG_ERROR_FMT("[FFmpegDecode] Failed to get decoder for stream {}", stream_id);
-        return;
+    // 每个节点只有一个 worker。结束时先取完解码器中的延迟帧，再转发结束包。
+    if (ctx) {
+        do {
+            in_time_ms_ = utils::TimeUtil::currentTimeMs();
+            hal::DecodedFrame decoded;
+            decoded.frame_id = packet->frame_id;
+            decoded.timestamp_ms = packet->timestamp_ms;
+            const bool ok = ending ? ctx->codec->drain(decoded)
+                                   : ctx->codec->decode(raw->data.data(),
+                                                        static_cast<int>(raw->data.size()), decoded);
+            std::unique_ptr<uint8_t[]> owned_data(decoded.owns_data ? decoded.data : nullptr);
+            if (!ok) break;
+            auto frame = makeFrame(*packet, decoded, *ctx);
+            if (!frame) continue;
+            broadcast(frame);
+            ++frame_count_;
+            if (snapshot_enabled_ && frame_count_ % snapshot_interval_ == 0)
+                saveSnapshot(frame, frame_count_);
+        } while (ending);
     }
-
-    auto t0 = std::chrono::high_resolution_clock::now();
-    auto frame_pkt = decodePacket(raw_pkt, decoder_ctx);
-    auto t1 = std::chrono::high_resolution_clock::now();
-    LOG_DEBUG_FMT("[FFmpegDecode] Decoded frame {} ({} ms)", frame_count_,
-                 std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
-
-    if (frame_pkt) {
-        LOG_DEBUG_FMT("[FFmpegDecode] broadcast frame {} ", frame_count_);
-        broadcast(frame_pkt);
-
-        frame_count_++;
-        if (snapshot_enabled_ && frame_count_ % snapshot_interval_ == 0) {
-            saveSnapshot(frame_pkt, frame_count_);
-        }
-    }
+    if (ending) broadcast(packet);
 }
 
 std::shared_ptr<DecoderContext> FFmpegDecodeNode::getOrCreateDecoder(
@@ -263,8 +257,6 @@ std::shared_ptr<DecoderContext> FFmpegDecodeNode::getOrCreateDecoder(
         }
     }
 
-    ctx->stream_id = stream_id;
-    ctx->initialized = true;
     decoders_[stream_id] = ctx;
     active_decoders_++;
 
@@ -273,28 +265,12 @@ std::shared_ptr<DecoderContext> FFmpegDecodeNode::getOrCreateDecoder(
     return ctx;
 }
 
-std::shared_ptr<core::VideoFramePacket> FFmpegDecodeNode::decodePacket(
-    std::shared_ptr<core::RawVideoPacket> raw_pkt,
-    std::shared_ptr<DecoderContext> ctx) {
-
-    if (!ctx || !ctx->codec) {
-        LOG_ERROR("[FFmpegDecode] Invalid decoder context");
-        return nullptr;
-    }
-
-    bool expected = false;
-    if (!ctx->in_use.compare_exchange_strong(expected, true)) {
-        LOG_ERROR("[FFmpegDecode] Decoder context is in use");
-        return nullptr;
-    }
-
-    hal::DecodedFrame decoded;
-    bool success = ctx->codec->decode(raw_pkt->data.data(),
-                                      static_cast<int>(raw_pkt->data.size()),
-                                      decoded);
-
-    if (!success) {
-        ctx->in_use = false;
+std::shared_ptr<core::VideoFramePacket> FFmpegDecodeNode::makeFrame(
+    const core::BasePacket& packet, const hal::DecodedFrame& decoded, DecoderContext& ctx) {
+    const int width = decoded.width;
+    const int height = decoded.height;
+    if (width <= 0 || height <= 0 || av_image_check_size(width, height, 0, nullptr) < 0) {
+        LOG_ERROR("[FFmpegDecode] Invalid frame size");
         return nullptr;
     }
 
@@ -327,18 +303,6 @@ std::shared_ptr<core::VideoFramePacket> FFmpegDecodeNode::decodePacket(
     }
 #endif
 
-    int width = decoded.width;
-    int height = decoded.height;
-
-    if (width <= 0 || height <= 0) {
-        LOG_ERROR("[FFmpegDecode] Invalid frame size");
-        ctx->in_use = false;
-        return nullptr;
-    }
-
-    ctx->width = width;
-    ctx->height = height;
-
     cv::Mat mat;
 
     // ---- NV12 直通：构造紧凑 NV12（Y + UV），供 NV12 输入模型消费 ----
@@ -347,8 +311,8 @@ std::shared_ptr<core::VideoFramePacket> FFmpegDecodeNode::decodePacket(
     const bool nv12_source = (decoded.format == AV_PIX_FMT_NV12 ||
                               decoded.format == AV_PIX_FMT_CUDA) &&
                              decoded.data && decoded.data_uv &&
-                             decoded.pitch > 0 && decoded.pitch_uv > 0 &&
-                             (height % 2 == 0);
+                             decoded.pitch >= width && decoded.pitch_uv >= width &&
+                             width % 2 == 0 && height % 2 == 0;
     const bool nv12_only = output_nv12_ && !output_bgr_ && nv12_source;
     std::shared_ptr<std::vector<uint8_t>> nv12_buf;
     if (output_nv12_ && nv12_source) {
@@ -366,161 +330,27 @@ std::shared_ptr<core::VideoFramePacket> FFmpegDecodeNode::decodePacket(
                    uvs + static_cast<size_t>(r) * decoded.pitch_uv, width);
     }
 
-    // 软件解码后端已直接输出 BGR24：不再需要 sws 转换，仅按 pitch 拷贝到
-    // cv::Mat（codec 内部帧缓冲每帧复用，必须 clone）。
+    // NV12 直通取决于实际解码格式。退回软解时仍需交付有效的 BGR。
     if (!nv12_only) {
-    if (decoded.format == AV_PIX_FMT_BGR24 && output_bgr_ && decoded.data) {
-        cv::Mat bgr(height, width, CV_8UC3, decoded.data, decoded.pitch);
-        mat = bgr.clone();
-    } else {
-    // 检查是否为硬件解码的 NV12 格式，需要转换为 BGR
-    bool is_nv12 = (decoded.format == AV_PIX_FMT_NV12 ||
-                    decoded.format == AV_PIX_FMT_CUDA);
-
-    if (is_nv12 && output_bgr_) {
-        LOG_DEBUG_FMT("[FFmpegDecode] Frame {}: format={}, has_uv={}, pitch={}, pitch_uv={}",
-                      frame_count_, decoded.format, decoded.data_uv != nullptr, decoded.pitch, decoded.pitch_uv);
-
-        // 使用 FFmpeg swscale 进行 NV12 -> BGR 转换
-        if (!ctx->sws_ctx || ctx->width != width || ctx->height != height) {
-            if (ctx->sws_ctx) {
-                sws_freeContext(ctx->sws_ctx);
-            }
-
-            AVPixelFormat src_format = (decoded.format == AV_PIX_FMT_CUDA) ?
-                                       AV_PIX_FMT_NV12 : static_cast<AVPixelFormat>(decoded.format);
-
-            ctx->sws_ctx = sws_getContext(
-                width, height, src_format,
-                width, height, AV_PIX_FMT_BGR24,
-                SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-
-            if (!ctx->sws_ctx) {
-                LOG_ERROR("[FFmpegDecode] Failed to create sws context");
-                ctx->in_use = false;
-                return nullptr;
-            }
-
-            int buffer_size = av_image_get_buffer_size(AV_PIX_FMT_BGR24, width, height, 1);
-            if (buffer_size > ctx->buffer_size) {
-                uint8_t* new_buffer = (uint8_t*)av_malloc(buffer_size);
-                if (!new_buffer) {
-                    LOG_ERROR("[FFmpegDecode] Failed to allocate BGR buffer");
-                    ctx->in_use = false;
-                    return nullptr;
-                }
-                if (ctx->bgr_buffer) {
-                    av_free(ctx->bgr_buffer);
-                }
-                ctx->bgr_buffer = new_buffer;
-                ctx->buffer_size = buffer_size;
-            }
-
-            av_image_fill_arrays(ctx->bgr_frame->data, ctx->bgr_frame->linesize,
-                                 ctx->bgr_buffer, AV_PIX_FMT_BGR24, width, height, 1);
-
-            LOG_INFO_FMT("[FFmpegDecode] Created sws context for {}x{} NV12->BGR", width, height);
+        mat = ctx.toBgr(decoded);
+        if (mat.empty()) {
+            LOG_ERROR_FMT("[FFmpegDecode] Cannot convert {}x{} format={} to BGR",
+                          width, height, decoded.format);
+            return nullptr;
         }
-
-        // 构造 NV12 帧数据
-        const uint8_t* src_data[4] = {nullptr};
-        int src_linesize[4] = {0};
-
-        if (decoded.data) {
-            src_data[0] = decoded.data;
-            src_linesize[0] = decoded.pitch;
-            // UV 平面（NV12 格式）
-            if (decoded.data_uv) {
-                src_data[1] = decoded.data_uv;
-                src_linesize[1] = decoded.pitch_uv;
-            }
-        }
-
-        sws_scale(ctx->sws_ctx,
-                  src_data, src_linesize, 0, height,
-                  ctx->bgr_frame->data, ctx->bgr_frame->linesize);
-
-        mat = cv::Mat(height, width, CV_8UC3, ctx->bgr_frame->data[0], ctx->bgr_frame->linesize[0]).clone();
-    } else if (output_bgr_) {
-        // 使用 FFmpeg swscale 进行格式转换（非 NV12 格式）
-        if (!ctx->sws_ctx || ctx->width != width || ctx->height != height) {
-            if (ctx->sws_ctx) {
-                sws_freeContext(ctx->sws_ctx);
-            }
-
-            AVPixelFormat src_format = static_cast<AVPixelFormat>(decoded.format);
-            if (src_format == AV_PIX_FMT_NONE) {
-                src_format = AV_PIX_FMT_YUV420P;
-            }
-
-            ctx->sws_ctx = sws_getContext(
-                width, height, src_format,
-                width, height, AV_PIX_FMT_BGR24,
-                SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-
-            if (!ctx->sws_ctx) {
-                ctx->in_use = false;
-                return nullptr;
-            }
-
-            int buffer_size = av_image_get_buffer_size(AV_PIX_FMT_BGR24, width, height, 1);
-            if (buffer_size > ctx->buffer_size) {
-                uint8_t* new_buffer = (uint8_t*)av_malloc(buffer_size);
-                if (!new_buffer) {
-                    LOG_ERROR("[FFmpegDecode] Failed to allocate BGR buffer");
-                    ctx->in_use = false;
-                    return nullptr;
-                }
-                if (ctx->bgr_buffer) {
-                    av_free(ctx->bgr_buffer);
-                }
-                ctx->bgr_buffer = new_buffer;
-                ctx->buffer_size = buffer_size;
-            }
-
-            av_image_fill_arrays(ctx->bgr_frame->data, ctx->bgr_frame->linesize,
-                                 ctx->bgr_buffer, AV_PIX_FMT_BGR24, width, height, 1);
-        }
-
-        const uint8_t* plane_data[4] = {nullptr};
-        int plane_linesize[4] = {0};
-
-        if (decoded.data) {
-            plane_data[0] = decoded.data;
-            plane_linesize[0] = decoded.pitch;
-        }
-
-        sws_scale(ctx->sws_ctx,
-                  plane_data, plane_linesize, 0, height,
-                  ctx->bgr_frame->data, ctx->bgr_frame->linesize);
-
-        mat = cv::Mat(height, width, CV_8UC3, ctx->bgr_frame->data[0], ctx->bgr_frame->linesize[0]).clone();
-    } else {
-        // 直接输出原始格式
-        mat = cv::Mat(height, width, CV_8UC3);
     }
-    } // else: BGR24 fast path
-    } // !nv12_only
-
-    // 释放 MPP 硬件解码路径分配的 NV12 帧缓冲（owns_data=true 时）
-    if (decoded.owns_data && decoded.data) {
-        delete[] decoded.data;
-        decoded.data = nullptr;
-    }
-
-    ctx->in_use = false;
 
     auto new_frame = std::make_shared<core::VideoFramePacket>();
-    new_frame->stream_id = raw_pkt->stream_id;
-    new_frame->source_id = raw_pkt->source_id;
-    new_frame->timestamp_ms = raw_pkt->timestamp_ms;
+    new_frame->stream_id = packet.stream_id;
+    new_frame->source_id = packet.source_id;
+    new_frame->timestamp_ms = decoded.timestamp_ms;
     new_frame->mat = std::make_shared<cv::Mat>(std::move(mat));
     // NV12-only 模式没有 CPU BGR，下游必须使用 d_bgr_ptr 或 NV12 字段
     new_frame->source_mat = nv12_only ? nullptr : new_frame->mat;
     new_frame->width = width;
     new_frame->height = height;
     new_frame->channels = 3;
-    new_frame->frame_id = raw_pkt->frame_id;
+    new_frame->frame_id = decoded.frame_id;
     if (nv12_buf) {
         new_frame->is_nv12 = true;
         new_frame->nv12 = nv12_buf;
@@ -544,7 +374,7 @@ std::shared_ptr<core::VideoFramePacket> FFmpegDecodeNode::decodePacket(
     }
 #endif
     new_frame->cost_ms = utils::TimeUtil::currentTimeMs() - in_time_ms_;
-    new_frame->cost_time_map = raw_pkt->cost_time_map;
+    new_frame->cost_time_map = packet.cost_time_map;
     new_frame->cost_time_map.insert({name_, utils::TimeUtil::currentTimeMs() - in_time_ms_});
 
     return new_frame;

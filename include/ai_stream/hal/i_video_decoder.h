@@ -32,6 +32,10 @@ struct DecodedFrame {
     int d_pitch = 0;
     uint8_t* d_data_uv = nullptr;  // 设备端 UV 平面
     int d_pitch_uv = 0;
+
+    // 调用方填入输入包的帧序号和 PTS，带重排的后端返回输出帧对应的值。
+    int64_t frame_id = 0;
+    int64_t timestamp_ms = 0;
 };
 
 /**
@@ -86,6 +90,9 @@ public:
      * 默认空实现，供后端按需覆写。
      */
     virtual void setSourceResolution(int /*width*/, int /*height*/) {}
+
+    // 流结束时逐帧取回延迟输出，返回 false 表示排空完成或后端不支持。
+    virtual bool drain(DecodedFrame& /*frame*/) { return false; }
 };
 
 using VideoDecoderPtr = std::unique_ptr<IVideoDecoder>;

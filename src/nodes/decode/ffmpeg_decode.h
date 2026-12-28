@@ -52,9 +52,8 @@ private:
         const uint8_t* extradata, int extradata_size,
         int width, int height);
 
-    std::shared_ptr<core::VideoFramePacket> decodePacket(
-        std::shared_ptr<core::RawVideoPacket> raw_pkt,
-        std::shared_ptr<DecoderContext> ctx);
+    std::shared_ptr<core::VideoFramePacket> makeFrame(
+        const core::BasePacket& packet, const hal::DecodedFrame& decoded, DecoderContext& ctx);
 
     void saveSnapshot(std::shared_ptr<core::VideoFramePacket> frame, int frame_num);
 
@@ -77,7 +76,6 @@ private:
     int snapshot_count_ = 0;
     int frame_count_ = 0;
     std::atomic<bool> use_hw_{false};
-    int64_t in_time_ms_ = 0;
 #ifdef WITH_CUDA
     cudaStream_t cuda_stream_ = nullptr;  // 用于 NV12→BGR 转换
 #endif

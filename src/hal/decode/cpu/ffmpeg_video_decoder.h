@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ai_stream/hal/i_video_decoder.h"
+#include <deque>
 #include <string>
 
 // 前向声明 FFmpeg 类型
@@ -32,6 +33,7 @@ public:
     bool decode(const uint8_t* packet_data, int packet_size,
                 DecodedFrame& frame) override;
 
+    bool drain(DecodedFrame& frame) override;
     void release() override;
 
     std::string getName() const override { return "FFmpeg (Software)"; }
@@ -39,6 +41,7 @@ public:
 
 private:
     bool initDecoder();
+    bool receiveFrame(DecodedFrame& frame);
     void cleanup();
     // 将解码帧统一转换为 BGR24（单次 swscale），避免 decode 节点再做
     // 一次 NV12->BGR 转换，减少 CPU 开销（软件解码本就吃紧）。
@@ -54,6 +57,8 @@ private:
     AVPacket* packet_ = nullptr;
     SwsContext* sws_ctx_ = nullptr;
     bool initialized_ = false;
+    bool draining_ = false;
+    std::deque<int64_t> pending_ids_;
 };
 
 } // namespace hal

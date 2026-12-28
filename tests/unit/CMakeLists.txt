@@ -36,6 +36,7 @@ add_executable(test_nodes
     nodes/test_falling_rule.cpp
     nodes/test_alert_node.cpp
     nodes/test_source_lifecycle.cpp
+    nodes/test_ffmpeg_decode.cpp
     nodes/test_detection_scheduler.cpp
     nodes/test_engine_pool.cpp
     nodes/test_shared_batch_worker.cpp
