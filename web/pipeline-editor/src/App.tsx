@@ -23,7 +23,7 @@ import { toFlow, fromFlow } from './graph/flow';
 import { layoutDAG } from './graph/layout';
 import { validate, hasErrors, Issue } from './graph/validation';
 import { PipelineDoc, NodeDef, detectOverrides, Overrides, TemplateDef } from './types';
-import { api, ApiSettings, waitState, deriveState, resolveWhoami } from './api/client';
+import { api, ApiSettings, buildPipeline, startPipeline, deriveState, resolveWhoami } from './api/client';
 
 const nodeTypes = { pipelineNode: PipelineNode };
 
@@ -425,25 +425,30 @@ function Editor() {
   const doBuild = async () => {
     if (!guard()) return;
     commitActive(); setStatus('waiting');
-    let r = await api.build(settings, currentDoc(), overwrite);
-    if (r.status === 409) {
-      appendLog('管道已存在（未开覆盖重建）。勾选"覆盖重建"再 Build，或先 Delete。', 'warn');
-      setStatus('error'); return;
+    try {
+      await buildPipeline(settings, currentDoc(), overwrite);
+      markSaved(activeId);
+      appendLog(`管道 ${activeId} 构建完成，配置已保存`);
+      setStatus('waiting');
+    } catch (e: any) {
+      setStatus('error');
+      appendLog(`构建失败 ${activeId} · ${e.message}`, 'error');
     }
-    appendLog(`Build ${activeId} → ${r.status} ${JSON.stringify(r.json)}`, r.ok ? 'info' : 'error');
-    if (!r.ok) { setStatus('error'); return; }
-    const final = await waitState(settings, activeId, ['stopped', 'running', 'load_failed'], 30000);
-    const st = deriveState(final);
-    if (st === 'load_failed') { setStatus('error'); appendLog('加载失败', 'error'); }
-    else { markSaved(activeId); appendLog('Build 完成（已保存配置）'); }
     refreshStatus();
   };
   const doStart = async () => {
     if (!activeId) return;
-    const r = await api.start(settings, activeId);
-    appendLog(`Start ${activeId} → ${r.status} ${JSON.stringify(r.json)}`, r.ok ? 'info' : 'error');
-    setStatus(r.ok ? 'running' : 'error'); refreshStatus();
-    if (r.ok) { setPreviewId(activeId); setPreviewTab('preview'); setPreviewFrom('editor'); setView('preview'); }
+    setStatus('waiting');
+    try {
+      await startPipeline(settings, activeId);
+      appendLog(`管道 ${activeId} 已启动`);
+      setStatus('running');
+      setPreviewId(activeId); setPreviewTab('preview'); setPreviewFrom('editor'); setView('preview');
+    } catch (e: any) {
+      setStatus('error');
+      appendLog(`启动失败 ${activeId} · ${e.message}`, 'error');
+    }
+    refreshStatus();
   };
   const doStop = async () => {
     if (!activeId) return;

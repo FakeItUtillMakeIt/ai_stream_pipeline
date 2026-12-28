@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ApiSettings, api, listPipelines, PipelineInfo, waitState } from '../api/client';
+import { ApiSettings, api, listPipelines, PipelineInfo, buildPipeline, startPipeline } from '../api/client';
 import { useRuntimeStats, EncoderBadge } from '../hooks/useRuntimeStats';
 import { PipelineDoc, getPath, setPath, deletePath, Overrides, TemplateDef, detectOverrides } from '../types';
 import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
@@ -156,6 +156,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   const [insts, setInsts] = useState<Inst[]>([]);
   const runtime = useRuntimeStats(settings);
   const [err, setErr] = useState('');
+  const [operationError, setOperationError] = useState('');
   const [busy, setBusy] = useState<Record<string, string>>({});
   const [edit, setEdit] = useState<null | EditState>(null);
   const [openDiag, setOpenDiag] = useState<Record<string, boolean>>({});
@@ -218,7 +219,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
       });
       // 拉每路配置（服务器管道数量通常不大）
       for (const info of ps) {
-        const c = await api.getConfig(settings, info.id);
+        const c = await api.getConfig(settings, info.id, true);
         if (c.ok && c.json?.graph) {
           const doc: PipelineDoc = { id: info.id, graph: c.json.graph };
           const dv = derive(doc);
@@ -240,23 +241,39 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
 
   const setB = (id: string, v: string) => setBusy((b) => ({ ...b, [id]: v }));
 
-  const doStart = async (id: string) => { setB(id, 'start'); const r = await api.start(settings, id); setB(id, ''); if (r.ok) applyList(true); };
+  const runOperation = async (id: string, kind: string, action: () => Promise<void>) => {
+    setB(id, kind);
+    setOperationError('');
+    try {
+      await action();
+    } catch (e: any) {
+      setOperationError(`${id} · ${e.message}`);
+    } finally {
+      setB(id, '');
+      void applyList(true);
+    }
+  };
+  const doStart = (id: string) => runOperation(id, 'start', () => startPipeline(settings, id));
   const doStop = async (id: string) => { setB(id, 'stop'); await api.stop(settings, id); setB(id, ''); applyList(true); };
   const doDel = async (id: string) => { if (!window.confirm(`删除 ${id}？`)) return; setB(id, 'del'); await api.del(settings, id); setB(id, ''); applyList(true); };
   const doBuild = async (i: Inst, start = true) => {
-    if (!i.doc) return; setB(i.id, 'build');
-    const r = await api.build(settings, i.doc, true);
-    if (r.ok && start) { await waitState(settings, i.id, ['stopped', 'running', 'load_failed'], 30000); await api.start(settings, i.id); }
-    setB(i.id, ''); applyList(true);
+    const doc = i.doc;
+    if (!doc) return;
+    await runOperation(i.id, 'build', async () => {
+      await buildPipeline(settings, doc, true);
+      if (start) await startPipeline(settings, i.id);
+    });
   };
 
   const openEdit = (i: Inst) => {
+    setOperationError('');
     const doc = i.doc || { id: i.id, graph: { nodes: [], edges: [] } };
     const ov = detectOverrides(doc);
     const allRuleTypes = ov.alerts?.types || i.rules.map((r) => r.type);
     setEdit({ mode: 'edit', draft: clone(doc), origId: i.id, ov, name: i.id, url: i.sourceUrl, push: i.push, rules: clone(i.rules), allRuleTypes });
   };
   const startNewFromTemplate = (tpl: TemplateDef) => {
+    setOperationError('');
     const doc = tpl.doc; const dv = derive(doc); const ov = tpl.overrides || {};
     const allRuleTypes = ov.alerts?.types || dv.rules.map((r) => r.type);
     let name = tpl.name; let n = 1; while (insts.some((i) => i.id === name)) { n++; name = tpl.name + '_' + n; }
@@ -298,9 +315,15 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
       // 重新保存时按当前实例名修正，保存一次即可迁移。
       doc = ensureInstanceSinkUrls(doc, edit.name.trim());
     }
-    const r = await api.build(settings, doc, edit.mode === 'edit');
-    if (r.ok) { await api.saveConfig(settings, doc); await api.start(settings, doc.id); setEdit(null); applyList(true); }
-    else setErr('保存/重建失败: ' + JSON.stringify(r.json));
+    const replace = edit.mode === 'edit';
+    await runOperation(doc.id, 'build', async () => {
+      await buildPipeline(settings, doc, replace);
+      // 构建成功后按已有实例重试。等待期间若用户切换或修改了表单，保留新内容。
+      const built: EditState = { ...edit, mode: 'edit', origId: doc.id, draft: doc };
+      setEdit((current) => current === edit ? built : current);
+      await startPipeline(settings, doc.id);
+      setEdit((current) => current === built ? null : current);
+    });
   };
 
   const toggleRule = (type: string) => {
@@ -481,6 +504,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
         {role === 'dev' && <button className="btn sm" onClick={onBackToDev} title="当前为研发 token，可进入编辑器">模板编辑 →</button>}
       </div>
       {err && <div className="impl-err">{err}</div>}
+      {!edit && operationError && <div className="impl-err">{operationError}</div>}
       <div className="impl-sum">
         共 <b>{insts.length}</b> 路 ·
         运行中 <b style={{ color: 'var(--ok)' }}>{insts.filter((i) => i.info.state === 'running').length}</b> ·
@@ -787,10 +811,11 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
 
               <div className="impl-locknote">🔒 未在本模板「可改字段」中开放的参数（节点拓扑/模型/融合/上报）均锁定，实施页不可修改。</div>
             </div>
+            {operationError && <div className="impl-err">{operationError}</div>}
             <div className="impl-df">
               <button className="btn" onClick={() => setEdit(null)}>取消</button>
               <div className="spacer" />
-              <button className="btn primary" onClick={saveEdit} disabled={!edit.name.trim()}>保存并重建</button>
+              <button className="btn primary" onClick={saveEdit} disabled={!edit.name.trim() || !!busy[edit.name.trim()]}>保存并重建</button>
             </div>
           </div>
         </>

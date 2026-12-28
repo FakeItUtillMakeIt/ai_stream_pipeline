@@ -44,7 +44,8 @@ export const api = {
   list: (s: ApiSettings) => req(s, 'GET', '/api/v1/pipeline/list'),
   status: (s: ApiSettings, id: string) => req(s, 'POST', '/api/v1/pipeline/status', { id }),
   saveConfig: (s: ApiSettings, doc: PipelineDoc) => req(s, 'POST', '/api/v1/pipeline/save-config', doc),
-  getConfig: (s: ApiSettings, id: string) => req(s, 'GET', '/api/v1/pipeline/get-config?id=' + encodeURIComponent(id)),
+  getConfig: (s: ApiSettings, id: string, deployed = false) =>
+    req(s, 'GET', '/api/v1/pipeline/get-config?id=' + encodeURIComponent(id) + (deployed ? '&deployed=1' : '')),
   metrics: (s: ApiSettings) => req(s, 'GET', '/api/v1/metrics'),
   health: (s: ApiSettings) => req(s, 'GET', '/health'),
   evidenceList: (s: ApiSettings, pipeline: string, params: {
@@ -123,16 +124,31 @@ export async function waitState(
   s: ApiSettings, id: string, want: string[], timeoutMs = 30000, onTick?: (st: any) => void,
 ): Promise<any> {
   const deadline = Date.now() + timeoutMs;
-  let last: any = null;
   while (Date.now() < deadline) {
     const r = await api.status(s, id);
-    last = r.json;
-    onTick?.(last);
+    if (!r.ok) throw new Error(r.json?.message || r.json?.error || `查询状态失败 (HTTP ${r.status})`);
+    onTick?.(r.json);
     const st = deriveState(r.json);
-    if (last?.last_error) return last;
-    if (st && want.includes(st)) return last;
-    if (st === 'load_failed') return last;
-    await new Promise((r) => setTimeout(r, 500));
+    // 覆盖失败时旧实例可能仍在运行，必须先检查本次操作的错误。
+    if (r.json?.last_error) throw new Error(r.json.last_error);
+    if (st === 'load_failed') throw new Error('管道加载失败');
+    if (want.includes(st)) return r.json;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(500, deadline - Date.now())));
   }
-  return last;
+  throw new Error(`等待管道 ${id} 状态超时，请刷新确认`);
+}
+
+export async function buildPipeline(s: ApiSettings, doc: PipelineDoc, replace: boolean) {
+  const r = await api.build(s, doc, replace);
+  if (!r.ok) {
+    if (r.status === 409) throw new Error('管道已存在或仍在处理其他请求，请刷新后重试');
+    throw new Error(r.json?.detail || r.json?.error || `构建失败 (HTTP ${r.status})`);
+  }
+  if (r.status === 202) await waitState(s, doc.id, ['stopped']);
+}
+
+export async function startPipeline(s: ApiSettings, id: string) {
+  const r = await api.start(s, id);
+  if (!r.ok) throw new Error(r.json?.error || `启动失败 (HTTP ${r.status})`);
+  if (r.status === 202) await waitState(s, id, ['running']);
 }

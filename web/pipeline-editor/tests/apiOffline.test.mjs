@@ -15,7 +15,7 @@ await build({
 });
 
 const require = createRequire(import.meta.url);
-const { api, listPipelines, resolveWhoami } = require('/tmp/opencode/apiOffline.test.cjs');
+const { api, listPipelines, resolveWhoami, waitState, buildPipeline, startPipeline } = require('/tmp/opencode/apiOffline.test.cjs');
 
 const reply = (status, body) => async () => ({
   ok: status >= 200 && status < 300,
@@ -49,6 +49,25 @@ assert.deepStrictEqual(resolveWhoami({ ok: false, status: 0, json: null }), { ro
 assert.deepStrictEqual(resolveWhoami({ ok: true, status: 200, json: { role: 'dev', auth_enabled: true } }), { role: 'dev', authEnabled: true });
 assert.deepStrictEqual(resolveWhoami({ ok: true, status: 200, json: { role: 'anon', auth_enabled: true } }), { role: 'anon', authEnabled: true });
 assert.deepStrictEqual(resolveWhoami({ ok: false, status: 401, json: null }), { role: 'anon', authEnabled: false });
+
+// 202 只是提交成功。尚在加载、旧图继续运行或查询失败时不能误报成功。
+const doc = { id: 'camera', graph: { nodes: [], edges: [] } };
+globalThis.fetch = reply(200, { state: 'loading' });
+await assert.rejects(waitState(settings, doc.id, ['stopped'], 5), /超时/);
+globalThis.fetch = reply(404, { message: 'not found' });
+await assert.rejects(waitState(settings, doc.id, ['running']), /not found/);
+const asyncReply = (final) => async url => url.endsWith('/status')
+  ? reply(200, final)() : reply(202, { status: 'accepted' })();
+globalThis.fetch = asyncReply({ state: 'running', last_error: 'invalid graph' });
+await assert.rejects(buildPipeline(settings, doc, true), /invalid graph/);
+globalThis.fetch = asyncReply({ state: 'load_failed' });
+await assert.rejects(buildPipeline(settings, doc, true), /加载失败/);
+globalThis.fetch = asyncReply({ state: 'stopped', last_error: 'capacity' });
+await assert.rejects(startPipeline(settings, doc.id), /capacity/);
+globalThis.fetch = asyncReply({ state: 'stopped' });
+await buildPipeline(settings, doc, true);
+globalThis.fetch = asyncReply({ state: 'running' });
+await startPipeline(settings, doc.id);
 
 // 清除 fetch stub，避免影响同进程后续测试
 delete globalThis.fetch;
