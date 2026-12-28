@@ -101,6 +101,7 @@ decode → ai_sampler → resize_normalize → detection_infer
 
 - `ai_sampler` 调用 detection 节点的 scheduler 目标，写入
   `VideoFramePacket.ai_sample_decided/ai_sample`；
+- 采样间隔按媒体时间戳计算。时间戳缺失、停滞或回退时，改用帧到达间隔，保留原始时间戳。
 - **不丢帧**：每个视频帧仍会继续传给 draw/sink，只把“是否推理”前移；
 - detection 对已决策帧直接使用标志，不再重复调用 scheduler；旧图没有
   sampler 时仍走原有门控；
@@ -122,6 +123,8 @@ decode → ai_sampler → resize_normalize → detection_infer
 - `latest_overlay_merge`：按 `(stream_id, branch_id)` 保存最新 AI 结果；
   媒体帧到达时，把未超过 `overlay_ttl_ms` 的各分支 detections/pose/action/
   relations/alert_result 合并成一个结果，供 draw 使用；
+- 合并时优先比较帧号，缺少帧号时比较时间戳。提前到达的结果等到对应帧再使用，
+  迟到的旧结果不会覆盖同一分支的新结果。每个分支只缓存一份结果。
 - overlay 端口容量足够吸收多模型分支的同一轮结果；frame 端口保持低延迟；
 - 所有端口都收到 `STREAM_END` 后节点才停止。
 - 完整双平面示例见 `config/pipelines/media_ai_plane_demo.json`：
@@ -410,7 +413,7 @@ relation 节点额外做了两项保护：
 - `stream` / `record`：视频/证据关键路，AI 先拿 `min_fps` 保底；
 - `analyze`：只做分析的纯 AI 路，使用视频路保底后的剩余容量；
 - 缺省 `role="stream"`，旧图行为不变；
-- 所有角色仍共享同一个模型/worker，不额外加载模型。
+- 推理配置相同时，不同角色可以共享同一个模型和 worker。
 
 混合角色时，scheduler 按 worker 计算：
 
@@ -436,7 +439,7 @@ video_target = min_fps
 | `AI_STREAM_BATCH_INFERENCE` | `0` | 设为 `1` 时所有检测节点默认开启跨路合批推理；节点 `detector_config.batch_inference` 配置优先 |
 | `AI_STREAM_BATCH_MAX` | `8` | 合批最大帧数，限制在 `1..32`；节点默认 `max_batch=8` |
 | `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批等待的上限；实际值按活跃路数动态收敛（≤2 路 5ms、3~4 路 20ms、5~8 路 25ms），限制在 `0..200` |
-| `AI_STREAM_BATCH_WARMUP_MS` | `10000` | 合批节点冷启动窗口；>4 路时窗口内先按 2 FPS 推理，等解码/编码器初始化完成后再升到 `min_fps`，避免瞬时打满显存 |
+| `AI_STREAM_BATCH_WARMUP_MS` | `10000` | 同一 worker 超过 4 路时，预热期内每路最多 2 FPS，之后按容量和节点配置分配。设为 `0` 可关闭预热 |
 | `AI_STREAM_GPU_LOAD_PATH` | 空 | 覆盖 Jetson GPU 负载 sysfs 路径 |
 
 单节点也可在 `detector_config.inference` 中配置：
@@ -445,6 +448,10 @@ video_target = min_fps
 可对单个节点开启共享模型池。`detector_config.batch_inference`（默认 `false`）
 开启跨路合批：同模型多路共享一个引擎并按 batch 推理，默认最大 batch 为 `8`、
 凑批等待 `25ms`，可通过上述环境变量覆盖。
+
+`detector_config.class_thresholds` 可按类别覆盖全局 `conf_threshold`，如
+`{"person":0.4,"helmet":0.6}`。共享合批时，每组不同的阈值配置会分别创建
+worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书写顺序不影响复用。
 
 ## POST /api/v1/metrics — 单管道节点指标
 
