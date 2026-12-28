@@ -35,7 +35,8 @@ private:
     std::string url_;
     std::string source_id_;
     std::atomic<bool> running_{false};
-    std::atomic<bool> worker_exited_{false};   // worker 线程是否已退出（自停场景识别）
+    std::atomic<bool> stop_requested_{false};
+    std::atomic<int64_t> deadline_us_{0};
     std::thread worker_;
 
     // FFmpeg 相关
@@ -47,9 +48,7 @@ private:
     int height_ = 0;
     uint32_t my_stream_id_ = 0;
     
-    // 统计信息
-    int64_t total_frames_ = 0;
-    uint8_t skip_frames_ = 2;
+    int skip_frames_ = 1;
 };
 
 } // namespace nodes
