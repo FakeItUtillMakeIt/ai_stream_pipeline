@@ -103,35 +103,15 @@ public:
 
     void pushData(std::shared_ptr<BasePacket> packet) final {
         if (!packet || !this->running_.load()) return;
-        // STREAM_END 是控制包：绝不允许被背压丢弃，否则下游无法级联自停。
-        // 无视丢帧策略，必要时挤掉最旧的数据包强制入队，交由 worker 线程
-        // 调用 processPacket() 处理（派生类在此广播 STREAM_END 并由基类统一 stop()）
-        if (packet->type == PacketType::STREAM_END) {
-            while (!queue_.tryPush(packet)) {
-                std::shared_ptr<BasePacket> discarded;
-                if (!queue_.tryPop(discarded)) return;   // 队列已停止
-                this->recordDropped();
-            }
+        // STREAM_END 必须入队，即使普通数据使用 drop_newest 或 block。
+        if (packet->type == PacketType::STREAM_END || drop_policy_ == DropPolicy::DROP_OLDEST) {
+            const auto result = queue_.pushDroppingOldest(packet);
+            if (result != decltype(queue_)::PushResult::Pushed) this->recordDropped();
             return;
         }
-        bool ok = false;
-        switch (drop_policy_) {
-            case DropPolicy::DROP_NEWEST:
-                ok = queue_.tryPush(packet);
-                break;
-            case DropPolicy::DROP_OLDEST:
-                ok = queue_.tryPush(packet);
-                while (!ok) {
-                    std::shared_ptr<BasePacket> discarded;
-                    if (!queue_.tryPop(discarded)) break;
-                    this->recordDropped();
-                    ok = queue_.tryPush(packet);
-                }
-                break;
-            case DropPolicy::BLOCK:
-                ok = queue_.push(packet, std::chrono::milliseconds(push_timeout_ms_));
-                break;
-        }
+        const bool ok = drop_policy_ == DropPolicy::BLOCK
+            ? queue_.push(packet, std::chrono::milliseconds(push_timeout_ms_))
+            : queue_.tryPush(packet);
         if (!ok) {
             this->recordDropped();
         }

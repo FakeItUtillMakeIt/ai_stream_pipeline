@@ -5,7 +5,8 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
-#include <atomic>
+#include <optional>
+#include <utility>
 
 namespace ai_stream {
 namespace core {
@@ -53,6 +54,23 @@ public:
         return true;
     }
 
+    enum class PushResult { Pushed, Replaced, Rejected };
+
+    // 在同一把锁内检查容量、淘汰和入队，避免与消费者交错而多丢一帧。
+    PushResult pushDroppingOldest(const T& item) {
+        std::optional<T> discarded;  // 帧缓冲等资源在解锁后释放
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (stopped_ || max_size_ == 0) return PushResult::Rejected;
+        queue_.push(item);
+        if (queue_.size() > max_size_) {
+            discarded.emplace(std::move(queue_.front()));
+            queue_.pop();
+        }
+        lock.unlock();
+        not_empty_.notify_one();
+        return discarded ? PushResult::Replaced : PushResult::Pushed;
+    }
+
     /**
      * @brief 从队列取出数据（阻塞直到有数据或超时）
      * @param item 输出参数
@@ -88,7 +106,10 @@ public:
      * @brief 停止队列，唤醒所有等待线程
      */
     void stop() {
-        stopped_ = true;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopped_ = true;
+        }
         not_empty_.notify_all();
         not_full_.notify_all();
     }
@@ -143,7 +164,7 @@ private:
     std::condition_variable not_full_;
     std::queue<T> queue_;
     size_t max_size_;
-    std::atomic<bool> stopped_{false};
+    bool stopped_ = false;
 };
 
 } // namespace core
