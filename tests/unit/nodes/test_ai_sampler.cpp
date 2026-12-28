@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 using namespace ai_stream;
@@ -154,4 +155,32 @@ TEST(AiSamplerTest, DisabledLeavesLegacyDecisionUnset) {
     ASSERT_NE(frame, nullptr);
     EXPECT_FALSE(frame->ai_sample_decided);
     EXPECT_TRUE(frame->ai_sample);
+}
+
+TEST(AiSamplerTest, RepeatedZeroTimestampsStillRespectSamplingInterval) {
+    auto& scheduler = core::InferenceScheduler::instance();
+    scheduler.reset();
+    scheduler.registerNode("", "det", 1, 10, 1);
+    scheduler.tick(1000, 100, 8000, 10, 100, 16);
+
+    struct Sampler : AiSamplerNode { using AiSamplerNode::processPacket; };
+    Sampler sampler;
+    ASSERT_TRUE(sampler.configure("sampler", {{"detector_node", "det"}}));
+    auto sample = [&](int64_t pts = 0) {
+        auto frame = makeFrame(0);
+        frame->timestamp_ms = pts;
+        sampler.processPacket(frame);
+        EXPECT_TRUE(frame->ai_sample_decided);
+        EXPECT_EQ(frame->timestamp_ms, pts);
+        return frame->ai_sample;
+    };
+    EXPECT_TRUE(sample());
+    EXPECT_FALSE(sample());
+    std::this_thread::sleep_for(std::chrono::milliseconds(110));
+    EXPECT_TRUE(sample());
+    EXPECT_FALSE(sample(50000));
+    EXPECT_FALSE(sample());
+    EXPECT_FALSE(sample(50040));
+    EXPECT_TRUE(sample(50140));
+    scheduler.reset();
 }

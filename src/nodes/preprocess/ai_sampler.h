@@ -31,6 +31,9 @@ protected:
 private:
     bool enabled_ = true;
     std::string detector_node_ = "infer_yolov8";
+    int64_t last_pts_ms_ = -1;
+    int64_t last_arrival_ms_ = -1;
+    int64_t sample_time_ms_ = 0;
 };
 
 } // namespace nodes

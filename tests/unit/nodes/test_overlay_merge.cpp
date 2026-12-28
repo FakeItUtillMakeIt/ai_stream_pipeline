@@ -212,3 +212,54 @@ TEST(LatestOverlayMergeTest, EmitsOneEndAfterTailFrameAndRestartsWithoutStop) {
     }
     merge->stop();
 }
+
+TEST(LatestOverlayMergeTest, ZeroStartUsesMediaTimeForExpiry) {
+    struct Merge : LatestOverlayMergeNode { using LatestOverlayMergeNode::processPacket; };
+    Merge merge;
+    auto collect = std::make_shared<CollectNode>();
+    merge.addDownstream(collect);
+    ASSERT_TRUE(merge.configure("merge", {{"overlay_ttl_ms", 1000}}));
+    merge.processPacket("overlay", makeOverlay(1, 0, "det", "person", 1));
+    merge.processPacket("frame", makeFrame(1, 1000));
+    auto fresh = std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->last());
+    ASSERT_NE(fresh, nullptr);
+    EXPECT_EQ(fresh->detections.size(), 1u);
+    merge.processPacket("frame", makeFrame(1, 1001));
+    auto stale = std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->last());
+    ASSERT_NE(stale, nullptr);
+    EXPECT_TRUE(stale->inference_skipped);
+    EXPECT_TRUE(stale->detections.empty());
+}
+
+TEST(LatestOverlayMergeTest, FutureAndLateResultsRespectFrameOrder) {
+    struct Merge : LatestOverlayMergeNode { using LatestOverlayMergeNode::processPacket; };
+    Merge merge;
+    auto collect = std::make_shared<CollectNode>();
+    merge.addDownstream(collect);
+    // 一路只提供时间戳，另一路只有帧号。
+    for (uint32_t stream : {1u, 2u}) {
+        auto publish = [&](int id) {
+            auto overlay = makeOverlay(stream, stream == 1 ? id * 40 : 0, "det", "person", id);
+            if (stream == 2) overlay->frame_id = id;
+            merge.processPacket("overlay", overlay);
+        };
+        auto render = [&](int id) {
+            auto frame = makeFrame(stream, stream == 1 ? id * 40 : 0);
+            if (stream == 2) frame->frame_id = id;
+            merge.processPacket("frame", frame);
+            return std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->last());
+        };
+        publish(135);
+        auto earlier = render(125);
+        ASSERT_NE(earlier, nullptr);
+        EXPECT_TRUE(earlier->detections.empty());
+        auto current = render(135);
+        ASSERT_NE(current, nullptr);
+        ASSERT_EQ(current->detections.size(), 1u);
+        publish(126);
+        auto next = render(136);
+        ASSERT_NE(next, nullptr);
+        ASSERT_EQ(next->detections.size(), 1u);
+        EXPECT_FLOAT_EQ(next->detections.front().x, 135);
+    }
+}
