@@ -894,14 +894,31 @@ void ApiServer::handleAlertsList(const httplib::Request& req, httplib::Response&
 
 void ApiServer::handleAlertsAck(const httplib::Request& req, httplib::Response& res) {
     json body; if (!parseJsonBody(req, res, body)) return;
+    for (const auto* field : {"uid", "proc", "note", "by"}) {
+        if (!body.is_object() || (body.contains(field) && !body[field].is_string())) {
+            res.status = 400;
+            res.set_content(R"({"error":"expected string fields in alert acknowledgement"})", "application/json");
+            return;
+        }
+    }
     const std::string uid = body.value("uid", "");
     const std::string proc = body.value("proc", "ack");
     if (uid.empty()) { res.status = 400; res.set_content(R"({"error":"Missing uid"})", "application/json"); return; }
     if (proc != "new" && proc != "ack" && proc != "dismiss" && proc != "resolve") {
         res.status = 400; res.set_content(R"({"error":"proc ∈ new|ack|dismiss|resolve"})", "application/json"); return;
     }
-    bool ok = core::AlertStore::instance().setProc(uid, proc, body.value("note", ""), body.value("by", ""));
-    if (!ok) { res.status = 404; res.set_content(json{{"error", "alert not found"}, {"uid", uid}}.dump(), "application/json"); return; }
+    const auto result = core::AlertStore::instance().updateProc(
+        uid, proc, body.value("note", ""), body.value("by", ""));
+    if (result == core::AlertStore::ProcResult::NotFound) {
+        res.status = 404;
+        res.set_content(json{{"error", "alert not found"}, {"uid", uid}}.dump(), "application/json");
+        return;
+    }
+    if (result == core::AlertStore::ProcResult::StorageError) {
+        res.status = 500;
+        res.set_content(R"({"error":"failed to save alert status"})", "application/json");
+        return;
+    }
     res.set_content(json{{"status", "ok"}, {"uid", uid}, {"proc", proc}}.dump(), "application/json");
 }
 

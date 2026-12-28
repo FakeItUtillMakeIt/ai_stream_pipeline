@@ -537,12 +537,18 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 - **闸门之前**（`evidence` 节点，`pre_gate`）：所有触发的告警都记（不受 VLM 闸门判决影响），含 `triggered/alert_name/snapshot`。
 - **闸门之后**（`vlm_gate` 节点，`post_gate`）：判决 `decision(PUSH|HOLD|DROP|PASSTHROUGH)/verdict/confidence/reason/error/pushed/latency_ms/model/snapshot`。
 - `report` 节点在告警 PUSH 到平台时也会补 `snapshot/vlm`（可选，无 gate 时兜底）。
-存储：`<state>/alerts-YYYYMMDD[.N].jsonl`（事件，**按天轮转**，同天超 `AI_STREAM_ALERT_MAX_FILE_MB` 再切片）+ `<state>/alert_proc.json`（处理状态）。启动只加载最近 `AI_STREAM_ALERT_LOAD_DAYS` 天、内存裁 `cap`(5000) 条；删除超过 `AI_STREAM_ALERT_RETENTION_DAYS` 天的旧文件。记录字段：`uid/pipeline/ts/type/level/description/proc/pre_gate/post_gate/snapshot/vlm/alert`。
+
+事件按天追加到 `<state>/alerts-YYYYMMDD[.N].jsonl`，处理状态保存在 `<state>/alert_proc.json`。
+同一天的文件超过 `AI_STREAM_ALERT_MAX_FILE_MB` 后切片。重启时按日期和切片编号从小到大合并记录，继续写入当天最后一个切片。
+启动清理只删除超过 `AI_STREAM_ALERT_RETENTION_DAYS` 天、符合事件文件命名规则的普通文件。
+启动时从最近 `AI_STREAM_ALERT_LOAD_DAYS` 个有记录的日期恢复数据，内存保留时间戳最新的 **500 条**告警。
+`uid/pipeline/ts/type/level/description/proc/pre_gate/post_gate/snapshot/vlm/alert` 为主要记录字段。
+
 > 环境变量：`AI_STREAM_ALERT_RETENTION_DAYS`(默认90)、`AI_STREAM_ALERT_MAX_FILE_MB`(默认50)、`AI_STREAM_ALERT_LOAD_DAYS`(默认90)。
 
 - `GET /api/v1/alerts?pipeline=&type=&proc=&decision=&from=&to=&q=&limit=&offset=` → `{total, items[]}`（新→旧）
   - `proc ∈ all|new|ack|dismiss|resolve`；`decision ∈ all|PUSH|HOLD|DROP|PASSTHROUGH|none`（`none`=无 post_gate）；`from/to` epoch 毫秒；`q` 匹配 描述/类型/管道；`limit/offset` 分页。
-- `POST /api/v1/alerts/ack` → `{uid, proc, note?, by?}`；非法 proc `400`，不存在 `404`。
+- `POST /api/v1/alerts/ack` 接收 `{uid, proc, note?, by?}`。字段类型错误或处理状态无效时返回 `400`，缓存中找不到该告警时返回 `404`。状态文件写入失败时返回 `500`，保留原处理状态。
 - `GET /api/v1/alerts/stats?pipeline=` → `{new,ack,dismiss,resolve,total,types,decisions,daily}`（`daily` 为最近 7 天日期/数量，`types` 为告警类型分布）
 - `GET /api/v1/alerts/file?path=` → 取告警快照（限服务器运行目录内，越界 `403`；Range 由 httplib 处理）
 
