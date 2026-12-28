@@ -129,9 +129,10 @@ private:
 
     // ===== 请求持久化 / 掉线重启恢复 =====
     // 记录一次平台请求。build 会把请求体存成配置文件，其余动作复用同一路径。
-    void recordRequest(const std::string& action, const std::string& pipeline_id,
+    bool recordRequest(const std::string& action, const std::string& pipeline_id,
                        const nlohmann::json* build_body = nullptr);
-    // 启动时读取历史最后一行：仅当是 start 才据此重建并启动，否则等待。
+    std::string syncAdmissionError();
+    // 按每个 ID 的最后一次成功操作恢复。
     void recoverFromState();
 
     // 指标监控
@@ -148,6 +149,8 @@ private:
     // 同步模式：直接持有管道实例
     std::unordered_map<std::string, std::shared_ptr<core::Pipeline>> pipelines_;
     std::mutex pipelines_mutex_;
+    // 写操作串行，读接口无需等待模型加载或节点停止。
+    std::mutex lifecycle_mutex_;
 
     // 异步模式：任务队列管理器
     std::unique_ptr<core::AsyncPipelineManager> manager_;

@@ -196,7 +196,9 @@ decode → ai_sampler → resize_normalize → detection_infer
 
 ## POST /api/v1/pipeline/build — 构建管道
 
-请求体：如上。
+请求体见上文。`graph.nodes` 至少需要一个节点。设置 `replace=true` 可覆盖已有管道。
+新图构建并保存成功后，旧实例停止，新实例进入待启动状态，需要另行调用 `start`。
+如果构建或保存失败，旧管道及其重启配置保持不变。切换前两份模型资源可能同时驻留，需预留内存和显存。
 
 **同步模式**：构建完成才返回（含模型加载，可能耗时较长）。
 
@@ -213,13 +215,19 @@ decode → ai_sampler → resize_normalize → detection_infer
      "message": "Pipeline build submitted, poll /api/v1/pipeline/status for progress"}
 ```
 
+异步模式下，`202` 只表示任务已入队。同一 ID 有未完成的构建或删除任务时，再次构建返回 `409`。
+首次构建失败时，状态为 `load_failed`，修正配置后可直接重试。覆盖失败时，状态反映原管道的运行情况，
+本次失败原因见 `last_error`。轮询应先检查 `last_error`，再确认状态为 `stopped` 后启动。
+异步接口也兼容顶层 `nodes`、`edges` 格式，读取时统一返回 `graph`。
+
 ## POST /api/v1/pipeline/start — 启动管道
 
 请求体：`{"id": "my_pipeline"}`
 
 - 同步：`200 {"status":"ok","id":"...","running":true}`；启动失败 `500`
 - 异步：`202 {"status":"accepted","id":"...","state":"starting"}`
-- 管道不存在：`404 {"error":"Pipeline not found"}`
+- 管道不存在时返回 `404`。异步构建已失败且没有可用实例、或正在删除时返回 `409`。
+- 异步模式允许在构建期间提交启动请求。若这次构建失败，该请求不会启动保留下来的旧图。
 
 ## POST /api/v1/pipeline/stop — 停止管道
 
@@ -494,9 +502,15 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 推理节点通过 `model_role` + `model_categories` 声明能力（detection 节点写在 `detector_config` 内，relation/action 节点写在 params 顶层）。构建/启动时会校验已启用告警规则的模型角色、类别和动作标签；缺失时拒绝构建。
 
 ## GET /api/v1/pipeline/get-config?id=<id>
-返回该管道**已保存的配置**（`build`/`save-config` 时落盘的 `{id, graph}`），供编辑器"从服务器同步/导入"外部（如 Apipost/平台）创建的管道。
+默认优先返回 `save-config` 保存的编辑稿，没有编辑稿时返回上次构建成功的配置。
+使用 `?id=<id>&deployed=1` 可只取已部署配置。实施台和自检使用已部署配置。
 - 无配置：`404 {"error":"config not found","id":"..."}`。
 > 编辑器"同步服务器"按钮 + 每 6s 静默轮询：拉 `list` 刷新运行态，并把"服务器有、本地无"的管道用本接口导入。预览页每 4s 轮询 `list`。
+
+## POST /api/v1/pipeline/save-config — 保存编辑稿
+
+仅研发角色可用。请求体包含 `id` 和 `graph`。保存不会构建或启停管道，也不改变重启恢复配置。
+同一 ID 的下一次成功构建会清除编辑稿。
 
 ## GET /api/v1/selfcheck?id=<id>
 实施页环境自检：后端真实探测该管道健康度，返回结构化 `checks`（每项 `key/label/level/detail`，`level ∈ ok|warn|err|idle`）。
@@ -758,7 +772,7 @@ Agent 是与主服务同容器的 Python FastAPI 服务，生产只监听 `127.0
 ```bash
 # 1. 提交构建
 curl -X POST :8080/api/v1/pipeline/build -d @pipeline.json
-# 2. 轮询直到 state 变为 stopped（构建完成）或 load_failed
+# 2. 轮询直到 stopped。出现 last_error 或 load_failed 时停止并检查配置
 curl -X POST :8080/api/v1/pipeline/status -d '{"id":"my_pipeline"}'
 # 3. 启动并轮询 running
 curl -X POST :8080/api/v1/pipeline/start -d '{"id":"my_pipeline"}'
@@ -779,14 +793,16 @@ curl -X DELETE :8080/api/v1/pipeline/delete -d '{"id":"my_pipeline"}'
 - 结构：
   - `api_state/requests.log` —— 历史文本，**每行一条 JSON 记录**，最新在最后一行：
     ```
-    {"ts":1791776804425,"action":"build","id":"pipeB","config":"api_state/pipelines/pipeB.json"}
+    {"ts":1791776804425,"action":"build","id":"pipeB","config":"api_state/pipelines/pipeB~0.json"}
     ```
     `action` ∈ `build | start | stop | delete`。
-  - `api_state/pipelines/<id>.json` —— build 请求体（含 `id` + `graph`），即"配置文件"，恢复时据此重建。
+  - `api_state/pipelines/<编码后的 ID>~0.json` 和 `~1.json` 交替保存构建配置。空格等字符按字节转义，避免不同 ID 写入同一文件。当前版本以日志中的 `config` 路径为准。
+  - `api_state/drafts/<编码后的 ID>.json` 保存编辑稿，不参与恢复。
+  - 旧日志引用的配置仍可读取。文件中 ID 与请求 ID 不匹配时会跳过该配置，避免启动错误的视频源。
 
 ### 记录时机
 
-每个接口**成功**后追加一行：`build` 会把请求体存成配置文件；`start/stop/delete` 复用同一配置文件路径。同步/异步两种模式都会记录。
+构建成功后写入候选配置并追加 `build` 记录，成功提交后切换实例。`start/stop/delete` 复用已部署配置路径。异步操作由任务线程记录，提交请求时不预写成功记录。
 
 ### 恢复规则（按每个 pipeline 的最后状态独立恢复）
 
@@ -801,6 +817,8 @@ curl -X DELETE :8080/api/v1/pipeline/delete -d '{"id":"my_pipeline"}'
 | 配置文件缺失/坏行 | 跳过并告警 |
 
 即：**只有处于 `start` 末态的管道会被重新拉起运行**；`build`/`stop` 末态只重建到"待命"；`delete` 不恢复。多管道各自独立恢复（不是只看全局最后一行）。
+
+同步恢复与手动启动执行相同的路数和显存检查，超限时保留待启动实例。异步模式在加载时检查容量，计入已加载的待命管道，排队中的任务和被替换实例不会重复计数。
 
 ### 恢复日志
 

@@ -149,17 +149,32 @@ ApiServer::~ApiServer() {
     stop();
 }
 
-void ApiServer::recordRequest(const std::string& action, const std::string& pipeline_id,
-                              const json* build_body) {
-    if (!reqlog_ || pipeline_id.empty())
-        return;
-    std::string cfg;
-    if (action == "build" && build_body) {
-        cfg = reqlog_->saveConfig(pipeline_id, *build_body);   // 存配置文件
-    } else {
-        cfg = reqlog_->configPath(pipeline_id);                // 复用 build 时的配置
+bool ApiServer::recordRequest(const std::string& action, const std::string& id,
+                              const json* body) {
+    if (reqlog_ && reqlog_->record(action, id, body)) return true;
+    LOG_ERROR_FMT("[RequestLog] Failed to persist {} for '{}'", action, id);
+    return false;
+}
+
+std::string ApiServer::syncAdmissionError() {
+    int running = 0;
+    {
+        std::lock_guard<std::mutex> lock(pipelines_mutex_);
+        for (const auto& [_, p] : pipelines_) {
+            if (p && p->isRunning()) running++;
+        }
     }
-    reqlog_->append(action, pipeline_id, cfg);
+    int gpu_free_mb = -1;
+#ifdef WITH_CUDA
+    {
+        size_t free_mem = 0, total_mem = 0;
+        if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
+            gpu_free_mb = static_cast<int>(free_mem / (1024 * 1024));
+        }
+    }
+#endif
+    auto admission = core::InferenceScheduler::instance().canAdmit(running, gpu_free_mb);
+    return admission.ok ? std::string() : admission.reason;
 }
 
 void ApiServer::recoverFromState() {
@@ -178,7 +193,7 @@ void ApiServer::recoverFromState() {
             skipped++;
             continue;
         }
-        json cfg = reqlog_->loadConfig(st.config);
+        json cfg = reqlog_->configFor(st.id);
         if (cfg.is_null() || !cfg.is_object() || !cfg.contains("graph")) {
             LOG_WARN_FMT("[Recover] '{}' 配置文件无效，跳过：{}", st.id, st.config);
             skipped++;
@@ -210,8 +225,9 @@ void ApiServer::recoverFromState() {
                     std::lock_guard<std::mutex> lock(pipelines_mutex_);
                     pipelines_[st.id] = pipeline;
                 }
-                if (should_start && !pipeline->start()) {
-                    LOG_WARN_FMT("[Recover] '{}' 启动失败", st.id);
+                const auto error = should_start ? syncAdmissionError() : std::string();
+                if (should_start && (!error.empty() || !pipeline->start())) {
+                    LOG_WARN_FMT("[Recover] '{}' 启动失败 {}", st.id, error);
                     should_start = false;   // 启动没成功，不计入 started
                 }
             }
@@ -244,7 +260,7 @@ void ApiServer::handleSaveConfig(const httplib::Request& req, httplib::Response&
             res.set_content(R"({"error":"RequestLog unavailable"})", "application/json");
             return;
         }
-        std::string path = reqlog_->saveConfig(pipeline_id, body);
+        std::string path = reqlog_->saveDraft(pipeline_id, body);
         if (path.empty()) {
             res.status = 500;
             res.set_content(R"({"error":"Failed to write config"})", "application/json");
@@ -267,7 +283,7 @@ void ApiServer::handleGetConfig(const httplib::Request& req, httplib::Response& 
     if (!reqlog_) {
         res.status = 500; res.set_content(R"({"error":"RequestLog unavailable"})", "application/json"); return;
     }
-    json cfg = reqlog_->loadConfig(reqlog_->configPath(id));
+    json cfg = reqlog_->configFor(id, req.get_param_value("deployed") != "1");
     if (cfg.is_null() || !cfg.is_object() || !cfg.contains("graph")) {
         res.status = 404; res.set_content(json{{"error", "config not found"}, {"id", id}}.dump(), "application/json");
         return;
@@ -334,9 +350,9 @@ void ApiServer::handleSelfcheck(const httplib::Request& req, httplib::Response& 
     // 运行状态
     bool running = false; std::string state = "unknown";
     if (async_mode_ && manager_) {
-        auto st = manager_->getPipelineLifecycleState(id);
-        state = core::AsyncPipelineManager::stateToString(st);
-        running = manager_->getPipelineState(id);
+        const auto status = manager_->status(id);
+        state = core::AsyncPipelineManager::stateToString(status.state);
+        running = status.running;
     } else {
         std::lock_guard<std::mutex> lk(pipelines_mutex_);
         auto it = pipelines_.find(id);
@@ -345,7 +361,7 @@ void ApiServer::handleSelfcheck(const httplib::Request& req, httplib::Response& 
     add("state", "运行状态", state == "load_failed" ? "err" : (running ? "ok" : "idle"), state);
 
     // 载入配置
-    json cfg; if (reqlog_) cfg = reqlog_->loadConfig(reqlog_->configPath(id));
+    json cfg; if (reqlog_) cfg = reqlog_->configFor(id);
     const bool hasCfg = cfg.is_object() && cfg.contains("graph") && cfg["graph"].contains("nodes");
     std::string sourceUrl, rtmpOut; bool hasRtmp = false; std::vector<std::string> modelFiles;
     if (hasCfg) {
@@ -1393,6 +1409,7 @@ bool ApiServer::start(const std::string& host, int port) {
         resource_thread_ = std::thread(&ApiServer::monitorSystemResources, this);
     }
 
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     server_thread_ = std::thread([this, host, port]() {
         LOG_INFO_FMT("HTTP server listening on {}:{}", host, port);
         server_.listen(host.c_str(), port);
@@ -1440,21 +1457,25 @@ void ApiServer::stop() {
 // ==============================================================================
 
 void ApiServer::handlePipelineBuild(const httplib::Request& req, httplib::Response& res) {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (async_mode_) handlePipelineBuildAsync(req, res);
     else handlePipelineBuildSync(req, res);
 }
 
 void ApiServer::handlePipelineStart(const httplib::Request& req, httplib::Response& res) {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (async_mode_) handlePipelineStartAsync(req, res);
     else handlePipelineStartSync(req, res);
 }
 
 void ApiServer::handlePipelineStop(const httplib::Request& req, httplib::Response& res) {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (async_mode_) handlePipelineStopAsync(req, res);
     else handlePipelineStopSync(req, res);
 }
 
 void ApiServer::handlePipelineDestroy(const httplib::Request& req, httplib::Response& res) {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (async_mode_) handlePipelineDestroyAsync(req, res);
     else handlePipelineDestroySync(req, res);
 }
@@ -1489,32 +1510,22 @@ void ApiServer::handlePipelineBuildSync(const httplib::Request& req, httplib::Re
             return;
         }
 
-        // replace=true：若已存在则先停止并销毁旧管道，再重建（编辑器"覆盖重建"）
-        const bool replace = body.value("replace", false);
+        std::shared_ptr<core::Pipeline> old;
         {
-            std::shared_ptr<core::Pipeline> old;
-            {
-                std::lock_guard<std::mutex> lock(pipelines_mutex_);
-                auto it = pipelines_.find(pipeline_id);
-                if (it != pipelines_.end()) {
-                    if (!replace) {
-                        res.status = 409;
-                        res.set_content(R"({"error":"Pipeline id already exists"})", "application/json");
-                        return;
-                    }
-                    old = it->second;
-                    pipelines_.erase(it);
+            std::lock_guard<std::mutex> lock(pipelines_mutex_);
+            auto it = pipelines_.find(pipeline_id);
+            if (it != pipelines_.end()) {
+                if (!body.value("replace", false)) {
+                    res.status = 409;
+                    res.set_content(R"({"error":"Pipeline id already exists"})", "application/json");
+                    return;
                 }
-            }
-            if (old) {
-                old->stop();
-                core::MetricsCollector::instance().reset(pipeline_id);
-                recordRequest("delete", pipeline_id);
-                LOG_INFO_FMT("Pipeline '{}' replaced: 旧管道已停止并销毁", pipeline_id);
+                old = it->second;
             }
         }
+        // 构建和落盘都成功后才切换。失败请求不会停止旧管道或写入 delete。
         auto pipeline = std::make_shared<core::Pipeline>(pipeline_id);
-        if (!pipeline->buildFromJson(body["graph"])) {
+        if (!pipeline->buildFromJson(body["graph"], false)) {
             res.status = 400;
             json err = {{"error", "Invalid pipeline configuration"}};
             if (!pipeline->buildError().empty()) err["detail"] = pipeline->buildError();
@@ -1522,13 +1533,16 @@ void ApiServer::handlePipelineBuildSync(const httplib::Request& req, httplib::Re
             return;
         }
 
+        if (!recordRequest("build", pipeline_id, &body)) {
+            res.status = 500;
+            res.set_content(R"({"error":"Failed to persist pipeline configuration"})", "application/json");
+            return;
+        }
+        if (old) old->stop();
+        core::MetricsCollector::instance().reset(pipeline_id);
+        pipeline->publishMetrics();
         {
             std::lock_guard<std::mutex> lock(pipelines_mutex_);
-            if (pipelines_.find(pipeline_id) != pipelines_.end()) {
-                res.status = 409;
-                res.set_content(R"({"error":"Pipeline id already exists"})", "application/json");
-                return;
-            }
             pipelines_[pipeline_id] = pipeline;
         }
 
@@ -1539,7 +1553,6 @@ void ApiServer::handlePipelineBuildSync(const httplib::Request& req, httplib::Re
         };
         res.set_content(response.dump(), "application/json");
         LOG_INFO_FMT("Pipeline '{}' built via API", pipeline_id);
-        recordRequest("build", pipeline_id, &body);
         extractMeta(pipeline_id, body);
     } catch (const std::exception& e) {
         res.status = 500;
@@ -1572,26 +1585,10 @@ void ApiServer::handlePipelineStartSync(const httplib::Request& req, httplib::Re
             return;
         }
 
-        int running = 0;
-        {
-            std::lock_guard<std::mutex> lock(pipelines_mutex_);
-            for (const auto& [_, p] : pipelines_) {
-                if (p && p->isRunning()) running++;
-            }
-        }
-        int gpu_free_mb = -1;
-#ifdef WITH_CUDA
-        {
-            size_t free_mem = 0, total_mem = 0;
-            if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
-                gpu_free_mb = static_cast<int>(free_mem / (1024 * 1024));
-            }
-        }
-#endif
-        auto admission = core::InferenceScheduler::instance().canAdmit(running, gpu_free_mb);
-        if (!admission.ok) {
+        const auto error = syncAdmissionError();
+        if (!error.empty()) {
             res.status = 503;
-            res.set_content(json{{"error", admission.reason}}.dump(), "application/json");
+            res.set_content(json{{"error", error}}.dump(), "application/json");
             return;
         }
 
@@ -1602,10 +1599,15 @@ void ApiServer::handlePipelineStartSync(const httplib::Request& req, httplib::Re
             return;
         }
 
+        if (!recordRequest("start", pipeline_id)) {
+            pipeline->stop();
+            res.status = 500;
+            res.set_content(R"({"error":"Failed to persist start, pipeline stopped"})", "application/json");
+            return;
+        }
         json response = {{"status", "ok"}, {"id", pipeline_id}, {"running", true}};
         res.set_content(response.dump(), "application/json");
         LOG_INFO_FMT("Pipeline '{}' started via API", pipeline_id);
-        recordRequest("start", pipeline_id);
     } catch (const std::exception& e) {
         res.status = 500;
         json err = {{"error", e.what()}};
@@ -1632,10 +1634,14 @@ void ApiServer::handlePipelineStopSync(const httplib::Request& req, httplib::Res
         }
 
         pipeline->stop();
+        if (!recordRequest("stop", pipeline_id)) {
+            res.status = 500;
+            res.set_content(R"({"error":"Pipeline stopped, failed to persist stop"})", "application/json");
+            return;
+        }
         json response = {{"status", "ok"}, {"id", pipeline_id}, {"running", false}};
         res.set_content(response.dump(), "application/json");
         LOG_INFO_FMT("Pipeline '{}' stopped via API", pipeline_id);
-        recordRequest("stop", pipeline_id);
     } catch (const std::exception& e) {
         res.status = 500;
         json err = {{"error", e.what()}};
@@ -1659,7 +1665,15 @@ void ApiServer::handlePipelineDestroySync(const httplib::Request& req, httplib::
                 return;
             }
             pipeline = it->second;
-            pipelines_.erase(it);
+        }
+        if (!recordRequest("delete", pipeline_id)) {
+            res.status = 500;
+            res.set_content(R"({"error":"Failed to persist deletion"})", "application/json");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(pipelines_mutex_);
+            pipelines_.erase(pipeline_id);
         }
 
         if (pipeline) pipeline->stop();
@@ -1669,7 +1683,6 @@ void ApiServer::handlePipelineDestroySync(const httplib::Request& req, httplib::
         json response = {{"status", "ok"}, {"id", pipeline_id}, {"message", "Pipeline destroyed"}};
         res.set_content(response.dump(), "application/json");
         LOG_INFO_FMT("Pipeline '{}' destroyed via API", pipeline_id);
-        recordRequest("delete", pipeline_id);
     }
     catch (const std::exception& e) {
         res.status = 500;
@@ -1738,23 +1751,22 @@ void ApiServer::handlePipelineBuildAsync(const httplib::Request& req, httplib::R
     json body;
     if (!parseJsonBody(req, res, body)) return;
     try {
-        LOG_INFO_FMT("Received async pipeline build request: {}", idOf(body));
-
-        // replace=true：已存在则先销毁旧管道再重建
-        if (body.value("replace", false) && manager_->hasPipeline(idOf(body))) {
-            if (manager_->removePipeline(idOf(body))) {
-                recordRequest("delete", idOf(body));
-                LOG_INFO_FMT("Pipeline '{}' replaced: 旧管道已提交销毁", idOf(body));
-            }
+        body = normalizePipelineConfig(std::move(body));
+        const auto id = idOf(body);
+        if (id.empty() || !body.contains("graph")) {
+            res.status = 400;
+            res.set_content(R"({"error":"Missing pipeline id or graph"})", "application/json");
+            return;
         }
-
-        std::string pipeline_id = manager_->loadPipelineFromJsonAsync(body);
+        const auto pipeline_id = manager_->loadPipelineFromJsonAsync(
+            body, body.value("replace", false), [this, id, body] {
+                if (!recordRequest("build", id, &body)) return false;
+                extractMeta(id, body);
+                return true;
+            });
         if (pipeline_id.empty()) {
-            res.status = manager_->hasPipeline(idOf(body)) ? 409 : 400;
-            json err = {{"error", manager_->hasPipeline(idOf(body))
-                                     ? "Pipeline id already exists"
-                                     : "Invalid pipeline configuration (missing id)"}};
-            res.set_content(err.dump(), "application/json");
+            res.status = 409;
+            res.set_content(R"({"error":"Pipeline already exists or has a pending build or delete"})", "application/json");
             return;
         }
 
@@ -1767,8 +1779,6 @@ void ApiServer::handlePipelineBuildAsync(const httplib::Request& req, httplib::R
         };
         res.set_content(response.dump(), "application/json");
         LOG_INFO_FMT("Pipeline '{}' build submitted via API (async)", pipeline_id);
-        recordRequest("build", pipeline_id, &body);
-        extractMeta(pipeline_id, body);
     } catch (const std::exception& e) {
         res.status = 500;
         json err = {{"error", e.what()}};
@@ -1782,9 +1792,12 @@ void ApiServer::handlePipelineStartAsync(const httplib::Request& req, httplib::R
     try {
         std::string pipeline_id = idOf(body);
 
-        if (!manager_->startPipelineAsync(pipeline_id)) {
-            res.status = 404;
-            res.set_content(R"({"error":"Pipeline not found"})", "application/json");
+        if (!manager_->startPipelineAsync(pipeline_id, [this, pipeline_id] {
+                return recordRequest("start", pipeline_id);
+            })) {
+            res.status = manager_->hasPipeline(pipeline_id) ? 409 : 404;
+            res.set_content(json{{"error", res.status == 409 ? "Pipeline unavailable" : "Pipeline not found"}}.dump(),
+                            "application/json");
             return;
         }
 
@@ -1792,7 +1805,6 @@ void ApiServer::handlePipelineStartAsync(const httplib::Request& req, httplib::R
         json response = {{"status", "accepted"}, {"id", pipeline_id}, {"state", "starting"}};
         res.set_content(response.dump(), "application/json");
         LOG_INFO_FMT("Pipeline '{}' start submitted via API (async)", pipeline_id);
-        recordRequest("start", pipeline_id);
     } catch (const std::exception& e) {
         res.status = 500;
         json err = {{"error", e.what()}};
@@ -1806,9 +1818,12 @@ void ApiServer::handlePipelineStopAsync(const httplib::Request& req, httplib::Re
     try {
         std::string pipeline_id = idOf(body);
 
-        if (!manager_->stopPipelineAsync(pipeline_id)) {
-            res.status = 404;
-            res.set_content(R"({"error":"Pipeline not found"})", "application/json");
+        if (!manager_->stopPipelineAsync(pipeline_id, [this, pipeline_id] {
+                return recordRequest("stop", pipeline_id);
+            })) {
+            res.status = manager_->hasPipeline(pipeline_id) ? 409 : 404;
+            res.set_content(json{{"error", res.status == 409 ? "Pipeline unavailable" : "Pipeline not found"}}.dump(),
+                            "application/json");
             return;
         }
 
@@ -1816,7 +1831,6 @@ void ApiServer::handlePipelineStopAsync(const httplib::Request& req, httplib::Re
         json response = {{"status", "accepted"}, {"id", pipeline_id}, {"state", "stopping"}};
         res.set_content(response.dump(), "application/json");
         LOG_INFO_FMT("Pipeline '{}' stop submitted via API (async)", pipeline_id);
-        recordRequest("stop", pipeline_id);
     } catch (const std::exception& e) {
         res.status = 500;
         json err = {{"error", e.what()}};
@@ -1830,9 +1844,12 @@ void ApiServer::handlePipelineDestroyAsync(const httplib::Request& req, httplib:
     try {
         std::string pipeline_id = idOf(body);
 
-        if (!manager_->removePipeline(pipeline_id)) {
-            res.status = 404;
-            res.set_content(R"({"error":"Pipeline not found"})", "application/json");
+        if (!manager_->removePipeline(pipeline_id, [this, pipeline_id] {
+                return recordRequest("delete", pipeline_id);
+            })) {
+            res.status = manager_->hasPipeline(pipeline_id) ? 409 : 404;
+            res.set_content(json{{"error", res.status == 409 ? "Pipeline unavailable" : "Pipeline not found"}}.dump(),
+                            "application/json");
             return;
         }
 
@@ -1840,7 +1857,6 @@ void ApiServer::handlePipelineDestroyAsync(const httplib::Request& req, httplib:
         json response = {{"status", "accepted"}, {"id", pipeline_id}, {"message", "Pipeline destroy submitted"}};
         res.set_content(response.dump(), "application/json");
         LOG_INFO_FMT("Pipeline '{}' destroy submitted via API (async)", pipeline_id);
-        recordRequest("delete", pipeline_id);
     }
     catch (const std::exception& e) {
         res.status = 500;
@@ -1852,13 +1868,14 @@ void ApiServer::handlePipelineListAsync(const httplib::Request& /*req*/, httplib
     try {
         json list = json::array();
         for (const auto& id : manager_->getAllPipelineIds()) {
-            auto state = manager_->getPipelineLifecycleState(id);
+            const auto status = manager_->status(id);
+            if (status.state == core::AsyncPipelineManager::PipelineState::UNKNOWN) continue;
             json item = {
                 {"id", id},
-                {"state", core::AsyncPipelineManager::stateToString(state)},
-                {"running", manager_->getPipelineState(id)}
+                {"state", core::AsyncPipelineManager::stateToString(status.state)},
+                {"running", status.running}
             };
-            const auto last_error = manager_->getLastError(id);
+            const auto& last_error = status.last_error;
             if (!last_error.empty()) item["last_error"] = last_error;
             {
                 std::lock_guard<std::mutex> mlk(meta_mutex_);
@@ -1886,8 +1903,8 @@ void ApiServer::handlePipelineStatusAsync(const httplib::Request& req, httplib::
     try {
         std::string pipeline_id = idOf(body);
 
-        auto state = manager_->getPipelineLifecycleState(pipeline_id);
-        if (state == core::AsyncPipelineManager::PipelineState::UNKNOWN) {
+        const auto status = manager_->status(pipeline_id);
+        if (status.state == core::AsyncPipelineManager::PipelineState::UNKNOWN) {
             res.status = 404;
             json response = {{"status", "error"}, {"message", "Pipeline not found"}, {"id", pipeline_id}};
             res.set_content(response.dump(), "application/json");
@@ -1896,10 +1913,10 @@ void ApiServer::handlePipelineStatusAsync(const httplib::Request& req, httplib::
 
         json response = {
             {"id", pipeline_id},
-            {"state", core::AsyncPipelineManager::stateToString(state)},
-            {"running", manager_->getPipelineState(pipeline_id)}
+            {"state", core::AsyncPipelineManager::stateToString(status.state)},
+            {"running", status.running}
         };
-        const auto last_error = manager_->getLastError(pipeline_id);
+        const auto& last_error = status.last_error;
         if (!last_error.empty()) response["last_error"] = last_error;
         res.set_content(response.dump(), "application/json");
     }
