@@ -4,6 +4,7 @@
 #include "ai_stream/core/inference_scheduler.h"
 
 #include <cstdlib>
+#include <chrono>
 
 using ai_stream::core::InferenceScheduler;
 
@@ -310,4 +311,51 @@ TEST_F(InferenceSchedulerTest, LowRateBudgetDoesNotTreatSkippedFramesAsClockJump
     EXPECT_EQ(runs, 1);
     EXPECT_EQ(stats.at("jump_count").get<int>(), 0);
     EXPECT_TRUE(scheduler().shouldRun("analysis", "infer", 101000));
+}
+
+TEST_F(InferenceSchedulerTest, WarmupCapsAllLargeBatchClientsUntilWindowEnds) {
+    const char* old = std::getenv("AI_STREAM_BATCH_WARMUP_MS");
+    const bool had_value = old != nullptr;
+    const std::string saved = old ? old : "";
+    setenv("AI_STREAM_BATCH_WARMUP_MS", "10000", 1);
+    for (int i = 0; i < 8; ++i)
+        scheduler().registerNode(std::to_string(i), "infer", 6, i == 0 ? 1 : 0, 1, true, "worker");
+    auto check = [&](double fps) {
+        const auto snapshot = scheduler().snapshot();
+        for (int i = 0; i < 8; ++i) {
+            auto node = findNode(snapshot, std::to_string(i), "infer");
+            EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), i == 0 ? 1.0 : fps);
+        }
+    };
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    check(2.0);
+    scheduler().tick(now, 100, 8000, 10, 100, 16);
+    check(2.0);
+    // 扩路后 worker 可能仍报告扩路前的活跃路数。
+    scheduler().setBatchedCapacity("worker", 400.0, 4);
+    scheduler().tick(now + 500, 100, 8000, 10, 100, 16);
+    check(2.0);
+    scheduler().setBatchedCapacity("worker", 400.0, 8);
+    scheduler().tick(now + 1000, 100, 8000, 10, 100, 16);
+    check(2.0);
+    scheduler().tick(now + 10000, 100, 8000, 10, 100, 16);
+    check(45.0);
+    if (had_value) setenv("AI_STREAM_BATCH_WARMUP_MS", saved.c_str(), 1);
+    else unsetenv("AI_STREAM_BATCH_WARMUP_MS");
+}
+
+TEST_F(InferenceSchedulerTest, CapacityClearedOnlyWhenLastWorkerClientLeaves) {
+    scheduler().registerNode("one", "infer", 1, 20, 1, true, "worker");
+    scheduler().registerNode("two", "infer", 1, 20, 1, true, "worker");
+    scheduler().setBatchedCapacity("worker", 10.0, 2);
+    scheduler().unregisterNode("one", "infer");
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    auto node = findNode(scheduler().snapshot(), "two", "infer");
+    EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 4.5);
+    scheduler().unregisterNode("two", "infer");
+    scheduler().registerNode("new", "infer", 1, 20, 1, true, "worker");
+    scheduler().tick(2000, 100, 8000, 10, 100, 16);
+    node = findNode(scheduler().snapshot(), "new", "infer");
+    EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 20.0);
 }
