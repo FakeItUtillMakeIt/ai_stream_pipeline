@@ -7,6 +7,8 @@
 #include "source/rtsp_source.h"
 #include "ai_stream/core/packet.h"
 #include <chrono>
+#include <filesystem>
+#include <unistd.h>
 #include <memory>
 #include <string>
 #include <thread>
@@ -205,6 +207,10 @@ TEST(RTSPSourceLifecycleTest, ValidatesTimeoutAndRetryBudget) {
     EXPECT_FALSE(source.configure("src", {{"io_timeout_ms", 499}}));
     EXPECT_FALSE(source.configure("src", {{"io_timeout_ms", 300001}}));
     EXPECT_FALSE(source.configure("src", {{"reconnect_attempts", -2}}));
+    EXPECT_FALSE(source.configure("src", {{"recovery_interval_s", -1}}));
+    EXPECT_FALSE(source.configure("src", {{"recovery_interval_s", 0.5}}));
+    EXPECT_FALSE(source.configure("src", {{"recovery_interval_s", "30"}}));
+    EXPECT_FALSE(source.configure("src", {{"recovery_interval_s", 3601}}));
     EXPECT_TRUE(source.configure("src", {{"io_timeout_ms", 500}, {"reconnect_attempts", -1}}));
 }
 
@@ -256,4 +262,32 @@ TEST(RTSPSourceLifecycleTest, ReconnectKeepsTimelineAndReferences) {
     ASSERT_TRUE(waitUntil([&] { return !src.isRunning(); }, 3000));
     src.stop();
     EXPECT_EQ(sink->ends, 1);
+}
+
+TEST(RTSPSourceLifecycleTest, OfflineStartAndExhaustedRetriesRecoverUntilManualStop) {
+    namespace fs = std::filesystem;
+    struct Sink final : core::Node {
+        bool start() override { return true; }
+        void stop() override {}
+        void pushData(std::shared_ptr<core::BasePacket> p) override {
+            if (p->type == core::PacketType::STREAM_END) ++ends;
+            else ++frames;
+        }
+        std::atomic<int> frames{0}, ends{0};
+    };
+    auto sink = std::make_shared<Sink>();
+    auto path = fs::path(testing::TempDir()) / ("offline-" + std::to_string(getpid()) + ".mp4");
+    RTSPSourceNode src;
+    src.addDownstream(sink);
+    ASSERT_TRUE(src.configure("cam", {{"url", "file://" + path.string()}, {"reconnect_attempts", 0},
+                                      {"recovery_interval_s", 1}}));
+    ASSERT_TRUE(src.start());
+    EXPECT_TRUE(src.isRunning());
+    fs::copy_file(fs::path(TEST_DATA_DIR) / "sample_5s.mp4", path);
+    const bool resumed = waitUntil([&] { return sink->frames >= 250; }, 5000);
+    src.stop();
+    fs::remove(path);
+    EXPECT_TRUE(resumed);
+    EXPECT_EQ(sink->ends, 0);
+    EXPECT_FALSE(src.isRunning());
 }

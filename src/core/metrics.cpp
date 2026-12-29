@@ -360,14 +360,17 @@ void MetricsCollector::setStreamState(const std::string& pipeline_id, const std:
     auto& m = metrics_[makeKey(pipeline_id, node_name)];
     m.pipeline_id = pipeline_id;
     m.node_name = node_name;
-    if (state == "connecting") {
+    // 从连接成功开始计算新窗口，避免把离线等待时间计入首秒吞吐量。
+    if (state == "connecting" || (state == "connected" && m.stream_state != state)) {
         m.last_packet = {};
         m.last_fps_check = std::chrono::steady_clock::now();
         m.fps = 0;
         m.window_packets = 0;
+    }
+    if (state == "connecting") {
         m.reconnect_attempts = 0;
     }
-    if (state == "reconnecting") {
+    if (state == "reconnecting" || (state == "recovering" && m.stream_state != "reconnecting")) {
         ++m.consecutive_failures;
     } else if (state == "connecting" || state == "connected") {
         m.consecutive_failures = 0;

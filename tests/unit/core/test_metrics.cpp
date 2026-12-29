@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include "ai_stream/core/metrics.h"
 #include "core/allocator_trim.h"
+#include "http/resource_history.h"
 #include <string>
 #include <thread>
 
@@ -143,6 +144,8 @@ TEST(MetricsTest, StreamOutageAndIdleDoNotReportOldFps) {
     EXPECT_EQ(m.reconnect_attempts, 1u);
     mc.setStreamState("p", "sink", "connected");
     mc.recordProcessed("p", "sink");
+    EXPECT_EQ(mc.getNodeMetrics("p", "sink").fps, 0);
+    EXPECT_EQ(mc.getNodeMetrics("p", "sink").reconnect_attempts, 1u);
     std::this_thread::sleep_for(std::chrono::seconds(3));
     m = mc.getNodeMetrics("p", "sink");
     EXPECT_EQ(m.fps, 0);
@@ -151,4 +154,43 @@ TEST(MetricsTest, StreamOutageAndIdleDoNotReportOldFps) {
     EXPECT_NE(mc.formatJson().find("stalled"), std::string::npos);
     mc.recordProcessed("p", "sink");
     EXPECT_EQ(mc.getNodeMetrics("p", "sink").stream_state, "connected");
+}
+
+TEST(ResourceHistoryTest, SustainedPressureHysteresisAndMissingSensors) {
+    ai_stream::http::ResourceHistory history({90, 0, 95, 90, 90});
+    MetricsCollector::SystemMetrics s;
+    s.cpu_usage_percent = 90;
+    s.gpu_util_percent = 100; // disabled
+    s.memory_total_mb = 100;
+    s.memory_used_mb = 80;
+    s.gpu_memory_mb = -1;
+    s.gpu_memory_total_mb = 100;
+    for (int n = 1; n <= 2; ++n) history.record(5000 * n, s);
+    EXPECT_TRUE(history.summary()["warnings"].empty());
+    history.record(15000, s);
+    auto summary = history.summary();
+    EXPECT_EQ(summary["warnings"], nlohmann::json::array({"cpu"}));
+    EXPECT_EQ(summary["cpu"]["since_ms"], 15000);
+    EXPECT_FALSE(summary["vram"].contains("current"));
+    EXPECT_EQ(summary["ram"]["avg"], 80);
+    s.cpu_usage_percent = 87;
+    history.record(20000, s);
+    s.cpu_usage_percent = 85;
+    history.record(25000, s);
+    EXPECT_FALSE(history.summary()["warnings"].empty());
+    history.record(30000, s);
+    EXPECT_TRUE(history.summary()["warnings"].empty());
+    EXPECT_EQ(history.summary()["cpu"]["avg"], 87.8);
+    EXPECT_EQ(history.summary()["cpu"]["peak"], 90);
+}
+
+TEST(ResourceHistoryTest, BoundedWindowsAndClockRollback) {
+    ai_stream::http::ResourceHistory history;
+    MetricsCollector::SystemMetrics s;
+    for (int n = 1; n <= 800; ++n) history.record(5000 * n, s);
+    EXPECT_EQ(history.history(60)["samples"].size(), 720u);
+    EXPECT_EQ(history.history(1)["samples"].size(), 12u);
+    EXPECT_EQ(history.summary()["cpu"]["samples"], 60);
+    history.record(10000, s);
+    EXPECT_EQ(history.history(60)["samples"].size(), 1u);
 }

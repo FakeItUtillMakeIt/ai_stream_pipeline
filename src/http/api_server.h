@@ -13,6 +13,8 @@
 #include "ai_stream/core/pipeline.h"
 #include "src/core/async_pipeline_manager.h"
 #include "request_log.h"
+#include "resource_history.h"
+#include <condition_variable>
 
 namespace ai_stream {
 namespace http {
@@ -168,6 +170,10 @@ private:
     std::atomic<bool> running_{false};
 
     // 同步模式资源采样（CPU/GPU）；异步模式由 AsyncPipelineManager 监控线程负责
+    ResourceHistory history_;
+    std::thread history_thread_;
+    std::condition_variable history_stop_;
+    std::mutex history_mutex_;
     std::thread resource_thread_;
     std::atomic<bool> resource_running_{false};
 

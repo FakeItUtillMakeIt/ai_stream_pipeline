@@ -1245,6 +1245,18 @@ void ApiServer::setupRoutes() {
     server_.Get("/metrics", [this](const auto& req, auto& res) {
         handleMetricsPrometheus(req, res);
     });
+    server_.Get("/api/v1/metrics/history", [this](const auto& req, auto& res) {
+        const auto value = req.has_param("minutes") ? req.get_param_value("minutes") : std::string("15");
+        int minutes = 0;
+        const auto end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, minutes);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || minutes < 1 || minutes > 60) {
+            res.status = 400;
+            res.set_content(R"({"error":"minutes must be 1..60"})", "application/json");
+            return;
+        }
+        res.set_content(history_.history(minutes).dump(), "application/json");
+    });
     server_.Get("/api/v1/metrics", [this](const auto& req, auto& res) {
         handleMetricsJson(req, res);
     });
@@ -1406,6 +1418,21 @@ void ApiServer::monitorSystemResources() {
 bool ApiServer::start(const std::string& host, int port) {
     if (running_.exchange(true)) return true;
 
+    // 同步和异步模式都只读已有传感器快照，不重复触发 GPU 采样或调度。
+    history_thread_ = std::thread([this] {
+        std::unique_lock<std::mutex> lock(history_mutex_);
+        bool initial = true;
+        while (running_) {
+            auto sample = core::MetricsCollector::instance().getSystemMetrics();
+            // 首次采样时 CPU 还没有两个时间点可供计算，避免把初始值记为 0%。
+            if (initial) sample.cpu_usage_percent = -1;
+            initial = false;
+            history_.record(utils::TimeUtil::currentTimeMs(), sample);
+            history_stop_.wait_for(lock, std::chrono::seconds(ResourceHistory::interval),
+                                   [this] { return !running_.load(); });
+        }
+    });
+
     // 同步模式没有 AsyncPipelineManager 的资源监控线程，这里补一个。
     // 异步模式继续由 AsyncPipelineManager 统一采样，避免重复。
     if (!async_mode_) {
@@ -1436,6 +1463,11 @@ void ApiServer::stop() {
     // running_ 可能为 false，但 server_thread_ 仍 joinable，否则析构触发 terminate）
     running_ = false;
     resource_running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(history_mutex_);
+        history_stop_.notify_all();
+    }
+    if (history_thread_.joinable()) history_thread_.join();
     server_.stop();
     if (server_thread_.joinable()) {
         server_thread_.join();
@@ -2254,6 +2286,14 @@ void ApiServer::handleMetricsPrometheus(const httplib::Request& /*req*/, httplib
 
     std::string body = mc.formatPrometheus();
     body += nodes::SharedBatchWorkerPool::instance().formatPrometheus();
+    const auto resources = history_.summary();
+    body += "\n# HELP ai_stream_resource_warning Sustained high resource usage (1=warning)\n"
+            "# TYPE ai_stream_resource_warning gauge\n";
+    for (const auto* key : {"cpu", "gpu", "ram", "vram", "disk"}) {
+        if (!resources.contains(key) || !resources[key].contains("current")) continue;
+        body += std::string("ai_stream_resource_warning{resource=\"") + key + "\"} " +
+                (resources[key].contains("since_ms") ? "1\n" : "0\n");
+    }
     res.set_content(body, "text/plain; charset=utf-8");
 }
 
@@ -2267,6 +2307,7 @@ void ApiServer::handleMetricsJson(const httplib::Request& /*req*/, httplib::Resp
         json j = json::parse(payload);
         j["inference"]["batch_workers"] =
             nodes::SharedBatchWorkerPool::instance().snapshot();
+        j["resources"] = history_.summary();
         j["encoder"] = core::EncoderBudget::instance().snapshotJson();
         res.set_content(j.dump(2), "application/json");
     } catch (const std::exception& e) {

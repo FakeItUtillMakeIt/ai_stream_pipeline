@@ -45,6 +45,7 @@ private:
     std::condition_variable retry_cv_;
     int64_t io_timeout_us_ = 10000000;
     int reconnect_attempts_ = 10;
+    int recovery_interval_s_ = 0;
 
     // FFmpeg 相关
     AVFormatContext* fmt_ctx_ = nullptr;

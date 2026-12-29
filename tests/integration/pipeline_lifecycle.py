@@ -67,7 +67,7 @@ class PipelineLifecycle(unittest.TestCase):
                     self.fail("server shutdown timed out")
 
     def request(self, action, body=None, expected=200):
-        req = urllib.request.Request(self.base + action,
+        req = urllib.request.Request(urllib.parse.urljoin(self.base, action),
             data=None if body is None else json.dumps(body).encode(),
             headers={"Content-Type": "application/json", "Authorization": "Bearer test"})
         try:
@@ -78,6 +78,23 @@ class PipelineLifecycle(unittest.TestCase):
             data = json.load(response)
             self.assertEqual(response.code, expected, data)
             return data
+
+    def test_resource_history_both_modes(self):
+        for asynchronous in [False, True]:
+            with self.subTest(asynchronous=asynchronous), self.server(asynchronous=asynchronous):
+                api = urllib.parse.urljoin(self.base, "../metrics")
+                history = api + "/history"
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    self.client.open(history, timeout=5)
+                self.assertEqual(error.exception.code, 401)
+                error.exception.close()
+                for minutes in ("-1", "0", "61", "2x", "999999999999"):
+                    self.request(history + "?minutes=" + minutes, expected=400)
+                result = self.request(history + "?minutes=1")
+                self.assertEqual(result["interval_seconds"], 5)
+                self.assertTrue(result["samples"])
+                self.assertIn("timestamp_ms", result["samples"][-1])
+                self.assertIn("warnings", self.request(api)["resources"])
 
     def revision(self, name):
         rows = self.request("list")["pipelines"]
