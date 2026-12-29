@@ -4,6 +4,7 @@
 #include "ai_stream/core/inference_scheduler.h"
 
 #include <cstdlib>
+#include <chrono>
 
 using ai_stream::core::InferenceScheduler;
 
@@ -295,4 +296,88 @@ TEST_F(InferenceSchedulerTest, AdmissionRejectsWhenGpuMemoryIsTight) {
     EXPECT_FALSE(scheduler().canAdmit(1, 256).ok);
     EXPECT_TRUE(scheduler().canAdmit(1, 4096).ok);
     EXPECT_TRUE(scheduler().canAdmit(1, -1).ok);
+}
+
+TEST_F(InferenceSchedulerTest, LowRateBudgetDoesNotTreatSkippedFramesAsClockJumps) {
+    scheduler().registerNode("video", "infer", 4, 0, 1, true, "worker", "stream");
+    scheduler().registerNode("analysis", "infer", 1, 0, 1, true, "worker", "analyze");
+    scheduler().setBatchedCapacity("worker", 2.0, 2);
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    int runs = 0;
+    for (int t = 1000; t < 101000; t += 40)
+        if (scheduler().shouldRun("analysis", "infer", t)) ++runs;
+    auto stats = findNode(scheduler().snapshot(), "analysis", "infer");
+    EXPECT_DOUBLE_EQ(stats.at("target_fps").get<double>(), 0.01);
+    EXPECT_EQ(runs, 1);
+    EXPECT_EQ(stats.at("jump_count").get<int>(), 0);
+    EXPECT_TRUE(scheduler().shouldRun("analysis", "infer", 101000));
+}
+
+TEST_F(InferenceSchedulerTest, WarmupCapsAllLargeBatchClientsUntilWindowEnds) {
+    const char* old = std::getenv("AI_STREAM_BATCH_WARMUP_MS");
+    const bool had_value = old != nullptr;
+    const std::string saved = old ? old : "";
+    setenv("AI_STREAM_BATCH_WARMUP_MS", "10000", 1);
+    for (int i = 0; i < 8; ++i)
+        scheduler().registerNode(std::to_string(i), "infer", 6, i == 0 ? 1 : 0, 1, true, "worker");
+    auto check = [&](double fps) {
+        const auto snapshot = scheduler().snapshot();
+        for (int i = 0; i < 8; ++i) {
+            auto node = findNode(snapshot, std::to_string(i), "infer");
+            EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), i == 0 ? 1.0 : fps);
+        }
+    };
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    check(2.0);
+    scheduler().tick(now, 100, 8000, 10, 100, 16);
+    check(2.0);
+    // 扩路后 worker 可能仍报告扩路前的活跃路数。
+    scheduler().setBatchedCapacity("worker", 400.0, 4);
+    scheduler().tick(now + 500, 100, 8000, 10, 100, 16);
+    check(2.0);
+    scheduler().setBatchedCapacity("worker", 400.0, 8);
+    scheduler().tick(now + 1000, 100, 8000, 10, 100, 16);
+    check(2.0);
+    scheduler().tick(now + 10000, 100, 8000, 10, 100, 16);
+    check(45.0);
+    if (had_value) setenv("AI_STREAM_BATCH_WARMUP_MS", saved.c_str(), 1);
+    else unsetenv("AI_STREAM_BATCH_WARMUP_MS");
+}
+
+TEST_F(InferenceSchedulerTest, CapacityClearedOnlyWhenLastWorkerClientLeaves) {
+    scheduler().registerNode("one", "infer", 1, 20, 1, true, "worker");
+    scheduler().registerNode("two", "infer", 1, 20, 1, true, "worker");
+    scheduler().setBatchedCapacity("worker", 10.0, 2);
+    scheduler().unregisterNode("one", "infer");
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    auto node = findNode(scheduler().snapshot(), "two", "infer");
+    EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 4.5);
+    scheduler().unregisterNode("two", "infer");
+    scheduler().registerNode("new", "infer", 1, 20, 1, true, "worker");
+    scheduler().tick(2000, 100, 8000, 10, 100, 16);
+    node = findNode(scheduler().snapshot(), "new", "infer");
+    EXPECT_DOUBLE_EQ(node.value("target_fps", -1.0), 20.0);
+}
+
+TEST_F(InferenceSchedulerTest, SamplingDoesNotAccumulateFrameQuantizationDelay) {
+    scheduler().registerNode("cam", "det", 2, 2, 1, true, "worker");
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    int runs = 0;
+    for (int t = 0; t < 60000; t += 40) {
+        if (scheduler().shouldRun("cam", "det", t)) ++runs;
+    }
+    EXPECT_EQ(runs, 120);
+}
+
+TEST_F(InferenceSchedulerTest, NoCatchupBurstAfterStallsOrClockReset) {
+    scheduler().registerNode("cam", "det", 2, 2, 1, true, "worker");
+    scheduler().tick(1000, 100, 8000, 10, 100, 16);
+    EXPECT_TRUE(scheduler().shouldRun("cam", "det", 0));
+    EXPECT_TRUE(scheduler().shouldRun("cam", "det", 520));
+    EXPECT_TRUE(scheduler().shouldRun("cam", "det", 4800));
+    EXPECT_FALSE(scheduler().shouldRun("cam", "det", 5280));
+    EXPECT_TRUE(scheduler().shouldRun("cam", "det", 5300));
+    EXPECT_TRUE(scheduler().shouldRun("cam", "det", 0));
+    EXPECT_FALSE(scheduler().shouldRun("cam", "det", 480));
 }

@@ -109,6 +109,40 @@ include/ai_stream/hal/                        抽象接口 + 共享工具
 - 编码：全部 HAL 编码器输出 **AnnexB 包 + AnnexB extradata**，AVCDecoderConfigurationRecord
   由 muxer（容器）生成
 
+### NVDEC 设备帧
+
+CUDA Runtime 支持获取驱动入口时，NVDEC 和 FFmpeg 的 NVENC 编码器会尝试与预处理共用 CUDA 主上下文。
+每个编解码器独立持有引用，关闭一路不会销毁其他管线仍在使用的上下文。获取失败时沿用 FFmpeg 的设备创建流程。
+`DecodedFrame::gpu_owner` 同时持有 Y 和 UV 平面，解码节点将其所有权传递给帧包。
+若后端只提供临时指针，节点在下次解码前将两平面复制到一块池化显存并等待复制完成。
+扩展了 `DecodedFrame` 结构，外部解码后端需同步重新编译。
+
+在支持 NVDEC 的 CUDA 测试构建中，运行 `AI_STREAM_TEST_NVDEC=1 ctest --test-dir build -R NvdecPlanes --output-on-failure`，
+可验证停流后保留的首帧与主存 NV12 逐字节一致。
+
+### TensorRT 检测
+
+推理和 CUDA Graph 捕获复用同一块引擎工作区。检测节点按配置值和当前 profile 批量上限的较小值分配输入输出缓冲区。
+纯 GPU 输入无需为图像预留锁页主存。首次收到 CPU 帧后，节点分配并复用输入缓冲区。
+同一批的输入拷贝、推理和结果回传在同一条 CUDA 流上执行，完成后再由 CPU 读取结果。
+
+在启用 CUDA、TensorRT 和测试的构建中，可用支持批量 1 和 2 的 640×640 检测引擎验证混合输入。
+测试使用 `resources/ref.jpg`，要求模型能在这张图上检测到目标。
+
+```bash
+AI_STREAM_TEST_DETECTION_ENGINE=/path/to/detector.engine \
+  ctest --test-dir build -R TensorRtReusesBuffers --output-on-failure
+```
+
+### 编码输入与分段录像
+
+编码器打开后，节点通过 `IVideoEncoder::acceptsBgrInput()` 查询输入格式。默认由节点转换成连续的 I420。
+支持 BGR 的后端通过 `encodeBgr()` 接收原图和行跨度，并负责缩放。FFmpeg 后端直接把转换结果写入编码帧的 Y/U/V 平面。
+外部 HAL 插件需要随接口重新编译。
+
+支持复位的 NVENC 编码器在分段时先输出延迟包，再复位以供下一段复用。编码包回调按 PTS 匹配原帧时间戳。
+在支持 NVENC 的机器上，可运行 `AI_STREAM_TEST_ENCODER=h264_nvenc ctest --test-dir build -R EncoderPacketTap --output-on-failure` 验证分段和时间戳。
+
 ## 地平线（RDK S100P）加速现状
 
 | 环节 | 实现 | 说明 |

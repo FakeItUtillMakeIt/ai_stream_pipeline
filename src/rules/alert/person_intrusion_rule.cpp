@@ -49,7 +49,7 @@ namespace ai_stream
             const std::shared_ptr<core::InferenceResultPacket> packet,
             uint8_t zone_no, ZonePoints zone_points)
         {
-            LOG_INFO_FMT("PersonIntrusionRule::rule_logic()");
+            LOG_DEBUG_FMT("PersonIntrusionRule::rule_logic()");
             bool person_in_zone = false;
             std::vector<int> person_track_ids;
             for (const auto &detection : packet->detections)

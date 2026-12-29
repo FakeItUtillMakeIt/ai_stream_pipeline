@@ -93,6 +93,10 @@ std::string SharedBatchWorkerSpec::key() const {
 
     oss << '|' << std::setprecision(std::numeric_limits<float>::max_digits10)
         << confidence;
+    // 后处理在 worker 内完成。按类别名排序，避免配置顺序影响复用。
+    for (const auto& [name, threshold] : class_thresholds) {
+        oss << '|' << name.size() << ':' << name << '=' << threshold;
+    }
     return oss.str();
 }
 
@@ -147,6 +151,9 @@ std::shared_ptr<SharedBatchWorker> SharedBatchWorkerPool::acquire(
         static_cast<hal::DetectionBackend>(spec.backend));
     executor->setClassNames(spec.class_names);
     executor->setConfidenceThreshold(spec.confidence);
+    if (!spec.class_thresholds.empty()) {
+        executor->setExtraParam("class_thresholds", spec.class_thresholds);
+    }
     executor->setExtraParam("input_nv12", spec.input_nv12);
 
     if (!executor->loadModel(spec.model_path)) {

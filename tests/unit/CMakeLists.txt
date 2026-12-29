@@ -2,6 +2,7 @@
 # 核心框架单元测试（不依赖 GPU/CUDA/TensorRT，仅链接 ai_stream_core）
 
 add_executable(test_core
+    temp_environment.cpp
     core/test_bounded_queue.cpp
     core/test_queued_node.cpp
     core/test_pipeline.cpp
@@ -31,11 +32,13 @@ gtest_discover_tests(test_core)
 
 # 节点层测试（链接 ai_stream_nodes，含 fusion/tracker 等逻辑）
 add_executable(test_nodes
+    temp_environment.cpp
     nodes/test_fusion.cpp
     nodes/test_tracker_match.cpp
     nodes/test_falling_rule.cpp
     nodes/test_alert_node.cpp
     nodes/test_source_lifecycle.cpp
+    nodes/test_ffmpeg_decode.cpp
     nodes/test_detection_scheduler.cpp
     nodes/test_engine_pool.cpp
     nodes/test_shared_batch_worker.cpp

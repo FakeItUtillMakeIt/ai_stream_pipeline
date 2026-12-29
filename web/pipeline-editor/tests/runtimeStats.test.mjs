@@ -12,7 +12,22 @@ await build({
 });
 
 const require = createRequire(import.meta.url);
-const { pickSinkFps, deriveEncoderBadge, mapMetrics, wallEncoderBadge } = require('/tmp/opencode/runtimeStats.test.cjs');
+const { pickSinkFps, deriveEncoderBadge, mapMetrics, wallEncoderBadge, processCpuText, utilizationText, gpuMemoryText } = require('/tmp/opencode/runtimeStats.test.cjs');
+
+// 整机百分比、进程核数和显存不能互相代替。缺测也不能显示为零。
+assert.strictEqual(processCpuText(196), '2.0 核');
+assert.strictEqual(processCpuText(0), '0.0 核');
+assert.strictEqual(utilizationText(23), '23%');
+assert.strictEqual(utilizationText(0), '0%');
+assert.strictEqual(utilizationText(100), '100%');
+assert.strictEqual(utilizationText(196), '—');
+assert.strictEqual(gpuMemoryText(3648), '3.6 GiB');
+assert.strictEqual(gpuMemoryText(0), '0 MiB');
+for (const unavailable of [null, undefined, -1, NaN, Infinity, '']) {
+  assert.strictEqual(processCpuText(unavailable), '—');
+  assert.strictEqual(utilizationText(unavailable), '—');
+  assert.strictEqual(gpuMemoryText(unavailable), '—');
+}
 
 // --- pickSinkFps：只认 type==='rtmp_sink'；无 sink → undefined（“—”而非 0）
 assert.strictEqual(pickSinkFps([{ node_name: 'draw1', type: 'osd_draw', fps: 25 }, { node_name: 'sink1', type: 'rtmp_sink', fps: 24.7 }]), 24.7);
@@ -93,3 +108,13 @@ assert.strictEqual(st2.pipelines.p3.aiFps, undefined);     // 无调度节点
 assert.strictEqual(st2.pipelines.p1.ai[0].targetFps, 0);   // 目标保留（0=自动）
 
 console.log('runtimeStats tests passed');
+
+const stream = mapMetrics({ pipelines: { p: [
+  { type: 'rtsp_source', stream_state: 'connected' },
+  { type: 'rtmp_sink', stream_state: 'reconnecting', fps: 0, reconnect_attempts: 3, dropped_packets: 100 },
+] } }).pipelines.p;
+assert.equal(stream.mediaFps, 0);
+assert.equal(stream.stream.label, '推流重连中');
+assert.equal(stream.stream.ok, false);
+assert.match(stream.stream.detail, /重连 3 次/);
+assert.match(stream.stream.detail, /累计丢包 100/);

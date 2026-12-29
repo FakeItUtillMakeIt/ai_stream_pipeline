@@ -179,3 +179,87 @@ TEST(LatestOverlayMergeTest, ExpiresStaleOverlay) {
     merge->stop();
     collect->stop();
 }
+
+TEST(LatestOverlayMergeTest, EmitsOneEndAfterTailFrameAndRestartsWithoutStop) {
+    auto merge = std::make_shared<LatestOverlayMergeNode>();
+    auto collect = std::make_shared<CollectNode>();
+    merge->addDownstream(collect);
+    ASSERT_TRUE(collect->start());
+    auto end = [] {
+        auto packet = std::make_shared<core::BasePacket>();
+        packet->type = core::PacketType::STREAM_END;
+        return packet;
+    };
+
+    for (size_t round = 0; round < 3; ++round) {
+        ASSERT_TRUE(merge->start());
+        ASSERT_TRUE(merge->isRunning());
+        merge->pushData("overlay", end());
+        merge->pushData("overlay", end()); // 同一端口重复结束不能关闭另一个端口
+        merge->pushData("frame", makeFrame(1, 1000));
+        ASSERT_TRUE(collect->waitFor(round * 2 + 1));
+        ASSERT_NE(std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->last()), nullptr);
+        EXPECT_TRUE(merge->isRunning());
+
+        merge->pushData("frame", end());
+        ASSERT_TRUE(collect->waitFor(round * 2 + 2));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (merge->isRunning() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_FALSE(merge->isRunning());
+        EXPECT_EQ(collect->size(), round * 2 + 2);
+        EXPECT_EQ(collect->last()->type, core::PacketType::STREAM_END);
+    }
+    merge->stop();
+}
+
+TEST(LatestOverlayMergeTest, ZeroStartUsesMediaTimeForExpiry) {
+    struct Merge : LatestOverlayMergeNode { using LatestOverlayMergeNode::processPacket; };
+    Merge merge;
+    auto collect = std::make_shared<CollectNode>();
+    merge.addDownstream(collect);
+    ASSERT_TRUE(merge.configure("merge", {{"overlay_ttl_ms", 1000}}));
+    merge.processPacket("overlay", makeOverlay(1, 0, "det", "person", 1));
+    merge.processPacket("frame", makeFrame(1, 1000));
+    auto fresh = std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->last());
+    ASSERT_NE(fresh, nullptr);
+    EXPECT_EQ(fresh->detections.size(), 1u);
+    merge.processPacket("frame", makeFrame(1, 1001));
+    auto stale = std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->last());
+    ASSERT_NE(stale, nullptr);
+    EXPECT_TRUE(stale->inference_skipped);
+    EXPECT_TRUE(stale->detections.empty());
+}
+
+TEST(LatestOverlayMergeTest, FutureAndLateResultsRespectFrameOrder) {
+    struct Merge : LatestOverlayMergeNode { using LatestOverlayMergeNode::processPacket; };
+    Merge merge;
+    auto collect = std::make_shared<CollectNode>();
+    merge.addDownstream(collect);
+    // 一路只提供时间戳，另一路只有帧号。
+    for (uint32_t stream : {1u, 2u}) {
+        auto publish = [&](int id) {
+            auto overlay = makeOverlay(stream, stream == 1 ? id * 40 : 0, "det", "person", id);
+            if (stream == 2) overlay->frame_id = id;
+            merge.processPacket("overlay", overlay);
+        };
+        auto render = [&](int id) {
+            auto frame = makeFrame(stream, stream == 1 ? id * 40 : 0);
+            if (stream == 2) frame->frame_id = id;
+            merge.processPacket("frame", frame);
+            return std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->last());
+        };
+        publish(135);
+        auto earlier = render(125);
+        ASSERT_NE(earlier, nullptr);
+        EXPECT_TRUE(earlier->detections.empty());
+        auto current = render(135);
+        ASSERT_NE(current, nullptr);
+        ASSERT_EQ(current->detections.size(), 1u);
+        publish(126);
+        auto next = render(136);
+        ASSERT_NE(next, nullptr);
+        ASSERT_EQ(next->detections.size(), 1u);
+        EXPECT_FLOAT_EQ(next->detections.front().x, 135);
+    }
+}

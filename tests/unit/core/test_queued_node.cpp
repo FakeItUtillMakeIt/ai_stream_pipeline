@@ -4,6 +4,7 @@
 #include "ai_stream/core/metrics.h"
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -265,4 +266,37 @@ TEST(QueuedNodeTest, StopJoinsWorkerAndDrainsNoMore) {
     node->pushData(makePacket(999));
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_EQ(node->processedCount(), count_after_stop);
+}
+
+TEST(QueuedNodeTest, LateFrameCannotEvictQueuedStreamEnd) {
+    class PausedNode : public QueuedNode<Node> {
+    public:
+        PausedNode() : QueuedNode<Node>("late_frame") {}
+        std::promise<void> entered;
+        std::promise<void> resume;
+        std::atomic<int> ends{0};
+        void processPacket(std::shared_ptr<BasePacket> packet) override {
+            if (packet->type == PacketType::STREAM_END) {
+                ++ends;
+            } else if (packet->frame_id == 1) {
+                entered.set_value();
+                resume.get_future().wait();
+            }
+        }
+    };
+    auto node = std::make_shared<PausedNode>();
+    ASSERT_TRUE(node->configure("late_frame",
+        {{"queue", {{"capacity", 1}, {"drop_policy", "drop_oldest"}}}}));
+    ASSERT_TRUE(node->start());
+    node->pushData(makePacket(1));
+    EXPECT_EQ(node->entered.get_future().wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    auto end = makePacket(2);
+    end->type = PacketType::STREAM_END;
+    node->pushData(end);
+    node->pushData(makePacket(3));
+    node->resume.set_value();
+    EXPECT_TRUE(waitUntil([&] { return !node->isRunning(); }));
+    node->stop();
+    EXPECT_EQ(node->ends, 1);
 }

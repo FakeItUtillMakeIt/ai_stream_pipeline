@@ -41,7 +41,7 @@ TEST(SnapshotDecode, WritesJpegAtEventTime) {
 TEST(SnapshotDecode, EmptyRingFails) {
     std::deque<std::shared_ptr<core::EncodedFramePacket>> ring;
     std::string err;
-    EXPECT_FALSE(utils::snapshotFromEncodedRing(ring, 1000, "/tmp/should_not_exist.jpg", 90, err));
+    EXPECT_FALSE(utils::snapshotFromEncodedRing(ring, 1000, (std::filesystem::temp_directory_path() / "should_not_exist.jpg").string(), 90, err));
     EXPECT_FALSE(err.empty());
 }
 

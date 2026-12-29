@@ -1,6 +1,7 @@
+import { startPolling } from '../api/request';
 import { useEffect, useMemo, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
-import { useRuntimeStats, wallEncoderBadge, InferNodeStat } from '../hooks/useRuntimeStats';
+import { useRuntimeStats, wallEncoderBadge, InferNodeStat, gpuMemoryText, utilizationText, validUtilization } from '../hooks/useRuntimeStats';
 import { LivePlayer, MediaImg } from './Media';
 import './wall.css';
 
@@ -138,9 +139,8 @@ export default function WallView({ settings, onBack }: Props) {
         if (alive) setErr(e?.message || '数据加载失败');
       }
     };
-    load();
-    const timer = window.setInterval(load, 8000);
-    return () => { alive = false; window.clearInterval(timer); };
+    const stop = startPolling(load, 8000);
+    return () => { alive = false; stop(); };
   }, [settings.baseUrl, settings.token]);
 
   const daily: DayCount[] = Array.isArray(stats.daily) ? stats.daily : [];
@@ -161,14 +161,14 @@ export default function WallView({ settings, onBack }: Props) {
   const maxDay = Math.max(1, ...daily.map((d) => d.count));
 
   const system = runtime.system || {};
-  const cpu = Number(system.cpu_percent || 0);
+  const cpu = runtime.error ? undefined : system.cpu_percent;
   const memUsed = Number(system.memory_used_mb || 0);
   const memTotal = Number(system.memory_total_mb || 0);
   const diskUsed = Number(system.disk_used_gb || 0);
   const diskTotal = Number(system.disk_total_gb || 0);
-  const gpu = Number(system.gpu_memory_mb || 0);
+  const gpu = runtime.error ? undefined : system.gpu_memory_mb;
   const gpuTotal = Number(system.gpu_memory_total_mb || 0);
-  const gpuUtil = Number(system.gpu_util_percent ?? -1);
+  const gpuUtil = runtime.error ? undefined : system.gpu_util_percent;
   const deviceModel = system.device_model || '—';
   const inferNodes = runtime.inferNodes;
   const batchWorkers = runtime.batchWorkers;
@@ -184,7 +184,12 @@ export default function WallView({ settings, onBack }: Props) {
     return map;
   }, [inferNodes]);
 
-  const cells = Array.from({ length: grid }, (_, i) => pipelines[i] || null);
+  // 先排能播放的管道，避免纯分析或离线实例占满小网格。
+  const ordered = useMemo(() => {
+    const rank = (p: PipelineInfo) => p.running ? (p.play_url ? 0 : 1) : 2;
+    return [...pipelines].sort((a, b) => rank(a) - rank(b));
+  }, [pipelines]);
+  const cells = Array.from({ length: grid }, (_, i) => ordered[i] || null);
 
   const enterFullscreen = () => {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
@@ -255,8 +260,8 @@ export default function WallView({ settings, onBack }: Props) {
           <section className="wall-panel wall-res">
             <div className="wall-panel-head"><span>系统资源</span><em>{deviceModel}</em></div>
             <div className="wall-res-row">
-              <div><span>CPU</span><b>{cpu}% · {Number(system.cpu_cores || 0)} 核</b></div>
-              <div className="wall-progress"><i style={{ width: `${cpu}%` }} /></div>
+              <div><span>系统 CPU</span><b>{utilizationText(cpu)} · {system.cpu_cores || '—'} 核</b></div>
+              <div className="wall-progress"><i style={{ width: `${validUtilization(cpu) ? cpu : 0}%` }} /></div>
             </div>
             <div className="wall-res-row">
               <div><span>内存</span><b>{mbText(memUsed)} / {mbText(memTotal)}</b></div>
@@ -270,13 +275,12 @@ export default function WallView({ settings, onBack }: Props) {
               <div>
                 <span>GPU</span>
                 <b>
-                  {gpuUtil >= 0 ? `${gpuUtil}% · ` : ''}
-                  {gpu >= 0 ? gbText(gpu / 1024) : '—'}
-                  {gpuTotal > 0 ? ` / ${gbText(gpuTotal / 1024)}` : ''}
+                  {utilizationText(gpuUtil)} · {gpuMemoryText(gpu)}
+                  {gpuTotal > 0 ? ` / ${gpuMemoryText(gpuTotal)}` : ''}
                 </b>
               </div>
               <div className="wall-progress">
-                <i style={{ width: `${gpuUtil >= 0 ? Math.min(100, gpuUtil) : pct(gpu, gpuTotal || 1)}%` }} />
+                <i style={{ width: `${validUtilization(gpuUtil) ? gpuUtil : 0}%` }} />
               </div>
             </div>
           </section>
@@ -380,7 +384,7 @@ export default function WallView({ settings, onBack }: Props) {
                           ? '加载失败'
                           : p.last_error
                             ? '启动失败'
-                            : '离线')
+                            : p.running ? '未配置播放地址' : '离线')
                         : '未接入'}
                     </span>
                   </div>
@@ -388,7 +392,7 @@ export default function WallView({ settings, onBack }: Props) {
                 <div className="wall-cell-top">
                   <span className={'wall-dot ' + (p?.running ? 'ok' : 'off')} />
                   <b>{p?.id || `通道 ${i + 1}`}</b>
-                  <em>{p?.running ? 'LIVE' : 'OFF'}</em>
+                  <em>{p?.running ? (runtime.pipelines[p.id]?.stream?.ok === false ? '异常' : 'LIVE') : 'OFF'}</em>
                 </div>
                 {p && (() => {
                   const rt = runtime.pipelines[p.id];
@@ -400,6 +404,7 @@ export default function WallView({ settings, onBack }: Props) {
                   return (
                     <div className="wall-cell-bottom">
                       <div className="wall-cell-enc">
+                        {p.running && rt?.stream && <em className={rt.stream.ok ? 'ok' : 'warn'} title={rt.stream.detail}>{rt.stream.label}</em>}
                         <span>{p.state || (p.running ? 'running' : 'stopped')}</span>
                         {rt?.mediaFps !== undefined && encBadge === 'hw' && <em className="ok">硬编</em>}
                         {rt?.mediaFps !== undefined && encBadge === 'soft-fallback' && <em className="warn">软编·降级</em>}

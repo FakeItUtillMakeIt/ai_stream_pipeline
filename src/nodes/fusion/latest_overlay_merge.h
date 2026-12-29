@@ -3,6 +3,7 @@
 #include "ai_stream/core/multi_input_queued_node.h"
 #include "ai_stream/core/packet.h"
 
+#include <chrono>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <unordered_map>
@@ -21,7 +22,7 @@ namespace nodes {
 class LatestOverlayMergeNode : public core::MultiInputQueuedNode {
 public:
     LatestOverlayMergeNode();
-    ~LatestOverlayMergeNode() override = default;
+    ~LatestOverlayMergeNode() override { stop(); }
 
     bool configureImpl(const std::string& node_id,
                        const nlohmann::json& params) override;
@@ -35,7 +36,7 @@ protected:
 private:
     struct StoredOverlay {
         std::shared_ptr<core::InferenceResultPacket> packet;
-        int64_t ts_ms = 0;
+        std::chrono::steady_clock::time_point received_at;
     };
 
     int64_t overlayTtlMs() const { return overlay_ttl_ms_; }

@@ -16,6 +16,7 @@
 #include <exception>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -370,6 +371,7 @@ TEST(SharedBatchWorkerTest, DynamicSettingsFollowActiveClients) {
     EXPECT_EQ(worker.effectiveMaxBatch(), 2);
 
     worker.addClient();
+    EXPECT_EQ(worker.effectiveWaitMs(), 0);
     worker.addClient();
     EXPECT_EQ(worker.activeClients(), 2);
     EXPECT_EQ(worker.effectiveWaitMs(), 5);
@@ -389,6 +391,61 @@ TEST(SharedBatchWorkerTest, DynamicSettingsFollowActiveClients) {
     for (int i = 0; i < 8; ++i) worker.removeClient();
     EXPECT_EQ(worker.activeClients(), 0);
     EXPECT_EQ(worker.capacityFps(), 0.0);
+}
+
+TEST(SharedBatchWorkerTest, PartialBatchesShortenWaitAndFullBatchesRestoreIt) {
+    SharedBatchWorker worker("adaptive", 8, 25, echoProcess);
+    for (int i = 0; i < 8; ++i) worker.addClient();
+    for (int i = 0; i < 4; ++i) worker.submit({makeTestFrame(i)});
+    EXPECT_EQ(worker.effectiveWaitMs(), 5);
+    EXPECT_EQ(worker.snapshot().value("effective_wait_ms", -1), 5);
+    const std::vector<FramePtr> full(8, makeTestFrame(5));
+    for (int i = 0; i < 24; ++i) worker.submit(full);
+    EXPECT_EQ(worker.effectiveWaitMs(), 25);
+    for (int i = 0; i < 30; ++i) worker.submit({makeTestFrame(i)});
+    EXPECT_EQ(worker.effectiveWaitMs(), 5);
+    for (int i = 0; i < 8; ++i) worker.removeClient();
+    for (int i = 0; i < 8; ++i) worker.addClient();
+    EXPECT_EQ(worker.effectiveWaitMs(), 25);
+}
+
+TEST(SharedBatchWorkerTest, AdaptiveWaitHonorsExplicitShortWindow) {
+    SharedBatchWorker worker("short-window", 4, 2, echoProcess);
+    for (int i = 0; i < 4; ++i) worker.addClient();
+    for (int i = 0; i < 5; ++i) worker.submit({makeTestFrame(i)});
+    EXPECT_EQ(worker.effectiveWaitMs(), 2);
+}
+
+TEST(SharedBatchWorkerTest, QueueTimeConsumesBatchWindow) {
+    using Clock = std::chrono::steady_clock;
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    Clock::time_point first_done, second_started;
+    SharedBatchWorker worker("backlog", 8, 25, [&](const auto& frames) {
+        if (frames.front()->frame_id == 1) {
+            entered.set_value();
+            gate.wait_for(std::chrono::seconds(2));
+            first_done = Clock::now();
+        } else {
+            second_started = Clock::now();
+        }
+        return echoProcess(frames);
+    });
+    for (int i = 0; i < 8; ++i) worker.addClient();
+    auto first = std::async(std::launch::async, [&] {
+        return worker.submit(std::vector<FramePtr>(8, makeTestFrame(1)));
+    });
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    auto second = std::async(std::launch::async, [&] {
+        return worker.submit({makeTestFrame(2)});
+    });
+    ASSERT_TRUE(waitUntil([&] { return worker.snapshot().value("queue_depth", 0) == 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    release.set_value();
+    EXPECT_EQ(first.get().size(), 8u);
+    ASSERT_EQ(second.get().size(), 1u);
+    // 两个时刻均由同一工作线程记录，避免把提交线程的唤醒延迟算入间隔。
+    EXPECT_LT(second_started - first_done, std::chrono::milliseconds(20));
 }
 
 TEST(SharedBatchWorkerTest, PrometheusUsesModelLabel) {
@@ -487,6 +544,19 @@ TEST(SharedBatchWorkerPoolTest, KeyCoversEverySpecField) {
     EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.input_nv12 = true; }));
     EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.class_names.push_back("vest"); }));
     EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.confidence = 0.5f; }));
+    EXPECT_TRUE(changed([](SharedBatchWorkerSpec& s) { s.class_thresholds["person"] = 0.4f; }));
+}
+
+TEST(SharedBatchWorkerPoolTest, PerClassThresholdsSeparateWorkersRegardlessOfConfigOrder) {
+    SharedBatchWorkerSpec a, b;
+    a.class_names = b.class_names = {"person", "helmet"};
+    a.class_thresholds = {{"person", 0.35f}, {"helmet", 0.6f}};
+    b.class_thresholds = {{"helmet", 0.6f}, {"person", 0.35f}};
+    EXPECT_EQ(a.key(), b.key());
+    EXPECT_EQ(detail::workerLabel(a), detail::workerLabel(b));
+    b.class_thresholds["helmet"] = 0.6000001f;
+    EXPECT_NE(a.key(), b.key());
+    EXPECT_NE(detail::workerLabel(a), detail::workerLabel(b));
 }
 
 TEST(SharedBatchWorkerPoolTest, PrometheusMetadataEmittedOnceWithoutWorkers) {
@@ -604,4 +674,52 @@ TEST(SharedBatchWorkerPoolTest, WorkerLabelDisambiguatesSameModelConfig) {
     EXPECT_NE(detail::workerLabel(a), detail::workerLabel(b));
     EXPECT_EQ(detail::workerLabel(a).rfind(a.model_path + "#", 0), 0u);
     EXPECT_EQ(detail::workerLabel(b).rfind(b.model_path + "#", 0), 0u);
+}
+
+TEST(SharedBatchWorkerTest, TimedOutQueuedRequestIsRemovedBeforeDispatch) {
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    std::vector<int64_t> processed;
+    SharedBatchWorker worker("expiry", 1, 0, [&](const auto& frames) {
+        processed.push_back(frames.front()->frame_id);
+        if (frames.front()->frame_id == 1) {
+            entered.set_value();
+            gate.wait_for(std::chrono::seconds(10));
+        }
+        return echoProcess(frames);
+    });
+    auto first = std::async(std::launch::async, [&] {
+        return worker.submit({makeTestFrame(1)});
+    });
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_THROW(worker.submit({makeTestFrame(2)}), std::runtime_error);
+    EXPECT_EQ(worker.snapshot().at("queue_depth").get<size_t>(), 0u);
+    EXPECT_THROW(first.get(), std::runtime_error);
+    release.set_value();
+    ASSERT_EQ(worker.submit({makeTestFrame(3)}).size(), 1u);
+    EXPECT_EQ(processed, (std::vector<int64_t>{1, 3}));
+    EXPECT_EQ(worker.snapshot().at("frames").get<int>(), 2);
+}
+
+TEST(SharedBatchWorkerTest, SchedulingCapacityExcludesIdleTimeAndFailedCalls) {
+    bool fail = false;
+    SharedBatchWorker worker("budget", 1, 0, [&](const std::vector<FramePtr>& frames) {
+        if (fail) throw std::runtime_error("backend unavailable");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return echoProcess(frames);
+    });
+    worker.addClient();
+    EXPECT_DOUBLE_EQ(worker.schedulingCapacityFps(), 0);
+    worker.submit({makeTestFrame(1)});
+    const double capacity = worker.schedulingCapacityFps();
+    EXPECT_GT(capacity, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(220));
+    EXPECT_GT(capacity, worker.capacityFps());
+    fail = true;
+    EXPECT_THROW(worker.submit({makeTestFrame(2)}), std::runtime_error);
+    EXPECT_DOUBLE_EQ(worker.schedulingCapacityFps(), capacity);
+    worker.removeClient();
+    worker.addClient();
+    EXPECT_DOUBLE_EQ(worker.schedulingCapacityFps(), 0);
+    worker.removeClient();
 }

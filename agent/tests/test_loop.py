@@ -947,3 +947,16 @@ async def test_probe_tools_returns_false_when_unconfigured() -> None:
     )
 
     assert await client.probe_tools() is False
+
+
+@pytest.mark.asyncio
+async def test_session_history_keeps_whole_bounded_turns() -> None:
+    llm = FakeLLM([AssistantTurn(content="done") for _ in range(50)])
+    loop = AgentLoop(llm, FakeRegistry({}), make_config())
+    session = make_session()
+    for i in range(50):
+        await loop.run(session, str(i), {}, TOKEN)
+    assert len(session.messages) == 24
+    assert session.messages[0] == {"role": "user", "content": "38"}
+    session.messages[-3]["content"] = "大" * 50000
+    assert loop._recent_history(session.messages) == session.messages[-2:]

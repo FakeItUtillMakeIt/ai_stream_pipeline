@@ -106,6 +106,7 @@
             "hw_decoder": true,
             "output_bgr": false,
             "output_nv12": true,
+            "gpu_nv12_only": true,
             "queue": {
               "capacity": 8,
               "drop_policy": "drop_oldest"

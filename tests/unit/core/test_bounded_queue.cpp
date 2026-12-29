@@ -1,6 +1,7 @@
 // tests/unit/core/test_bounded_queue.cpp
 #include <gtest/gtest.h>
 #include "ai_stream/core/bounded_queue.h"
+#include <atomic>
 #include <thread>
 #include <vector>
 
@@ -116,4 +117,64 @@ TEST(BoundedQueueTest, ProducerConsumerOrdering) {
     for (int i = 0; i < kCount; ++i) {
         EXPECT_EQ(received[i], i);
     }
+}
+
+TEST(BoundedQueueTest, DropOldestOnlyEvictsAtCapacity) {
+    using Result = BoundedQueue<int>::PushResult;
+    BoundedQueue<int> q(2);
+    EXPECT_EQ(q.pushDroppingOldest(1), Result::Pushed);
+    EXPECT_EQ(q.pushDroppingOldest(2), Result::Pushed);
+    EXPECT_EQ(q.pushDroppingOldest(3), Result::Replaced);
+    int item = 0;
+    ASSERT_TRUE(q.tryPop(item));
+    EXPECT_EQ(item, 2);
+    EXPECT_EQ(q.pushDroppingOldest(4), Result::Pushed);
+    q.stop();
+    EXPECT_EQ(q.pushDroppingOldest(5), Result::Rejected);
+    ASSERT_TRUE(q.pop(item));
+    EXPECT_EQ(item, 3);
+    ASSERT_TRUE(q.pop(item));
+    EXPECT_EQ(item, 4);
+    EXPECT_TRUE(q.empty());
+    q.reset();
+    EXPECT_EQ(q.pushDroppingOldest(6), Result::Pushed);
+}
+
+TEST(BoundedQueueTest, ConcurrentDropOldestAccountsForEveryItem) {
+    using Result = BoundedQueue<int>::PushResult;
+    BoundedQueue<int> q(1);
+    constexpr int count = 10000;
+    int replaced = 0;
+    std::vector<int> received;
+    std::thread consumer([&] {
+        int item;
+        while (q.pop(item, std::chrono::seconds(5))) received.push_back(item);
+    });
+    for (int i = 0; i < count; ++i) {
+        if (q.pushDroppingOldest(i) == Result::Replaced) ++replaced;
+    }
+    q.stop();
+    consumer.join();
+    ASSERT_FALSE(received.empty());
+    EXPECT_EQ(received.back(), count - 1);
+    EXPECT_EQ(received.size() + replaced, count);
+}
+
+TEST(BoundedQueueTest, FinalItemSealsAllProducerPathsUntilReset) {
+    using Result = BoundedQueue<int>::PushResult;
+    BoundedQueue<int> q(2);
+    ASSERT_TRUE(q.push(1));
+    ASSERT_TRUE(q.push(2));
+    ASSERT_EQ(q.pushDroppingOldest(3, true), Result::Replaced);
+    EXPECT_EQ(q.pushDroppingOldest(4), Result::Rejected);
+    int item = 0;
+    ASSERT_TRUE(q.pop(item));
+    EXPECT_EQ(item, 2);
+    EXPECT_FALSE(q.tryPush(5));
+    EXPECT_FALSE(q.push(6));
+    ASSERT_TRUE(q.pop(item));
+    EXPECT_EQ(item, 3);
+    EXPECT_FALSE(q.pop(item));
+    q.reset();
+    EXPECT_TRUE(q.tryPush(7));
 }

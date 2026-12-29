@@ -2,7 +2,6 @@
 
 #include "3rd_party/log_mgr/log_mgr.h"
 #include "registry/node_factory.h"
-#include "utils/time_util.h"
 
 #include <algorithm>
 
@@ -12,6 +11,11 @@ namespace nodes {
 namespace {
 std::string overlayKey(uint32_t stream_id, const std::string& branch) {
     return std::to_string(stream_id) + "|" + branch;
+}
+
+bool earlier(const core::BasePacket& a, const core::BasePacket& b) {
+    if (a.frame_id > 0 && b.frame_id > 0) return a.frame_id < b.frame_id;
+    return a.timestamp_ms < b.timestamp_ms;
 }
 } // namespace
 
@@ -61,11 +65,10 @@ void LatestOverlayMergeNode::processPacket(
         const std::string branch = !result->branch_id.empty()
             ? result->branch_id
             : (!result->producer_id.empty() ? result->producer_id : "default");
-        int64_t ts = result->timestamp_ms > 0
-            ? result->timestamp_ms
-            : static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+        auto& stored = latest_[overlayKey(result->stream_id, branch)];
+        if (stored.packet && earlier(*result, *stored.packet)) return;
         // overlay 只是为后续媒体帧提供最新值，不另算一帧节点 FPS。
-        latest_[overlayKey(result->stream_id, branch)] = {result, ts};
+        stored = {result, std::chrono::steady_clock::now()};
         return;
     }
 
@@ -87,9 +90,7 @@ void LatestOverlayMergeNode::processPacket(
     out->frame_id = frame->frame_id;
     out->source_frame = frame;
 
-    const int64_t now_ms = frame->timestamp_ms > 0
-        ? frame->timestamp_ms
-        : static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+    const auto now = std::chrono::steady_clock::now();
     bool merged = false;
 
     for (auto it = latest_.begin(); it != latest_.end();) {
@@ -98,13 +99,20 @@ void LatestOverlayMergeNode::processPacket(
             ++it;
             continue;
         }
-        const int64_t age = now_ms - stored.ts_ms;
+        const auto& src = *stored.packet;
+        if (earlier(*frame, src)) {
+            ++it; // overlay 先到，留给对应帧及之后的帧。
+            continue;
+        }
+        // 0 也可以是合法的媒体起点。时间戳不推进时用实际等待时间兜底。
+        const int64_t age = src.timestamp_ms >= 0 && frame->timestamp_ms > src.timestamp_ms
+            ? frame->timestamp_ms - src.timestamp_ms
+            : std::chrono::duration_cast<std::chrono::milliseconds>(now - stored.received_at).count();
         if (overlay_ttl_ms_ > 0 && age > overlay_ttl_ms_) {
             it = latest_.erase(it);
             continue;
         }
 
-        const auto& src = *stored.packet;
         out->detections.insert(out->detections.end(),
                                src.detections.begin(), src.detections.end());
         out->pose_results.insert(out->pose_results.end(),

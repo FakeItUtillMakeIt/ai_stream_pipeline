@@ -318,27 +318,80 @@ MetricsCollector& MetricsCollector::instance() {
     return collector;
 }
 
+namespace {
+constexpr auto kIdleThreshold = std::chrono::seconds(3);
+
+void recordPacket(NodeMetrics& m) {
+    const auto now = std::chrono::steady_clock::now();
+    if (m.total_packets && now - m.last_packet >= kIdleThreshold) {
+        m.window_packets = 0;
+        m.fps = 0;
+        m.last_fps_check = now;
+    }
+    m.last_packet = now;
+    ++m.total_packets;
+    ++m.window_packets;
+    const auto elapsed = now - m.last_fps_check;
+    if (elapsed >= std::chrono::seconds(1)) {
+        m.fps = m.window_packets / std::chrono::duration<double>(elapsed).count();
+        m.window_packets = 0;
+        m.last_fps_check = now;
+    }
+}
+
+// 查询也要更新展示值。没有新包时写入路径不会再推进 FPS 窗口。
+NodeMetrics snapshot(NodeMetrics m) {
+    if (m.last_packet != std::chrono::steady_clock::time_point{}) {
+        const auto idle = std::chrono::steady_clock::now() - m.last_packet;
+        m.last_packet_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(idle).count();
+        if (idle >= kIdleThreshold) {
+            m.fps = 0;
+            if (m.stream_state == "connected") m.stream_state = "stalled";
+        }
+    }
+    if (!m.stream_state.empty() && m.stream_state != "connected") m.fps = 0;
+    return m;
+}
+} // namespace
+
+void MetricsCollector::setStreamState(const std::string& pipeline_id, const std::string& node_name,
+                                      const std::string& state) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    auto& m = metrics_[makeKey(pipeline_id, node_name)];
+    m.pipeline_id = pipeline_id;
+    m.node_name = node_name;
+    if (state == "connecting") {
+        m.last_packet = {};
+        m.last_fps_check = std::chrono::steady_clock::now();
+        m.fps = 0;
+        m.window_packets = 0;
+        m.reconnect_attempts = 0;
+    }
+    if (state == "reconnecting") {
+        ++m.consecutive_failures;
+    } else if (state == "connecting" || state == "connected") {
+        m.consecutive_failures = 0;
+    }
+    m.stream_state = state;
+}
+
+void MetricsCollector::recordReconnect(const std::string& pipeline_id, const std::string& node_name) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    auto it = metrics_.find(makeKey(pipeline_id, node_name));
+    if (it != metrics_.end()) ++it->second.reconnect_attempts;
+}
+
 void MetricsCollector::record(const std::string& pipeline_id, const std::string& node_name, uint64_t latency_ms) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     auto& m = metrics_[makeKey(pipeline_id, node_name)];
     m.pipeline_id = pipeline_id;
     m.node_name = node_name;
 
-    m.total_packets++;
-    m.window_packets++;
+    recordPacket(m);
     m.last_latency_ms = latency_ms;
     m.total_latency_ms += latency_ms;
     if (latency_ms < m.min_latency_ms) m.min_latency_ms = latency_ms;
     if (latency_ms > m.max_latency_ms) m.max_latency_ms = latency_ms;
-
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - m.last_fps_check).count();
-    if (elapsed >= 1000) {
-        m.fps = m.window_packets / (elapsed / 1000.0);
-        m.window_packets = 0;
-        m.last_fps_check = now;
-    }
 }
 
 void MetricsCollector::recordLatency(const std::string& pipeline_id, const std::string& node_name, uint64_t latency_ms) {
@@ -364,18 +417,7 @@ void MetricsCollector::recordProcessed(const std::string& pipeline_id, const std
     m.pipeline_id = pipeline_id;
     m.node_name = node_name;
 
-    m.total_packets++;
-    m.window_packets++;
-
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - m.last_fps_check).count();
-    if (elapsed >= 1000) {
-        double seconds = elapsed / 1000.0;
-        m.fps = m.window_packets / seconds;
-        m.window_packets = 0;
-        m.last_fps_check = now;
-    }
+    recordPacket(m);
 }
 
 void MetricsCollector::recordDropped(const std::string& pipeline_id, const std::string& node_name) {
@@ -430,7 +472,7 @@ NodeMetrics MetricsCollector::getNodeMetrics(const std::string& pipeline_id, con
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto it = metrics_.find(makeKey(pipeline_id, node_name));
     if (it != metrics_.end()) {
-        return it->second;
+        return snapshot(it->second);
     }
     NodeMetrics empty;
     empty.pipeline_id = pipeline_id;
@@ -444,7 +486,7 @@ std::vector<NodeMetrics> MetricsCollector::getPipelineMetrics(const std::string&
     std::vector<NodeMetrics> result;
     for (const auto& [key, m] : metrics_) {
         if (key.pipeline_id == pipeline_id) {
-            result.push_back(m);
+            result.push_back(snapshot(m));
         }
     }
     return result;
@@ -454,7 +496,7 @@ std::unordered_map<std::string, std::vector<NodeMetrics>> MetricsCollector::getA
     std::shared_lock<std::shared_mutex> lock(mutex_);
     std::unordered_map<std::string, std::vector<NodeMetrics>> result;
     for (const auto& [key, m] : metrics_) {
-        result[key.pipeline_id].push_back(m);
+        result[key.pipeline_id].push_back(snapshot(m));
     }
     return result;
 }
@@ -516,7 +558,11 @@ std::string MetricsCollector::formatJson() const {
                     {"max", m.max_latency_ms},
                     {"last", m.last_latency_ms}
                 }},
-                {"fps", m.fps}
+                {"fps", m.fps},
+                {"last_packet_age_ms", m.last_packet_age_ms},
+                {"stream_state", m.stream_state},
+                {"reconnect_attempts", m.reconnect_attempts},
+                {"consecutive_failures", m.consecutive_failures}
             });
         }
         pipelines_json[pid] = nodes_json;

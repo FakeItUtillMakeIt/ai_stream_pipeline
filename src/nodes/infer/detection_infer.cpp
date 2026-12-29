@@ -1,6 +1,6 @@
 // src/nodes/infer/detection_infer.cpp
 // 检测推理节点——使用 HAL 抽象接口
-// 【加速优化】Pinned Memory + CUDA Graph + 双流异步传输
+// 【加速优化】Pinned Memory + CUDA Graph
 #include "detection_infer.h"
 #include "shared_batch_worker_pool.h"
 #include "ai_stream/core/packet.h"
@@ -47,12 +47,8 @@ DetectionInferNode::DetectionInferNode() : core::QueuedNode<IInferNode>("Detecti
 DetectionInferNode::~DetectionInferNode() {
     stop();
 
-    // 释放 CUDA Graph
-    destroyCudaGraph();
-
-    // 先同步所有 CUDA 流，确保 GPU 操作完成后再释放资源
     if (compute_stream_) cudaStreamSynchronize(compute_stream_);
-    if (transfer_stream_) cudaStreamSynchronize(transfer_stream_);
+    destroyCudaGraph();
 
     // 先销毁推理引擎（引擎内部会调用 cudaFree）
     engine_.reset();
@@ -70,7 +66,6 @@ DetectionInferNode::~DetectionInferNode() {
 
     // 释放 CUDA streams
     if (compute_stream_) cudaStreamDestroy(compute_stream_);
-    if (transfer_stream_) cudaStreamDestroy(transfer_stream_);
 
     LOG_DEBUG_FMT("[DetectionInfer] Destructor");
 }
@@ -105,14 +100,12 @@ void DetectionInferNode::setBatchSize(int batch_size) {
     }
     batch_size_ = batch_size;
     max_batch_size_ = batch_size;
-    // batched 客户端每帧同步 submit，队列需要吸收 worker 的合批等待。
-    // 队列里的每个包都持有 GPU 预处理帧（约 5MB），16 路时 32 深队列
-    // 会额外占 2GB+ 显存并反过来拖慢推理；8 帧已足够覆盖 25ms 合批窗口。
+    // 配置阶段先设置默认值；若启动时获得共享 worker，再按活跃路数估算。
     const size_t queue_capacity = batch_inference_enabled_.load()
         ? 8
-        : static_cast<size_t>(batch_size > 0 ? batch_size * 4 : 64);
+        : (batch_size > 0 ? static_cast<size_t>(batch_size) * 4 : 64);
     setQueueCapacity(queue_capacity);
-    LOG_INFO_FMT("[DetectionInfer] Set batch size: {} (queue={})", batch_size, queue_capacity);
+    LOG_INFO_FMT("[DetectionInfer] Set batch size: {} (queue={})", batch_size, queueCapacity());
 }
 
 std::pair<int, int> DetectionInferNode::getInputSize() const {
@@ -167,6 +160,7 @@ bool DetectionInferNode::onStartup() {
         spec.input_nv12 = input_nv12_;
         spec.class_names = class_names_;
         spec.confidence = confidence_threshold_;
+        spec.class_thresholds.insert(class_thresholds_.begin(), class_thresholds_.end());
 
         batch_worker_ = SharedBatchWorkerPool::instance().acquire(spec);
         if (batch_worker_) {
@@ -192,7 +186,7 @@ bool DetectionInferNode::onStartup() {
     }
     if (batch_worker_) {
         // worker 用活跃客户端数动态选择 batch 上限和等待窗口。
-        // 队列随路数放大，避免 30 FPS 源在 worker 合批期间被 drop。
+        // 仅在未显式设置 queue.capacity 时根据活跃客户端数估算队列容量。
         if (!worker_client_registered_) {
             batch_worker_->addClient();
             worker_client_registered_ = true;
@@ -201,14 +195,10 @@ bool DetectionInferNode::onStartup() {
             32, static_cast<size_t>(batch_worker_->activeClients()) * 8);
         setQueueCapacity(queue_capacity);
         LOG_INFO_FMT("[DetectionInfer] Shared batch clients={} queue={}",
-                     batch_worker_->activeClients(), queue_capacity);
+                     batch_worker_->activeClients(), queueCapacity());
     }
     // 防御性清理：上一轮 stop 可能留下未满批次。
-    batch_frames_.clear();
-    batch_decision_ts_.clear();
-    batch_active_ = false;
-    batch_start_ms_ = 0;
-    // 批次超时 flush 依赖 onIdle，把空闲轮询间隔设为批次窗口
+    batch_.clear();
     setPollTimeout(batch_timeout_ms_);
     if (inference_scheduling_enabled_) {
         scheduled_pipeline_id_ = pipelineId();
@@ -221,11 +211,11 @@ bool DetectionInferNode::onStartup() {
             inference_role_);
         scheduler_registered_ = true;
     }
-    LOG_INFO_FMT("[DetectionInfer] Started with max_batch={}, backend={}, cuda_graph={}, pinned_memory={}, batch_inference={}, schedule={}",
+    LOG_INFO_FMT("[DetectionInfer] Started with max_batch={}, backend={}, cuda_graph={}, pinned_outputs={}, batch_inference={}, schedule={}",
                  max_batch_size_.load(),
                  engine_ ? engine_->getBackendName() : "none",
                  cuda_graph_enabled_.load() ? "ON" : "OFF",
-                 h_pinned_input_ ? "ON" : "OFF",
+                 h_pinned_boxes_ ? "ON" : "OFF",
                  batch_worker_ ? "SHARED" : "OFF",
                  inference_scheduling_enabled_ ? "ON" : "OFF");
     return true;
@@ -245,10 +235,7 @@ void DetectionInferNode::onShutdown() {
     scheduled_node_id_.clear();
     last_detections_.clear();
     // stop 不会 flush 未满批次；丢弃半批，避免重启后旧帧混入新批次。
-    batch_frames_.clear();
-    batch_decision_ts_.clear();
-    batch_active_ = false;
-    batch_start_ms_ = 0;
+    batch_.clear();
     LOG_INFO_FMT("[DetectionInfer] Stopped");
 }
 
@@ -262,33 +249,35 @@ void DetectionInferNode::processPacket(std::shared_ptr<core::BasePacket> packet)
         broadcast(packet);
         return;
     }
-    if (packet->type != core::PacketType::DECODED_FRAME) {
-        return;
-    }
-
-    auto frame = std::static_pointer_cast<core::VideoFramePacket>(packet);
-    if (!batch_active_) {
-        batch_active_ = true;
-        batch_start_tp_ = std::chrono::steady_clock::now();
-        batch_start_ms_ = utils::TimeUtil::currentTimeMs();
-    }
-    int64_t decision_ts = utils::TimeUtil::currentTimeMs();
-    if (!batch_decision_ts_.empty() && decision_ts <= batch_decision_ts_.back()) {
-        decision_ts = batch_decision_ts_.back() + 1;
-    }
-    batch_decision_ts_.push_back(decision_ts);
-    batch_frames_.push_back(std::move(frame));
-    if (static_cast<int>(batch_frames_.size()) >= max_batch_size_.load()) {
+    // 按首帧到达时间固定本批的截止点，持续进帧时也不能延长等待窗口。
+    const auto now = std::chrono::steady_clock::now();
+    const auto decision_ms = utils::TimeUtil::currentTimeMs();
+    if (!batch_.empty() && now >= batch_.front().arrived + batch_timeout_ms_) {
         flushBatch();
     }
+    if (packet->type == core::PacketType::DECODED_FRAME) {
+        batch_.push_back({std::static_pointer_cast<core::VideoFramePacket>(packet),
+                          now, decision_ms});
+    }
+    updateBatchDeadline();
 }
 
 void DetectionInferNode::onIdle() {
-    if (!batch_active_) return;
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - batch_start_tp_).count();
-    if (elapsed >= batch_timeout_ms_.count()) {
+    updateBatchDeadline();
+}
+
+void DetectionInferNode::updateBatchDeadline() {
+    if (batch_.empty()) return;
+    if (static_cast<int>(batch_.size()) >= max_batch_size_.load()) {
         flushBatch();
+        return;
+    }
+    const auto remaining = batch_.front().arrived + batch_timeout_ms_
+                         - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero()) {
+        flushBatch();
+    } else {
+        setPollTimeout(std::chrono::ceil<std::chrono::milliseconds>(remaining));
     }
 }
 
@@ -296,17 +285,9 @@ void DetectionInferNode::onIdle() {
 // 批次处理 - 支持 CUDA Graph 快速路径
 // ============================================================
 void DetectionInferNode::flushBatch() {
-    if (batch_frames_.empty()) {
-        batch_active_ = false;
-        return;
-    }
-    auto batch_frames = std::move(batch_frames_);
-    auto batch_ts = std::move(batch_decision_ts_);
-    batch_frames_.clear();
-    batch_decision_ts_.clear();
-    batch_active_ = false;
-
-    const int actual_batch = static_cast<int>(batch_frames.size());
+    if (batch_.empty()) return;
+    setPollTimeout(batch_timeout_ms_);
+    const int actual_batch = static_cast<int>(batch_.size());
     LOG_DEBUG_FMT("[DetectionInfer] Batch collected: {}/{}", actual_batch, max_batch_size_.load());
 
     const auto makeResult = [](const std::shared_ptr<core::VideoFramePacket>& frame) {
@@ -326,22 +307,15 @@ void DetectionInferNode::flushBatch() {
     // 先按帧到达时间决定哪些帧真正推理；跳过的帧仍保留在输出序列中。
     // ai_sampler 已决策的帧直接使用标志；未决策的帧保留旧 scheduler 门控。
     std::vector<size_t> run_indices;
-    std::vector<bool> should_infer(actual_batch, true);
     const std::string pid = pipelineId();
     const bool scheduler_gate = scheduler_registered_ && inference_scheduling_enabled_;
     run_indices.reserve(actual_batch);
     for (int b = 0; b < actual_batch; ++b) {
-        bool infer = true;
-        if (batch_frames[b]->ai_sample_decided) {
-            infer = batch_frames[b]->ai_sample;
-        } else if (scheduler_gate) {
-            // 使用帧到达时间而不是媒体 PTS：目标 FPS 是墙钟口径的 GPU 预算。
-            const int64_t ts_ms = b < static_cast<int>(batch_ts.size())
-                ? batch_ts[b]
-                : static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
-            infer = core::InferenceScheduler::instance().shouldRun(pid, name_, ts_ms);
-        }
-        should_infer[b] = infer;
+        const auto& item = batch_[b];
+        const bool infer = item.frame->ai_sample_decided
+            ? item.frame->ai_sample
+            : !scheduler_gate || core::InferenceScheduler::instance().shouldRun(
+                  pid, name_, item.decision_ms);
         if (infer) run_indices.push_back(static_cast<size_t>(b));
     }
 
@@ -349,11 +323,10 @@ void DetectionInferNode::flushBatch() {
         static_cast<size_t>(actual_batch));
 
     float batch_infer_ms = 0.0f;
-    bool run_failed = false;
     if (!run_indices.empty()) {
         std::vector<std::shared_ptr<core::VideoFramePacket>> run_frames;
         run_frames.reserve(run_indices.size());
-        for (size_t idx : run_indices) run_frames.push_back(batch_frames[idx]);
+        for (size_t idx : run_indices) run_frames.push_back(batch_[idx].frame);
 
         std::vector<std::shared_ptr<core::InferenceResultPacket>> run_results;
         auto t0 = std::chrono::high_resolution_clock::now();
@@ -365,21 +338,14 @@ void DetectionInferNode::flushBatch() {
             }
         } catch (const std::exception& e) {
             // submit 超时或 worker 内推理异常：本轮结果不可用，保留上一轮缓存。
-            run_failed = true;
             LOG_ERROR_FMT("[DetectionInfer] Shared batch inference failed: {}", e.what());
         }
         auto t1 = std::chrono::high_resolution_clock::now();
         batch_infer_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
 
-        if (!run_failed) {
-            const size_t mapped = std::min(run_indices.size(), run_results.size());
-            for (size_t i = 0; i < mapped; ++i) {
-                auto& result = run_results[i];
-                const size_t batch_idx = run_indices[i];
-                if (!result) continue;
-                ordered[batch_idx] = result;
-                last_detections_[streamKey(*batch_frames[batch_idx])] = result->detections;
-            }
+        const size_t mapped = std::min(run_indices.size(), run_results.size());
+        for (size_t i = 0; i < mapped; ++i) {
+            ordered[run_indices[i]] = std::move(run_results[i]);
         }
         core::InferenceScheduler::instance().reportInference(
             pid, name_,
@@ -390,45 +356,43 @@ void DetectionInferNode::flushBatch() {
         // 让 scheduler 用 worker 的实际推理上限和活跃路数，给每路分配
         // target FPS；容量充足时 target 高于输入帧率，不会跳帧。
         core::InferenceScheduler::instance().setBatchedCapacity(
-            batch_worker_->label(), batch_worker_->capacityFps(),
+            batch_worker_->label(), batch_worker_->schedulingCapacityFps(),
             batch_worker_->activeClients());
     }
 
-    // 跳过的帧（以及本轮推理失败的帧）复用对应流最近一次检测结果，
-    // 保证画框连续、输出帧数不减；失败时绝不能清空缓存。
+    // 按输入顺序推进每路缓存。跳帧或缺失结果只能使用该帧之前的检测框。
+    const auto completed = std::chrono::steady_clock::now();
     for (int b = 0; b < actual_batch; ++b) {
-        if (!run_failed && should_infer[b]) continue;
+        const auto& item = batch_[b];
+        const auto key = streamKey(*item.frame);
         auto& result = ordered[b];
-        if (!result) result = makeResult(batch_frames[b]);
-        result->inference_skipped = true;
-        auto it = last_detections_.find(streamKey(*batch_frames[b]));
-        if (it != last_detections_.end()) {
-            result->detections = it->second;
-            for (auto& det : result->detections) det.stale = true;
+        if (result) {
+            last_detections_[key] = result->detections;
+        } else {
+            result = makeResult(item.frame);
+            result->inference_skipped = true;
+            auto it = last_detections_.find(key);
+            if (it != last_detections_.end()) {
+                result->detections = it->second;
+                for (auto& det : result->detections) det.stale = true;
+            }
         }
+        result->cost_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            completed - item.arrived).count();
+        result->cost_time_map = item.frame->cost_time_map;
+        result->cost_time_map[name_] = result->cost_ms;
     }
-    // 推理异常时也补齐结果，避免下游因单帧失败丢帧。
-    for (int b = 0; b < actual_batch; ++b) {
-        if (!ordered[b]) ordered[b] = makeResult(batch_frames[b]);
-    }
+    batch_.clear();
 
     LOG_DEBUG_FMT("[DetectionInfer] Batch done: total={} infer={} skip={} infer_total={:.2f}ms",
                  actual_batch, run_indices.size(),
                  actual_batch - static_cast<int>(run_indices.size()), batch_infer_ms);
 
-    const auto frame_cost_map = batch_frames.front()->cost_time_map;
-    const uint64_t now_ms = utils::TimeUtil::currentTimeMs();
-    for (auto& result : ordered) {
-        if (!result) continue;
-        result->cost_ms = now_ms - batch_start_ms_;
-        result->cost_time_map = frame_cost_map;
-        result->cost_time_map.insert({name_, result->cost_ms});
-        broadcast(result);
-    }
+    for (auto& result : ordered) broadcast(std::move(result));
 }
 
 // ============================================================
-// 多 batch 推理核心 - 双流 + Pinned Memory
+// 多 batch 推理核心 - Pinned Memory
 // ============================================================
 std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::processBatch(
     const std::vector<std::shared_ptr<core::VideoFramePacket>>& frames,
@@ -463,7 +427,8 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
     }
 
     if (!engine_) {
-        // Mock 模式
+        // 显式空类别列表无法生成模拟检测框，仍为每帧返回有效的空结果。
+        if (class_names_.empty()) return results;
         for (int b = 0; b < actual_batch; ++b) {
             int frame_count = mock_frame_count_.fetch_add(1);
             for (int i = 0; i < 3; ++i) {
@@ -492,7 +457,6 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
         std::vector<int> gpu_indices;
         std::vector<int> cpu_indices;
         std::vector<void*> d_ptrs;
-        std::vector<size_t> d_pitches;
 
         std::vector<float> scale_x(actual_batch);
         std::vector<float> scale_y(actual_batch);
@@ -520,7 +484,6 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
             if (frames[b]->is_gpu && frames[b]->d_ptr) {
                 gpu_indices.push_back(b);
                 d_ptrs.push_back(frames[b]->d_ptr);
-                d_pitches.push_back(frames[b]->d_pitch);
             } else {
                 const bool nv12_ok = input_nv12_ && frames[b]->is_nv12 && frames[b]->nv12 && nv12_engine_;
                 if (nv12_ok ||
@@ -543,6 +506,12 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
 
 
 #ifdef WITH_CUDA
+        const int hw = input_height_ * input_width_;
+        const size_t batch_stride = static_cast<size_t>(3) * hw;
+        if (valid_batch > max_batch_size_.load() ||
+            valid_batch * batch_stride > input_size_ / sizeof(float)) {
+            return batchFailure("batch exceeds allocated CUDA buffers");
+        }
 #ifdef WITH_TENSORRT
         // 设置动态输入形状（通过原始 TensorRT context，仅 TensorRT 后端）
         if (auto* raw_context = graph_engine_ ? static_cast<nvinfer1::IExecutionContext*>(graph_engine_->getRawContext()) : nullptr) {
@@ -556,53 +525,54 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
 #endif
 
         // ============================================================
-        // GPU 路径 - 使用 transfer_stream_ 异步传输
+        // 同流排队，正常路径仅在 CPU 读取结果前同步一次。
         // ============================================================
-        bool zero_copy_input = false;
-        if (gpu_batch > 0) {
-            LOG_DEBUG_FMT("[DetectionInfer] GPU path: {} frames", gpu_batch);
-
-            // batch=1 且只有 GPU 帧时，直接把预处理输出的设备 NCHW 绑定为
-            // TRT 输入，省掉每帧 3*640*640*4 字节的 D2D 拷贝。
-            // CUDA Graph 捕获时输入地址已固化，不能临时换成上游 d_ptr
-            zero_copy_input = (valid_batch == 1 && gpu_batch == 1 && !cuda_graph_ready_);
-            for (int i = 0; i < gpu_batch && !zero_copy_input; ++i) {
-                size_t offset = i * 3 * input_height_ * input_width_ * sizeof(float);
-                cudaMemcpyAsync(static_cast<char*>(d_input_) + offset,
-                                d_ptrs[i],
-                                3 * input_height_ * input_width_ * sizeof(float),
-                                cudaMemcpyDeviceToDevice, transfer_stream_);
-            }
+        const bool zero_copy_input = valid_batch == 1 && gpu_batch == 1 && !cuda_graph_ready_;
+        if (!bindCudaTensors(zero_copy_input ? d_ptrs[0] : d_input_)) {
+            return batchFailure("failed to bind CUDA tensors");
         }
 
-        // ============================================================
-        // CPU 路径 - 使用 Pinned Memory 加速 H2D 传输
-        // ============================================================
+        // 异常或提前退出时，必须先等异步访问结束才能释放上游帧或解锁共享引擎。
+        struct PendingWork {
+            cudaStream_t stream;
+            ~PendingWork() { if (stream) cudaStreamSynchronize(stream); }
+        } pending{compute_stream_};
+        const auto copy = [&](void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+            const auto err = cudaMemcpyAsync(dst, src, bytes, kind, compute_stream_);
+            if (err != cudaSuccess) {
+                throw std::runtime_error(std::string("cudaMemcpyAsync: ") + cudaGetErrorString(err));
+            }
+        };
+
+        auto* input = static_cast<float*>(d_input_);
+        for (int i = 0; i < gpu_batch && !zero_copy_input; ++i) {
+            copy(input + i * batch_stride, d_ptrs[i], batch_stride * sizeof(float),
+                 cudaMemcpyDeviceToDevice);
+        }
+
         if (cpu_batch > 0) {
-            LOG_DEBUG_FMT("[DetectionInfer] CPU path: {} frames (pinned memory)", cpu_batch);
-
-            int hw = input_height_ * input_width_;
-            int batch_stride = 3 * hw;
-            size_t alloc_size = cpu_batch * batch_stride * sizeof(float);
-
-            // RAII 管理临时缓冲区，避免异常时泄露
-            std::unique_ptr<float, decltype(&free)> host_input_heap(
-                h_pinned_input_ ? nullptr : static_cast<float*>(malloc(alloc_size)),
-                free
-            );
-
-            float* host_input = h_pinned_input_ ? h_pinned_input_ : host_input_heap.get();
+            // 纯 GPU 管线不占用大块锁页主存。首次遇到 CPU 帧后复用输入区，
+            // 锁页失败则保留普通主存，直到本批流同步完成。
+            if (!h_pinned_input_ && h_input_host_.empty() &&
+                cudaMallocHost(&h_pinned_input_, input_size_) != cudaSuccess) {
+                LOG_WARN("[DetectionInfer] Using pageable input buffer");
+                h_input_host_.resize(input_size_ / sizeof(float));
+            }
+            float* host_input = h_pinned_input_ ? h_pinned_input_ : h_input_host_.data();
 
             for (int i = 0; i < cpu_batch; ++i) {
                 int orig_idx = cpu_indices[i];
                 const cv::Mat& image = *frames[orig_idx]->mat;
-                const float* img_ptr = image.ptr<float>();
+                if (image.cols != input_width_ || image.rows != input_height_) {
+                    return batchFailure("unexpected CPU input dimensions");
+                }
                 float* batch_ptr = host_input + i * batch_stride;
 
                 // HWC → NCHW
                 for (int h = 0; h < input_height_; ++h) {
+                    const float* img_ptr = image.ptr<float>(h);
                     for (int w = 0; w < input_width_; ++w) {
-                        int src_idx = (h * input_width_ + w) * 3;
+                        int src_idx = w * 3;
                         int dst_idx = h * input_width_ + w;
                         batch_ptr[0 * hw + dst_idx] = img_ptr[src_idx + 2]; // R
                         batch_ptr[1 * hw + dst_idx] = img_ptr[src_idx + 1]; // G
@@ -611,55 +581,16 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
                 }
             }
 
-            size_t gpu_offset = gpu_batch * batch_stride * sizeof(float);
-            cudaMemcpyAsync(static_cast<char*>(d_input_) + gpu_offset,
-                            host_input,
-                            alloc_size,
-                            cudaMemcpyHostToDevice, transfer_stream_);
+            copy(input + gpu_batch * batch_stride, host_input,
+                 cpu_batch * batch_stride * sizeof(float), cudaMemcpyHostToDevice);
         }
 
-        // 等待传输完成后再推理
-        cudaStreamSynchronize(transfer_stream_);
-
-        // 设置 Tensor 地址并执行推理（通过 HAL 接口）
-        engine_->setInputTensor(input_name_, zero_copy_input ? d_ptrs[0] : d_input_);
-        engine_->setOutputTensor(boxes_name_, d_boxes_);
-        engine_->setOutputTensor(scores_name_, d_scores_);
-        engine_->setOutputTensor(classes_name_, d_classes_);
-        engine_->setOutputTensor(batch_ids_name_, d_batch_ids_);
-        engine_->setOutputTensor(num_dets_name_, d_num_dets_);
-
-        // ============================================================
-        // 推理执行 - 优先使用 CUDA Graph
-        // ============================================================
-        auto t0 = std::chrono::high_resolution_clock::now();
-
-        if (cuda_graph_ready_ && cuda_graph_batch_size_ == valid_batch) {
-            if (!executeCudaGraph()) {
-                LOG_WARN_FMT("[DetectionInfer] CUDA Graph execution failed, fallback to normal");
-                if (!engine_->inferAsync(compute_stream_)) {
-                    LOG_ERROR_FMT("[DetectionInfer] inferAsync failed for batch={}", valid_batch);
-                    return batchFailure("inferAsync failed for batch=" +
-                                        std::to_string(valid_batch));
-                }
-                engine_->synchronize(compute_stream_);
-            }
-        } else {
-            if (!engine_->inferAsync(compute_stream_)) {
-                LOG_ERROR_FMT("[DetectionInfer] inferAsync failed for batch={}", valid_batch);
-                return batchFailure("inferAsync failed for batch=" +
-                                    std::to_string(valid_batch));
-            }
-            engine_->synchronize(compute_stream_);
+        const bool use_graph = cuda_graph_ready_ && cuda_graph_batch_size_ == valid_batch;
+        const bool launched = use_graph && executeCudaGraph();
+        if (!launched && !engine_->inferAsync(compute_stream_)) {
+            return batchFailure("inferAsync failed for batch=" + std::to_string(valid_batch));
         }
 
-        auto t1 = std::chrono::high_resolution_clock::now();
-        float infer_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
-        LOG_DEBUG_FMT("[DetectionInfer] Inference time: {:.2f}ms (batch={})", infer_ms, valid_batch);
-
-        // ============================================================
-        // 后处理 - 使用 Pinned Memory 加速 D2H 传输
-        // ============================================================
         int64_t* num_dets_ptr = h_pinned_num_dets_ ? h_pinned_num_dets_ : &h_num_dets_;
         float* boxes_ptr = h_pinned_boxes_ ? h_pinned_boxes_ : h_boxes_.data();
         float* scores_ptr = h_pinned_scores_ ? h_pinned_scores_ : h_scores_.data();
@@ -668,22 +599,17 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
 
         // 一次性把 num_dets + 最大输出全拷回（最多 ~200 条/帧，几 KB），
         // 只做一次 stream sync，避免原来“先等 num_dets、再拷输出、再等”两次同步。
-        int max_total_dets = max_batch_size_.load() * MAX_DETS;
-        cudaMemcpyAsync(num_dets_ptr, d_num_dets_, sizeof(int64_t),
-                        cudaMemcpyDeviceToHost, transfer_stream_);
-        cudaMemcpyAsync(boxes_ptr, d_boxes_,
-                        static_cast<size_t>(max_total_dets) * 4 * sizeof(float),
-                        cudaMemcpyDeviceToHost, transfer_stream_);
-        cudaMemcpyAsync(scores_ptr, d_scores_,
-                        static_cast<size_t>(max_total_dets) * sizeof(float),
-                        cudaMemcpyDeviceToHost, transfer_stream_);
-        cudaMemcpyAsync(classes_ptr, d_classes_,
-                        static_cast<size_t>(max_total_dets) * sizeof(int64_t),
-                        cudaMemcpyDeviceToHost, transfer_stream_);
-        cudaMemcpyAsync(batch_ids_ptr, d_batch_ids_,
-                        static_cast<size_t>(max_total_dets) * sizeof(int64_t),
-                        cudaMemcpyDeviceToHost, transfer_stream_);
-        cudaStreamSynchronize(transfer_stream_);
+        const int max_total_dets = valid_batch * MAX_DETS;
+        copy(num_dets_ptr, d_num_dets_, sizeof(int64_t), cudaMemcpyDeviceToHost);
+        copy(boxes_ptr, d_boxes_, max_total_dets * 4 * sizeof(float), cudaMemcpyDeviceToHost);
+        copy(scores_ptr, d_scores_, max_total_dets * sizeof(float), cudaMemcpyDeviceToHost);
+        copy(classes_ptr, d_classes_, max_total_dets * sizeof(int64_t), cudaMemcpyDeviceToHost);
+        copy(batch_ids_ptr, d_batch_ids_, max_total_dets * sizeof(int64_t), cudaMemcpyDeviceToHost);
+        const auto status = cudaStreamSynchronize(compute_stream_);
+        pending.stream = nullptr;
+        if (status != cudaSuccess) {
+            return batchFailure(std::string("CUDA inference failed: ") + cudaGetErrorString(status));
+        }
 
         int total_dets = static_cast<int>(*num_dets_ptr);
         h_num_dets_ = *num_dets_ptr;
@@ -997,6 +923,15 @@ std::vector<std::vector<core::InferenceResultPacket::BBox>> DetectionInferNode::
 // CUDA Graph 捕获 - 消除 kernel launch overhead
 // ============================================================
 #ifdef WITH_CUDA
+bool DetectionInferNode::bindCudaTensors(void* input) {
+    return engine_->setInputTensor(input_name_, input)
+        && engine_->setOutputTensor(boxes_name_, d_boxes_)
+        && engine_->setOutputTensor(scores_name_, d_scores_)
+        && engine_->setOutputTensor(classes_name_, d_classes_)
+        && engine_->setOutputTensor(batch_ids_name_, d_batch_ids_)
+        && engine_->setOutputTensor(num_dets_name_, d_num_dets_);
+}
+
 bool DetectionInferNode::captureCudaGraph(int batch_size) {
 #ifdef WITH_TENSORRT
     auto* raw_context = graph_engine_ ? static_cast<nvinfer1::IExecutionContext*>(graph_engine_->getRawContext()) : nullptr;
@@ -1011,63 +946,24 @@ bool DetectionInferNode::captureCudaGraph(int batch_size) {
             return false;
         }
 
-        // 设置 tensor 地址
-        engine_->setInputTensor(input_name_, d_input_);
-        engine_->setOutputTensor(boxes_name_, d_boxes_);
-        engine_->setOutputTensor(scores_name_, d_scores_);
-        engine_->setOutputTensor(classes_name_, d_classes_);
-        engine_->setOutputTensor(batch_ids_name_, d_batch_ids_);
-        engine_->setOutputTensor(num_dets_name_, d_num_dets_);
+        if (!bindCudaTensors(d_input_)) return false;
 
-        // TRT 10.3: 使用 updateDeviceMemorySizeForShapes 获取实际所需大小（含 activation + scratch）
-        size_t actual_mem_size = graph_engine_->updateDeviceMemorySizeForShapes();
-        size_t static_mem_size = graph_engine_->getDeviceMemorySize();
-        size_t workspace_size = (actual_mem_size > 0) ? actual_mem_size : static_mem_size;
-
-        LOG_INFO_FMT("[DetectionInfer] CUDA Graph: workspace size: static={}KB, actual={}KB",
-                     static_mem_size / 1024, actual_mem_size / 1024);
-
-        // 预分配 workspace，避免 enqueueV3 在 capture 期间调用 cudaMallocAsync
-        void* d_workspace = nullptr;
-        if (workspace_size > 0) {
-            // 多分配 256MB 作为安全余量，应对 TRT 内部额外分配
-            size_t alloc_size = workspace_size + 256 * 1024 * 1024;
-            cudaError_t err = cudaMalloc(&d_workspace, alloc_size);
-            if (err != cudaSuccess) {
-                LOG_ERROR_FMT("[DetectionInfer] CUDA Graph: cudaMalloc workspace failed ({}KB): {}",
-                              alloc_size / 1024, cudaGetErrorString(err));
-                return false;
-            }
-            // 使用 setDeviceMemoryV2 设置内存和大小
-            if (!graph_engine_->setDeviceMemoryV2(d_workspace, static_cast<int64_t>(alloc_size))) {
-                LOG_ERROR_FMT("[DetectionInfer] CUDA Graph: setDeviceMemoryV2 failed");
-                cudaFree(d_workspace);
+        // TrtCore 已绑定覆盖所有 profile 的常驻工作区，生命周期长于 graph。
+        // 捕获及失败回退共用同一地址，避免二次分配和重绑。
+        // 预热两次，确保首次执行触发的内部初始化在捕获前完成。
+        for (int i = 0; i < 2; ++i) {
+            if (!raw_context->enqueueV3(compute_stream_) ||
+                cudaStreamSynchronize(compute_stream_) != cudaSuccess) {
+                LOG_ERROR("[DetectionInfer] CUDA Graph warmup failed");
                 return false;
             }
         }
-
-        // warmup: enqueueV3 首次调用可能触发内部初始化
-        if (!raw_context->enqueueV3(compute_stream_)) {
-            LOG_ERROR_FMT("[DetectionInfer] CUDA Graph warmup enqueueV3 failed");
-            if (d_workspace) cudaFree(d_workspace);
-            return false;
-        }
-        cudaStreamSynchronize(compute_stream_);
-
-        // 二次 warmup: 确保所有内部状态已初始化
-        if (!raw_context->enqueueV3(compute_stream_)) {
-            LOG_ERROR_FMT("[DetectionInfer] CUDA Graph second warmup enqueueV3 failed");
-            if (d_workspace) cudaFree(d_workspace);
-            return false;
-        }
-        cudaStreamSynchronize(compute_stream_);
 
         // 开始捕获 CUDA Graph
         cudaError_t begin_err = cudaStreamBeginCapture(compute_stream_, cudaStreamCaptureModeGlobal);
         if (begin_err != cudaSuccess) {
             LOG_ERROR_FMT("[DetectionInfer] CUDA Graph: beginCapture failed: {} — disabling CUDA Graph",
                           cudaGetErrorString(begin_err));
-            if (d_workspace) cudaFree(d_workspace);
             return false;
         }
 
@@ -1082,7 +978,6 @@ bool DetectionInferNode::captureCudaGraph(int batch_size) {
             cudaGraph_t partial = nullptr;
             cudaStreamEndCapture(compute_stream_, &partial);
             if (partial) cudaGraphDestroy(partial);
-            if (d_workspace) cudaFree(d_workspace);
             return false;
         }
 
@@ -1094,7 +989,6 @@ bool DetectionInferNode::captureCudaGraph(int batch_size) {
                 cudaGraphDestroy(cuda_graph_);
                 cuda_graph_ = nullptr;
             }
-            if (d_workspace) cudaFree(d_workspace);
             return false;
         }
 
@@ -1106,18 +1000,13 @@ bool DetectionInferNode::captureCudaGraph(int batch_size) {
                 cudaGraphDestroy(cuda_graph_);
                 cuda_graph_ = nullptr;
             }
-            if (d_workspace) cudaFree(d_workspace);
             return false;
         }
 
-        // workspace 指针需要在 graph 执行期间保持有效，不能在这里释放
-        // 它会在 destroyCudaGraph() 时释放
-        cuda_graph_workspace_ = d_workspace;
         cuda_graph_batch_size_ = batch_size;
         cuda_graph_ready_ = true;
 
-        LOG_INFO_FMT("[DetectionInfer] CUDA Graph captured and instantiated for batch_size={} (workspace={}KB, alloc={}KB)",
-                     batch_size, workspace_size / 1024, (workspace_size + 256 * 1024 * 1024) / 1024);
+        LOG_INFO_FMT("[DetectionInfer] CUDA Graph captured for batch_size={}", batch_size);
         return true;
 
     } catch (const std::exception& e) {
@@ -1138,7 +1027,6 @@ bool DetectionInferNode::executeCudaGraph() {
         LOG_ERROR_FMT("[DetectionInfer] CUDA Graph launch failed: {}", cudaGetErrorString(err));
         return false;
     }
-    cudaStreamSynchronize(compute_stream_);
     return true;
 }
 
@@ -1151,10 +1039,6 @@ void DetectionInferNode::destroyCudaGraph() {
         cudaGraphDestroy(cuda_graph_);
         cuda_graph_ = nullptr;
     }
-    if (cuda_graph_workspace_) {
-        cudaFree(cuda_graph_workspace_);
-        cuda_graph_workspace_ = nullptr;
-    }
     cuda_graph_ready_ = false;
     cuda_graph_batch_size_ = 0;
 }
@@ -1164,22 +1048,12 @@ void DetectionInferNode::destroyCudaGraph() {
 // ============================================================
 bool DetectionInferNode::allocatePinnedMemory() {
     int max_batch = max_batch_size_.load();
-    int hw = input_height_ * input_width_;
-    int batch_stride = 3 * hw;
-
-    size_t input_bytes = static_cast<size_t>(max_batch) * batch_stride * sizeof(float);
     size_t boxes_bytes = static_cast<size_t>(max_batch) * MAX_DETS * 4 * sizeof(float);
     size_t scores_bytes = static_cast<size_t>(max_batch) * MAX_DETS * sizeof(float);
     size_t classes_bytes = static_cast<size_t>(max_batch) * MAX_DETS * sizeof(int64_t);
     size_t batch_ids_bytes = static_cast<size_t>(max_batch) * MAX_DETS * sizeof(int64_t);
 
     cudaError_t err;
-
-    err = cudaMallocHost(&h_pinned_input_, input_bytes);
-    if (err != cudaSuccess) {
-        LOG_WARN_FMT("[DetectionInfer] Failed to allocate pinned input memory, fallback to regular");
-        h_pinned_input_ = nullptr;
-    }
 
     err = cudaMallocHost(&h_pinned_boxes_, boxes_bytes);
     if (err != cudaSuccess) {
@@ -1211,7 +1085,8 @@ bool DetectionInferNode::allocatePinnedMemory() {
         h_pinned_num_dets_ = nullptr;
     }
 
-    bool success = (h_pinned_input_ != nullptr);
+    bool success = h_pinned_boxes_ && h_pinned_scores_ && h_pinned_classes_
+        && h_pinned_batch_ids_ && h_pinned_num_dets_;
     LOG_INFO_FMT("[DetectionInfer] Pinned memory allocated: {}", success ? "SUCCESS" : "PARTIAL");
     return success;
 }
@@ -1341,6 +1216,11 @@ bool DetectionInferNode::initEngine(const std::string& engine_path) {
                      engine_->getBackendName(), shared_engine_ ? "yes" : "no");
 
         int max_batch = max_batch_size_.load();
+        if (graph_engine_) {
+            // 池在模型加载后才能取得 profile 上限。提前收敛节点缓冲区和本地凑批上限。
+            max_batch = std::min(max_batch, engine_->getMaxSupportedBatchSize());
+            max_batch_size_ = max_batch;
+        }
         out_boxes_size_ = static_cast<size_t>(max_batch) * MAX_DETS * 4 * sizeof(float);
         out_scores_size_ = static_cast<size_t>(max_batch) * MAX_DETS * sizeof(float);
         out_classes_size_ = static_cast<size_t>(max_batch) * MAX_DETS * sizeof(int64_t);
@@ -1348,9 +1228,10 @@ bool DetectionInferNode::initEngine(const std::string& engine_path) {
         out_num_dets_size_ = sizeof(int64_t);
 
 #ifdef WITH_CUDA
-        // 创建双流架构
-        cudaStreamCreateWithFlags(&compute_stream_, cudaStreamNonBlocking);
-        cudaStreamCreateWithFlags(&transfer_stream_, cudaStreamNonBlocking);
+        if (cudaStreamCreateWithFlags(&compute_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+            LOG_ERROR("[DetectionInfer] Failed to create CUDA stream");
+            return false;
+        }
 
         // 计算缓冲区大小
         input_size_ = static_cast<size_t>(max_batch) * 3 * input_height_ * input_width_ * sizeof(float);
@@ -1373,9 +1254,9 @@ bool DetectionInferNode::initEngine(const std::string& engine_path) {
             captureCudaGraph(max_batch);
         }
 
-        LOG_INFO_FMT("[DetectionInfer] Engine initialized: {} (max_batch={}, max_dets={}, streams=2, pinned={}, cuda_graph={})",
+        LOG_INFO_FMT("[DetectionInfer] Engine initialized: {} (max_batch={}, max_dets={}, streams=1, pinned_outputs={}, cuda_graph={})",
                      engine_path, max_batch, MAX_DETS,
-                     h_pinned_input_ ? "ON" : "OFF",
+                     h_pinned_boxes_ ? "ON" : "OFF",
                      cuda_graph_ready_ ? "READY" : "OFF");
 #else
         // 主机引擎路径（RKNN / Ascend 等）：引擎自管输出内存，

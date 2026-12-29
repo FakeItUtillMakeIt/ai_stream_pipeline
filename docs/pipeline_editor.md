@@ -9,23 +9,9 @@
 
 ## 1. 快速开始
 
-### 生产（同源，推荐）
-```bash
-cd web/pipeline-editor
-npm install
-npm run build          # 产出 dist/
-cd ../..
-# 起 API 服务，顺带同源托管编辑器
-AI_STREAM_WEB_ROOT=./web/pipeline-editor/dist ./build/src/http/http_server 0.0.0.0 8080
-```
-浏览器打开 `http://<主机IP>:8080/` 即是编辑器；它与 API 同源，**无跨域问题**。
-
-### 开发（热更新）
-```bash
-cd web/pipeline-editor && npm run dev     # 默认 http://localhost:5173
-```
-`vite.config.ts` 已把 `/api`、`/health` 代理到 `http://127.0.0.1:8080`，所以本地另起
-`http_server`（默认 8080）即可联调，无需配 CORS。
+- **开发与热更新**。按 [README 手动启动](../readme.md#手动启动)启动 C++ 后端和 Vite，打开 [5173 开发页面](http://127.0.0.1:5173/)。Vite 将 `/api`、`/health`、`/agent` 代理到 8080，`/live` 代理到 8888。
+- **静态部署**。按[静态页面](./startup.md#静态页面)构建 `dist`，通过 `AI_STREAM_WEB_ROOT` 指定目录，打开 [8080 静态页面](http://127.0.0.1:8080/)。
+- **使用助手**。在后端启用 Agent 代理，另起 [Python Agent](./startup.md#4-python-agent)。两种页面共用同一组后端登录令牌。
 
 ---
 

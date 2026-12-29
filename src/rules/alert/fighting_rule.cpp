@@ -62,7 +62,7 @@ namespace ai_stream
                 bool now_fight = false;
                 for (const auto &action_result : packet->action_results)
                 {
-                    LOG_INFO_FMT("FightingRule::onPreProcess() action_result.action_label: {}", action_result.action_label);
+                    LOG_DEBUG_FMT("FightingRule::onPreProcess() action_result.action_label: {}", action_result.action_label);
                     if (action_result.action_label == alertTypeMap[AlertType::FIGHTING])
                         now_fight = true;
                 }
@@ -84,7 +84,7 @@ namespace ai_stream
                 if (detection.class_name == "person")
                     person_boxes.push_back(detection);
             }
-            LOG_INFO_FMT("FightingRule::onPreProcess() person_boxes.size(): {}", person_boxes.size());
+            LOG_DEBUG_FMT("FightingRule::onPreProcess() person_boxes.size(): {}", person_boxes.size());
             if (person_boxes.empty())
             {
                 return;

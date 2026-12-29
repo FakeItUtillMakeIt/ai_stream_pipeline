@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 using namespace ai_stream;
@@ -95,7 +96,8 @@ TEST(AiSamplerTest, PreprocessBypassesDecidedSkipForCpuBgr) {
         {"queue", {{"capacity", 64}}}
     };
     ASSERT_TRUE(pre->configure("pre", params));
-    pre->addDownstream(collect);
+    // 模拟推理下游，避免广播时裁掉预处理生成的 GPU 张量。
+    pre->addDownstream(collect, /*gpu_needed=*/true);
     ASSERT_TRUE(collect->start());
     ASSERT_TRUE(pre->start());
 
@@ -110,6 +112,8 @@ TEST(AiSamplerTest, PreprocessBypassesDecidedSkipForCpuBgr) {
 
     auto out = std::dynamic_pointer_cast<core::VideoFramePacket>(collect->packets().back());
     ASSERT_NE(out, nullptr);
+    EXPECT_EQ(out, skipped);
+    ASSERT_NE(out->mat, nullptr);
     EXPECT_EQ(out->mat->cols, 128);
     EXPECT_EQ(out->mat->rows, 128);
 
@@ -123,8 +127,22 @@ TEST(AiSamplerTest, PreprocessBypassesDecidedSkipForCpuBgr) {
     ASSERT_TRUE(collect->waitFor(2));
     out = std::dynamic_pointer_cast<core::VideoFramePacket>(collect->packets().back());
     ASSERT_NE(out, nullptr);
-    EXPECT_EQ(out->mat->cols, 640);
-    EXPECT_EQ(out->mat->rows, 640);
+    EXPECT_TRUE(out->ai_sample_decided);
+    EXPECT_TRUE(out->ai_sample);
+    EXPECT_EQ(out->width, 640);
+    EXPECT_EQ(out->height, 640);
+    EXPECT_EQ(out->source_mat, sampled->mat);
+    if (out->is_gpu) {
+        // NPP 将缩放后的张量写入显存，mat 保留输入的 BGR 原图。
+        EXPECT_EQ(out->mat, sampled->mat);
+        EXPECT_NE(out->d_ptr, nullptr);
+        EXPECT_EQ(out->d_width, 640);
+        EXPECT_EQ(out->d_height, 640);
+    } else {
+        ASSERT_NE(out->mat, nullptr);
+        EXPECT_EQ(out->mat->cols, 640);
+        EXPECT_EQ(out->mat->rows, 640);
+    }
 
     pre->stop();
     collect->stop();
@@ -154,4 +172,32 @@ TEST(AiSamplerTest, DisabledLeavesLegacyDecisionUnset) {
     ASSERT_NE(frame, nullptr);
     EXPECT_FALSE(frame->ai_sample_decided);
     EXPECT_TRUE(frame->ai_sample);
+}
+
+TEST(AiSamplerTest, RepeatedZeroTimestampsStillRespectSamplingInterval) {
+    auto& scheduler = core::InferenceScheduler::instance();
+    scheduler.reset();
+    scheduler.registerNode("", "det", 1, 10, 1);
+    scheduler.tick(1000, 100, 8000, 10, 100, 16);
+
+    struct Sampler : AiSamplerNode { using AiSamplerNode::processPacket; };
+    Sampler sampler;
+    ASSERT_TRUE(sampler.configure("sampler", {{"detector_node", "det"}}));
+    auto sample = [&](int64_t pts = 0) {
+        auto frame = makeFrame(0);
+        frame->timestamp_ms = pts;
+        sampler.processPacket(frame);
+        EXPECT_TRUE(frame->ai_sample_decided);
+        EXPECT_EQ(frame->timestamp_ms, pts);
+        return frame->ai_sample;
+    };
+    EXPECT_TRUE(sample());
+    EXPECT_FALSE(sample());
+    std::this_thread::sleep_for(std::chrono::milliseconds(110));
+    EXPECT_TRUE(sample());
+    EXPECT_FALSE(sample(50000));
+    EXPECT_FALSE(sample());
+    EXPECT_FALSE(sample(50040));
+    EXPECT_TRUE(sample(50140));
+    scheduler.reset();
 }

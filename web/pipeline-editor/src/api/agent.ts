@@ -1,3 +1,4 @@
+import { fetchText, RequestTimeout } from './request';
 import type { ApiSettings } from './client';
 
 // ===== Agent API 契约（与 agent 服务 / C++ /agent 代理对齐）=====
@@ -182,28 +183,21 @@ async function call(
   signal?: AbortSignal,
 ): Promise<RawResponse> {
   let res: Response;
+  let text: string;
   try {
-    res = await fetch(agentUrl(settings, path), {
+    ({ res, text } = await fetchText(agentUrl(settings, path), {
       method,
       headers: requestHeaders(settings, body !== undefined),
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal,
-    });
+    }, method === 'GET' ? 5000 : 60000));
   } catch (err) {
     if (isAbortError(err)) throw err;
+    if (err instanceof RequestTimeout) throw new AgentRequestError('request_timeout', err.message, 0);
     throw new AgentRequestError('network_error', '无法连接助手服务', 0);
   }
 
   const requestId = res.headers?.get?.('x-request-id') || undefined;
-
-  let text = '';
-  try {
-    text = await res.text();
-  } catch (err) {
-    if (isAbortError(err)) throw err;
-    throw new AgentRequestError('network_error', '读取助手响应失败', res.status, requestId);
-  }
-
   let parsed: unknown;
   if (text.trim()) {
     try {

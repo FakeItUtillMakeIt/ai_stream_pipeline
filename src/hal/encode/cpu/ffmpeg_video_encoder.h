@@ -21,6 +21,10 @@ public:
     bool open(const VideoEncoderConfig& config) override;
     bool encode(const uint8_t* yuv420p, size_t size, int64_t pts,
                 std::vector<EncodedPacket>& packets) override;
+    bool acceptsBgrInput() const override { return true; }
+    bool encodeBgr(const uint8_t* bgr, int width, int height, int step,
+                   int64_t pts, std::vector<EncodedPacket>& packets) override;
+    bool flush(std::vector<EncodedPacket>& packets) override;
     void requestKeyframe() override { force_keyframe_ = true; }
     void close() override;
 
@@ -33,7 +37,11 @@ public:
     bool isAvailable() const override { return true; }
 
 private:
+    bool submitFrame(int64_t pts, std::vector<EncodedPacket>& packets);
+    bool receivePackets(std::vector<EncodedPacket>& packets);
     void destroy();
+
+    SwsContext* scaler_ = nullptr;
 
     AVCodecContext* codec_ctx_ = nullptr;
     AVFrame* frame_ = nullptr;

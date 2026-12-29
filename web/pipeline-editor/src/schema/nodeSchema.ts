@@ -46,7 +46,9 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     label: 'RTSP源', category: 'source', color: '#2f6fb0',
     fields: {
       url: { type: 'string', label: 'RTSP地址', required: true, hint: 'rtsp://...' },
-      skip_frames: { type: 'int', label: '跳帧', default: 1, min: 1 },
+      skip_frames: { type: 'int', label: '抽帧间隔', default: 1, min: 1, hint: '解码后每 N 帧输出一帧，1 表示全帧输出。' },
+      io_timeout_ms: { type: 'int', label: '视频超时 (ms)', default: 10000, min: 500, max: 300000, hint: '连接、探测或等待有效视频的超时。建议大于摄像头的关键帧间隔。' },
+      reconnect_attempts: { type: 'int', label: '断流重试次数', default: 10, min: -1, max: 1000000, hint: '启动成功后生效。-1 持续重试，0 断流即结束。收到关键帧后重置次数。' },
     },
   },
   file_source: {
@@ -67,7 +69,9 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       output_bgr: { type: 'bool', label: '输出BGR', default: true,
         hint: 'CPU BGR；与“输出NV12”二选一。pose/VLM 等节点仍依赖 BGR' },
       output_nv12: { type: 'bool', label: '输出NV12(GPU预处理直通)', default: false,
-        hint: 'NV12 直通到 NPP 预处理，最省 CPU；需关闭“输出BGR”。双平面媒体链路在 frame_tee 前加 media_color 做唯一一次 NV12→BGR' },
+        hint: '仅输出 NV12 时请关闭“输出BGR”。媒体与 AI 分路时，在 frame_tee 前加 media_color 复用颜色转换结果。' },
+      gpu_nv12_only: { type: 'bool', label: '仅保留 GPU NV12', default: false,
+        hint: '在 NVDEC 硬解码、开启输出 NV12 且关闭输出 BGR 时生效。下游需要主存 NV12 时请关闭。' },
       hw_decoder_type: { type: 'enum', label: '硬解类型', values: ['', 'h264_cuvid', 'hevc_cuvid'] },
     },
   },
@@ -256,7 +260,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     label: '画面绘制(OSD)', category: 'draw', color: '#69c',
     fields: {
       snapshot: { type: 'object', label: 'snapshot', fields: { enabled: { type: 'bool', label: '启用' }, interval: { type: 'int', label: '间隔帧', min: 1 }, dir: { type: 'path', label: '目录' } }, default: { enabled: false, interval: 100, dir: './draw_snapshot/' } },
-      panel: { type: 'object', label: 'panel', fields: { enabled: { type: 'bool', label: '启用' } }, default: { enabled: true } },
+      panel: { type: 'object', label: '告警面板', fields: { enabled: { type: 'bool', label: '启用' } }, default: { enabled: true } },
     },
   },
 
@@ -266,6 +270,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     fields: {
       output_url: { type: 'string', label: '推流地址', required: true, hint: 'rtmp://...' },
       play_url: { type: 'string', label: '播放地址(HLS)', hint: '示例 mediamtx HLS: http://<IP>:8888/live/<stream>/index.m3u8 ｜ 预览页当前支持 HLS(.m3u8) 与 mp4；WHEP/WebRTC 暂未接入' },
+      io_timeout_ms: { type: 'int', label: '推流超时 (ms)', default: 5000, min: 500, max: 300000, hint: '限制 RTMP 连接和单次写入的等待时间。超时后自动重连，本地录像继续接收编码帧。' },
       encoder: { type: 'enum', label: '编码器', values: ['libx264', 'h264_nvenc', 'auto'] },
       bitrate: { type: 'int', label: '码率(kbps)', default: 4000 },
       output_width: { type: 'int', label: '输出宽', default: 1280 },

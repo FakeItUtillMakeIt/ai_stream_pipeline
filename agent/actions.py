@@ -130,6 +130,8 @@ def _friendly_backend_error(exc: BackendError) -> str:
         return "目标不存在或已被删除"
     if exc.status in {401, 403}:
         return "没有权限执行该操作"
+    if exc.status == 409:
+        return "状态已变化，请刷新后重新检查"
     if exc.status == 429:
         return "请求过于频繁，请稍后重试"
     if exc.status >= 500:
@@ -449,6 +451,12 @@ class ActionStore:
                 return "noop", {
                     "status": "noop",
                     "message": NOOP_MESSAGES[action.tool],
+                }
+
+            if alert.get("proc") != "new":
+                return "failed", {
+                    "status": "failed",
+                    "message": "告警状态已变化，已保留现有处理结果",
                 }
 
         payload = copy.deepcopy(action.args)

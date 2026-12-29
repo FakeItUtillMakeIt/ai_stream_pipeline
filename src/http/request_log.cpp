@@ -6,6 +6,9 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <chrono>
+#include <cstdio>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -14,7 +17,7 @@ namespace http {
 
 namespace {
 // 只保留安全字符做文件名，避免 id 里带 '/'、'..' 造成路径穿越。
-std::string sanitize(const std::string& s)
+std::string legacyName(const std::string& s)
 {
     std::string out;
     out.reserve(s.size());
@@ -27,64 +30,119 @@ std::string sanitize(const std::string& s)
     if (out.empty()) out = "pipeline";
     return out;
 }
+// 对每个非文件名字符逐字节转义（包括 % 和 ~），保留不同 ID 的一一对应关系。
+std::string encodedName(const std::string& id) {
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string name;
+    for (unsigned char c : id) {
+        if (std::isalnum(c) || c == '_' || c == '-' || c == '.') {
+            name += c;
+        } else {
+            name += '%';
+            name += hex[c >> 4];
+            name += hex[c & 15];
+        }
+    }
+    return name;
+}
+
+bool writeConfig(const fs::path& path, const nlohmann::json& body) {
+    const auto data = body.dump(2);
+    auto tmp = (path.parent_path() / ".config-XXXXXX").string();
+    int fd = ::mkstemp(tmp.data());
+    if (fd < 0) return false;
+    bool ok = false;
+    if (auto* out = ::fdopen(fd, "w")) {
+        const bool written = std::fwrite(data.data(), 1, data.size(), out) == data.size();
+        ok = std::fclose(out) == 0 && written;
+    } else {
+        ::close(fd);
+    }
+    if (ok && std::rename(tmp.c_str(), path.c_str()) == 0) return true;
+    std::remove(tmp.c_str());
+    return false;
+}
+
+nlohmann::json readConfig(const fs::path& path, const std::string& id) {
+    std::ifstream in(path);
+    if (!in) return nullptr;
+    auto cfg = nlohmann::json::parse(in, nullptr, false);
+    if (!cfg.is_object() || !cfg.contains("id") || cfg["id"] != id) return nullptr;
+    return normalizePipelineConfig(std::move(cfg));
+}
 }  // namespace
+
+nlohmann::json normalizePipelineConfig(nlohmann::json cfg) {
+    if (cfg.is_object() && !cfg.contains("graph") && cfg.contains("nodes")) {
+        nlohmann::json graph;
+        for (const auto* key : {"nodes", "edges"}) {
+            if (cfg.contains(key)) {
+                graph[key] = std::move(cfg[key]);
+                cfg.erase(key);
+            }
+        }
+        cfg["graph"] = std::move(graph);
+    }
+    return cfg;
+}
 
 RequestLog::RequestLog(std::string state_dir) : state_dir_(std::move(state_dir))
 {
     log_path_ = (fs::path(state_dir_) / "requests.log").string();
     std::error_code ec;
-    fs::create_directories(fs::path(state_dir_) / "pipelines", ec);
-    if (ec)
-        LOG_WARN_FMT("[RequestLog] cannot create state dir {}: {}", state_dir_, ec.message());
-    LOG_INFO_FMT("[RequestLog] state_dir={}", state_dir_);
+    for (const auto* subdir : {"pipelines", "drafts"}) {
+        fs::create_directories(fs::path(state_dir_) / subdir, ec);
+        if (ec) LOG_WARN_FMT("[RequestLog] Cannot create {}: {}", subdir, ec.message());
+    }
+    for (const auto& state : finalStates()) deployed_[state.id] = state.config;
 }
 
-std::string RequestLog::configPathImpl(const std::string& pipeline_id) const
-{
-    return (fs::path(state_dir_) / "pipelines" / (sanitize(pipeline_id) + ".json")).string();
-}
-
-std::string RequestLog::configPath(const std::string& pipeline_id) const
-{
-    return configPathImpl(pipeline_id);
-}
-
-std::string RequestLog::saveConfig(const std::string& pipeline_id, const nlohmann::json& build_body)
-{
-    const std::string path = configPathImpl(pipeline_id);
+std::string RequestLog::saveDraft(const std::string& id, const nlohmann::json& body) {
+    const auto path = fs::path(state_dir_) / "drafts" / (encodedName(id) + ".json");
     std::lock_guard<std::mutex> lock(mutex_);
-    std::ofstream out(path, std::ios::trunc);
-    if (!out) {
-        LOG_WARN_FMT("[RequestLog] 无法写配置文件 {}", path);
-        return {};
-    }
-    out << build_body.dump(2);
-    out.flush();
-    if (!out) {
-        LOG_WARN_FMT("[RequestLog] 写配置文件失败 {}", path);
-        return {};
-    }
-    return path;
+    return writeConfig(path, body) ? path.string() : std::string();
 }
 
-void RequestLog::append(const std::string& action, const std::string& pipeline_id,
-                        const std::string& config_path)
-{
+nlohmann::json RequestLog::configFor(const std::string& id, bool prefer_draft) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (prefer_draft) {
+        auto draft = readConfig(fs::path(state_dir_) / "drafts" / (encodedName(id) + ".json"), id);
+        if (!draft.is_null()) return draft;
+    }
+    auto it = deployed_.find(id);
+    if (it != deployed_.end()) return readConfig(it->second, id);
+    // 兼容旧版本中只保存过、尚无 build 日志的编辑稿。
+    if (prefer_draft) return readConfig(fs::path(state_dir_) / "pipelines" / (legacyName(id) + ".json"), id);
+    return nullptr;
+}
+
+bool RequestLog::record(const std::string& action, const std::string& id,
+                        const nlohmann::json* build_body) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = deployed_.find(id);
+    std::string path = it == deployed_.end() ? std::string() : it->second;
+    const auto name = encodedName(id);
+    if (build_body) {
+        // 两个文件交替使用。提交新日志前，旧日志指向的配置始终保持完整。
+        const auto prefix = (fs::path(state_dir_) / "pipelines" / name).string();
+        path = prefix + (path == prefix + "~0.json" ? "~1.json" : "~0.json");
+        if (!writeConfig(path, *build_body)) return false;
+    }
     nlohmann::json rec = {
         {"ts", std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::system_clock::now().time_since_epoch())
-                   .count()},
-        {"action", action},
-        {"id", pipeline_id},
-        {"config", config_path},
+                    std::chrono::system_clock::now().time_since_epoch()).count()},
+        {"action", action}, {"id", id}, {"config", path},
     };
-    std::lock_guard<std::mutex> lock(mutex_);
     std::ofstream out(log_path_, std::ios::app);
-    if (!out) {
-        LOG_WARN_FMT("[RequestLog] 无法写历史 {}", log_path_);
-        return;
+    out << rec.dump() << "\n";
+    out.close();
+    if (!out) return false;
+    if (build_body) {
+        deployed_[id] = path;
+        std::error_code ec;
+        fs::remove(fs::path(state_dir_) / "drafts" / (name + ".json"), ec);
     }
-    out << rec.dump() << "\n";   // 一条一行，最新在最后一行
+    return true;
 }
 
 RequestLog::LastRecord RequestLog::last() const
@@ -148,24 +206,6 @@ std::vector<RequestLog::PipelineState> RequestLog::finalStates() const
         }
     }
     return out;
-}
-
-nlohmann::json RequestLog::loadConfig(const std::string& path) const
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::ifstream in(path);
-    if (!in) {
-        LOG_WARN_FMT("[RequestLog] 配置文件不存在: {}", path);
-        return nullptr;
-    }
-    try {
-        nlohmann::json j;
-        in >> j;
-        return j;
-    } catch (const std::exception& e) {
-        LOG_WARN_FMT("[RequestLog] 配置文件解析失败 {}: {}", path, e.what());
-        return nullptr;
-    }
 }
 
 }  // namespace http

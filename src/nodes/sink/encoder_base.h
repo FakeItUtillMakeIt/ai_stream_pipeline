@@ -8,6 +8,8 @@
 #include <vector>
 #include <atomic>
 #include <functional>
+#include <deque>
+#include <utility>
 
 #include "ai_stream/hal/i_video_encoder.h"
 #include "ai_stream/core/packet.h"
@@ -32,7 +34,7 @@ namespace nodes {
 class EncoderBase {
 public:
     using EncodedPacketCallback =
-        std::function<void(const core::EncodedFramePacket&)>;
+        std::function<void(core::EncodedFramePacket&&)>;
 
     EncoderBase() = default;
     virtual ~EncoderBase();
@@ -50,6 +52,10 @@ public:
               int width, int height,
               int bitrate,
               const std::string& encoder_name = "libx264");
+
+    // 只编码并回调，不在编码线程中打开或写入容器。
+    bool initPackets(int width, int height, int bitrate, const std::string& encoder_name);
+    void requestKeyframe();
 
     // 复用已打开的编码器，切换到新的输出文件：
     // 结束上一个文件（若仍打开）→ 新建封装上下文/流 → 写文件头。
@@ -95,6 +101,8 @@ protected:
     int scale_src_width_ = 0;
     int scale_src_height_ = 0;
 
+    std::vector<uint8_t> packed_yuv_;  // 仅连续 I420 后端需要，跨帧复用
+
     // HAL 编码后端
     hal::VideoEncoderPtr hal_encoder_;
     std::string configEncoderName_;  // init() 传入的原始编码器名
@@ -103,6 +111,7 @@ protected:
     int width_ = 0;
     int height_ = 0;
     bool initialized_ = false;   // 编码器（codec/HAL/帧缓冲）已就绪
+    bool packets_only_ = false;
     bool file_open_ = false;     // 当前封装输出已打开并写入文件头
     std::atomic<bool> keyframe_requested_{false};
     int64_t file_pts_base_ = -1; // 当前文件首个包的 dts（用于时间戳归零）
@@ -111,7 +120,8 @@ protected:
     std::atomic<bool> flushed_{false};
 
     EncodedPacketCallback encoded_packet_callback_;
-    int64_t encode_timestamp_ms_ = 0;
+    // 异步编码的输出可能滞后多帧；按输入 PTS 找回告警时间。
+    std::deque<std::pair<int64_t, int64_t>> tap_timestamps_;
 };
 
 /**

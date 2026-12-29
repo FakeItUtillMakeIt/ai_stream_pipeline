@@ -1,3 +1,4 @@
+import { streamHealth } from '../api/streamHealth';
 import type { ReactNode } from 'react';
 import type { AgentCard, AgentLink, AgentPendingAction } from '../api/agent';
 import type { AgentUiState } from './agentState';
@@ -223,6 +224,10 @@ function pipeColumns(): Column[] {
     { key: 'id', label: '管线' },
     { key: 'state', label: '状态' },
     { key: 'fps', label: 'FPS' },
+    { key: 'streams', label: '连接', render: row => {
+      const stream = streamHealth(row.streams);
+      return stream ? <span title={stream.detail}>{stream.label}</span> : '—';
+    } },
     { key: 'encoder', label: '编码' },
     { key: 'last_error', label: '最近错误' },
   ];
@@ -338,6 +343,18 @@ function PipelineDetailCard({ data }: { data: unknown }) {
           ['problem_reasons', '问题原因'],
         ]}
       />
+      {records(d.streams).length > 0 && (
+        <Section title="流诊断">
+          <DataTable columns={[
+            { key: 'node_name', label: '节点' },
+            { key: 'stream_state', label: '连接', render: row => streamHealth([row])?.label || '—' },
+            { key: 'fps', label: 'FPS' },
+            { key: 'last_packet_age_ms', label: '距上次收发 (ms)' },
+            { key: 'reconnect_attempts', label: '重连次数' },
+            { key: 'dropped_packets', label: '累计丢包' },
+          ]} rows={records(d.streams)} />
+        </Section>
+      )}
       {sources.length > 0 && (
         <Section title="源">
           <DataTable

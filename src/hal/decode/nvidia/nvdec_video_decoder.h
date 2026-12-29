@@ -46,6 +46,7 @@ private:
     AVFrame* hw_frame_ = nullptr;
     AVPacket* packet_ = nullptr;
     AVBufferRef* hw_device_ctx_ = nullptr;
+    bool primary_context_ = false;
 
     bool initialized_ = false;
     bool cuda_initialized_ = false;

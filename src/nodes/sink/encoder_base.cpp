@@ -3,6 +3,7 @@
 #include "encoder_base.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 
+#include <algorithm>
 #include <cstring>
 #include <dlfcn.h>
 #include <vector>
@@ -54,12 +55,9 @@ bool EncoderBase::init(const std::string& output_url,
                        int width, int height,
                        int bitrate,
                        const std::string& encoder_name) {
-    width_ = width;
-    height_ = height;
-    configEncoderName_ = encoder_name;
-
-    LOG_INFO_FMT("[EncoderBase] Initializing: url={}, format={}, {}x{}, {}kbps, encoder={}",
-                 output_url, format_name, width, height, bitrate, encoder_name);
+    packets_only_ = false;
+    LOG_INFO_FMT("[EncoderBase] Initializing: format={}, {}x{}, {}kbps, encoder={}",
+                 format_name, width, height, bitrate, encoder_name);
 
     if (!openCodec(width, height, bitrate, encoder_name)) {
         close();
@@ -77,8 +75,22 @@ bool EncoderBase::init(const std::string& output_url,
     return true;
 }
 
+bool EncoderBase::initPackets(int width, int height, int bitrate, const std::string& encoder_name) {
+    if (!encoded_packet_callback_ || initialized_) return false;
+    packets_only_ = true;
+    if (!openCodec(width, height, bitrate, encoder_name)) {
+        close();
+        return false;
+    }
+    requestKeyframe();
+    return true;
+}
+
 bool EncoderBase::openCodec(int width, int height, int bitrate,
                             const std::string& encoder_name) {
+    width_ = width;
+    height_ = height;
+    configEncoderName_ = encoder_name;
     closed_ = false;
     flushed_ = false;
     legacy_codec_opened_ = false;
@@ -92,6 +104,12 @@ bool EncoderBase::openCodec(int width, int height, int bitrate,
     if (!openVideoCodec()) {
         LOG_ERROR("[EncoderBase] Failed to open video codec");
         return false;
+    }
+
+    // BGR 后端自行完成缩放和转换，无需再分配节点侧 YUV 帧及转换器。
+    if (hal_encoder_ && hal_encoder_->acceptsBgrInput()) {
+        initialized_ = true;
+        return true;
     }
 
     // 分配帧（YUV420P，编码输入统一格式）
@@ -128,7 +146,7 @@ bool EncoderBase::openCodec(int width, int height, int bitrate,
 
 bool EncoderBase::startFile(const std::string& output_url,
                             const std::string& format_name) {
-    if (!initialized_ || !codec_ctx_) {
+    if (!initialized_ || !codec_ctx_ || packets_only_) {
         LOG_ERROR("[EncoderBase] Codec not initialized");
         return false;
     }
@@ -157,11 +175,13 @@ bool EncoderBase::startFile(const std::string& output_url,
     flushed_ = false;
     file_pts_base_ = -1;
     // 复用编码器时，每个文件首帧强制关键帧，保证片段可独立解码
-    keyframe_requested_ = true;
-    if (hal_encoder_) {
-        hal_encoder_->requestKeyframe();
-    }
+    requestKeyframe();
     return true;
+}
+
+void EncoderBase::requestKeyframe() {
+    keyframe_requested_ = true;
+    if (hal_encoder_) hal_encoder_->requestKeyframe();
 }
 
 void EncoderBase::finishFile() {
@@ -465,23 +485,26 @@ bool EncoderBase::writeHeader() {
 
 bool EncoderBase::encodeFrame(const uint8_t* data, int width, int height,
                               int step, int64_t pts, int64_t timestamp_ms) {
-    encode_timestamp_ms_ = timestamp_ms;
     if (!data) {
         LOG_ERROR("[EncoderBase] Invalid input data");
         return false;
     }
-    if (width <= 0 || height <= 0 || step <= 0) {
+    if (width <= 0 || height <= 0 || step / 3 < width) {
         LOG_ERROR("[EncoderBase] Invalid input size");
         return false;
     }
-    if (!initialized_) {
+    if (!initialized_ || (!file_open_ && !packets_only_)) {
         LOG_ERROR("[EncoderBase] Not initialized");
         return false;
     }
-    if (hal_encoder_) {
-        return encodeViaHal(data, width, height, step, pts);
+    if (encoded_packet_callback_) {
+        // 后端丢帧或重写时间戳时也要限制历史长度。
+        constexpr size_t kMaxPendingTimestamps = 128;
+        if (tap_timestamps_.size() >= kMaxPendingTimestamps) tap_timestamps_.pop_front();
+        tap_timestamps_.emplace_back(pts, timestamp_ms);
     }
-    return encodeLegacy(data, width, height, step, pts);
+    return hal_encoder_ ? encodeViaHal(data, width, height, step, pts)
+                        : encodeLegacy(data, width, height, step, pts);
 }
 
 void EncoderBase::emitEncodedTap(const uint8_t* data, size_t size,
@@ -499,7 +522,16 @@ void EncoderBase::emitEncodedTap(const uint8_t* data, size_t size,
     tapped.height = height_;
     tapped.time_base_num = tb_num > 0 ? tb_num : 1;
     tapped.time_base_den = tb_den > 0 ? tb_den : 25;
-    tapped.timestamp_ms = encode_timestamp_ms_;
+    if (!tap_timestamps_.empty()) {
+        const auto match = std::find_if(tap_timestamps_.begin(), tap_timestamps_.end(),
+            [pts](const auto& entry) { return entry.first == pts; });
+        if (match != tap_timestamps_.end()) {
+            tapped.timestamp_ms = match->second;
+            tap_timestamps_.erase(match);
+        } else {
+            tapped.timestamp_ms = tap_timestamps_.back().second;
+        }
+    }
 
     size_t ed_size = 0;
     const uint8_t* ed = hal_encoder_ ? hal_encoder_->getExtradata(ed_size) : nullptr;
@@ -510,7 +542,7 @@ void EncoderBase::emitEncodedTap(const uint8_t* data, size_t size,
                                 codec_ctx_->extradata + codec_ctx_->extradata_size);
     }
 
-    encoded_packet_callback_(tapped);
+    encoded_packet_callback_(std::move(tapped));
 }
 
 SwsContext* EncoderBase::swsForInput(int width, int height) {
@@ -543,12 +575,10 @@ SwsContext* EncoderBase::swsForInput(int width, int height) {
 
 bool EncoderBase::encodeViaHal(const uint8_t* data, int width, int height,
                                int step, int64_t pts) {
-    // 后端支持 BGR 直入时完全跳过 CPU 色彩转换与平面拼包。
-    {
-        std::vector<hal::EncodedPacket> packets;
-        if (hal_encoder_->encodeBgr(data, width, height, step, pts, packets)) {
-            return muxPackets(packets, pts);
-        }
+    std::vector<hal::EncodedPacket> packets;
+    if (hal_encoder_->acceptsBgrInput()) {
+        return hal_encoder_->encodeBgr(data, width, height, step, pts, packets)
+            && muxPackets(packets, pts);
     }
 
     if (av_frame_make_writable(av_frame_) < 0) {
@@ -557,16 +587,16 @@ bool EncoderBase::encodeViaHal(const uint8_t* data, int width, int height,
     }
     SwsContext* sws = swsForInput(width, height);
     if (!sws) return false;
-    const uint8_t* src_data[1] = {data};
-    const int src_linesize[1] = {step};
-    sws_scale(sws, src_data, src_linesize, 0, height,
-              av_frame_->data, av_frame_->linesize);
+    const uint8_t* src_data[4] = {data};
+    const int src_linesize[4] = {step};
+    if (sws_scale(sws, src_data, src_linesize, 0, height,
+                  av_frame_->data, av_frame_->linesize) != height_) return false;
 
     // 三平面 → 连续 YUV420P
     const int w = av_frame_->width;
     const int h = av_frame_->height;
-    std::vector<uint8_t> yuv(static_cast<size_t>(w) * h * 3 / 2);
-    uint8_t* dst_y = yuv.data();
+    packed_yuv_.resize(static_cast<size_t>(w) * h * 3 / 2);
+    uint8_t* dst_y = packed_yuv_.data();
     uint8_t* dst_u = dst_y + static_cast<size_t>(w) * h;
     uint8_t* dst_v = dst_u + static_cast<size_t>(w) * h / 4;
     for (int y = 0; y < h; ++y) {
@@ -580,8 +610,7 @@ bool EncoderBase::encodeViaHal(const uint8_t* data, int width, int height,
                av_frame_->data[2] + static_cast<size_t>(y) * av_frame_->linesize[2], w / 2);
     }
 
-    std::vector<hal::EncodedPacket> packets;
-    if (!hal_encoder_->encode(yuv.data(), yuv.size(), pts, packets)) {
+    if (!hal_encoder_->encode(packed_yuv_.data(), packed_yuv_.size(), pts, packets)) {
         LOG_ERROR("[EncoderBase] HAL encode failed");
         return false;
     }
@@ -596,10 +625,10 @@ bool EncoderBase::encodeLegacy(const uint8_t* data, int width, int height,
     }
     SwsContext* sws = swsForInput(width, height);
     if (!sws) return false;
-    const uint8_t* src_data[1] = {data};
-    const int src_linesize[1] = {step};
-    sws_scale(sws, src_data, src_linesize, 0, height,
-              av_frame_->data, av_frame_->linesize);
+    const uint8_t* src_data[4] = {data};
+    const int src_linesize[4] = {step};
+    if (sws_scale(sws, src_data, src_linesize, 0, height,
+                  av_frame_->data, av_frame_->linesize) != height_) return false;
     av_frame_->pts = pts;
     // 复用编码器时，每个证据文件的第一帧强制 I 帧
     av_frame_->pict_type = keyframe_requested_.exchange(false)
@@ -632,6 +661,10 @@ bool EncoderBase::encodeLegacy(const uint8_t* data, int width, int height,
                        pkt->pts, pkt->dts,
                        (pkt->flags & AV_PKT_FLAG_KEY) != 0,
                        codec_ctx_->time_base.num, codec_ctx_->time_base.den);
+        if (packets_only_) {
+            av_packet_unref(pkt);
+            continue;
+        }
         // 复用编码器时输入 PTS 持续递增；封装层按文件归零，避免片段 start_time 很大
         if (file_pts_base_ < 0) {
             file_pts_base_ = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
@@ -657,6 +690,9 @@ bool EncoderBase::encodeLegacy(const uint8_t* data, int width, int height,
 
 bool EncoderBase::muxPackets(const std::vector<hal::EncodedPacket>& packets, int64_t /*pts*/) {
     for (const auto& p : packets) {
+        emitEncodedTap(p.data, p.size, p.pts, p.dts, p.keyframe,
+                       codec_ctx_->time_base.num, codec_ctx_->time_base.den);
+        if (packets_only_) continue;
         AVPacket* pkt = av_packet_alloc();
         if (!pkt) return false;
         if (av_new_packet(pkt, static_cast<int>(p.size)) < 0) {
@@ -667,8 +703,6 @@ bool EncoderBase::muxPackets(const std::vector<hal::EncodedPacket>& packets, int
         pkt->pts = p.pts;
         pkt->dts = p.dts;
         if (p.keyframe) pkt->flags |= AV_PKT_FLAG_KEY;
-        emitEncodedTap(p.data, p.size, p.pts, p.dts, p.keyframe,
-                       codec_ctx_->time_base.num, codec_ctx_->time_base.den);
         // 文件内时间戳归零（编码器本身仍使用全局递增 PTS）
         if (file_pts_base_ < 0) {
             file_pts_base_ = (p.dts != AV_NOPTS_VALUE) ? p.dts : p.pts;
@@ -691,7 +725,7 @@ bool EncoderBase::muxPackets(const std::vector<hal::EncodedPacket>& packets, int
 }
 
 void EncoderBase::flush() {
-    if (!initialized_ || !fmt_ctx_ || flushed_.exchange(true)) return;
+    if (!initialized_ || (!fmt_ctx_ && !packets_only_) || flushed_.exchange(true)) return;
 
     LOG_INFO("[EncoderBase] Flushing encoder...");
 
@@ -710,6 +744,10 @@ void EncoderBase::flush() {
                                pkt->pts, pkt->dts,
                                (pkt->flags & AV_PKT_FLAG_KEY) != 0,
                                codec_ctx_->time_base.num, codec_ctx_->time_base.den);
+                if (packets_only_) {
+                    av_packet_unref(pkt);
+                    continue;
+                }
                 if (file_pts_base_ < 0) {
                     file_pts_base_ = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
                 }
@@ -727,11 +765,14 @@ void EncoderBase::flush() {
     // HAL 后端刷出内部缓冲（不关闭编码器，允许复用）
     if (hal_encoder_) {
         std::vector<hal::EncodedPacket> packets;
-        hal_encoder_->flush(packets);
-        if (!packets.empty()) {
-            muxPackets(packets, next_pts_);
+        if (!hal_encoder_->flush(packets)) {
+            LOG_ERROR("[EncoderBase] Failed to drain HAL encoder");
+        }
+        if (!packets.empty() && !muxPackets(packets, next_pts_)) {
+            LOG_ERROR("[EncoderBase] Failed to mux final packets");
         }
     }
+    tap_timestamps_.clear();
 
     if (fmt_ctx_ && fmt_ctx_->pb) {
         int ret = av_write_trailer(fmt_ctx_);
@@ -770,6 +811,7 @@ void EncoderBase::close() {
         sws_freeContext(sws_ctx_);
         sws_ctx_ = nullptr;
     }
+    std::vector<uint8_t>().swap(packed_yuv_);
     if (av_frame_) {
         av_frame_free(&av_frame_);
     }

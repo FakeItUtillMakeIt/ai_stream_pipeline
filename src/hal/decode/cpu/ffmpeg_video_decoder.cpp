@@ -41,35 +41,53 @@ bool FFmpegVideoDecoder::decode(const uint8_t* packet_data, int packet_size,
         return false;
     }
 
-    // 使用 av_packet_ref 安全复制 packet 数据，避免 const_cast 导致 UB
     av_packet_unref(packet_);
-    packet_->data = static_cast<uint8_t*>(av_malloc(packet_size + AV_INPUT_BUFFER_PADDING_SIZE));
-    if (!packet_->data) {
+    if (av_new_packet(packet_, packet_size) < 0) {
         LOG_ERROR("[FFmpegVideoDecoder] Failed to allocate packet buffer");
         return false;
     }
     std::memcpy(packet_->data, packet_data, packet_size);
-    packet_->size = packet_size;
-
-    // 发送 packet 到解码器
+    packet_->pts = frame.timestamp_ms;
     int ret = avcodec_send_packet(codec_ctx_, packet_);
-    av_freep(&packet_->data);  // 释放临时缓冲区
+    av_packet_unref(packet_);
     if (ret < 0) {
         LOG_ERROR_FMT("[FFmpegVideoDecoder] avcodec_send_packet failed: {}", ret);
         return false;
     }
 
-    // 接收解码后的帧
-    ret = avcodec_receive_frame(codec_ctx_, frame_);
-    if (ret < 0) {
-        // EAGAIN 表示解码器需要更多输入（B 帧重排），不是错误
-        if (ret == AVERROR(EAGAIN)) {
-            LOG_DEBUG("[FFmpegVideoDecoder] Decoder needs more packets (EAGAIN)");
-        } else {
-            LOG_ERROR_FMT("[FFmpegVideoDecoder] avcodec_receive_frame failed: {}", ret);
+    // PTS 由 FFmpeg 随 B 帧重排，序号按输出次序分配，避免跟踪器看到倒退的帧号。
+    // 限制坏流持续输入却没有输出时的缓存长度。
+    constexpr size_t max_pending_ids = 64;
+    if (pending_ids_.size() >= max_pending_ids) pending_ids_.pop_front();
+    pending_ids_.push_back(frame.frame_id);
+    return receiveFrame(frame);
+}
+
+bool FFmpegVideoDecoder::drain(DecodedFrame& frame) {
+    if (!initialized_ || !codec_ctx_) return false;
+    if (!draining_) {
+        const int ret = avcodec_send_packet(codec_ctx_, nullptr);
+        if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
+            LOG_ERROR_FMT("[FFmpegVideoDecoder] Failed to flush decoder: {}", ret);
+            return false;
         }
+        draining_ = ret != AVERROR(EAGAIN);
+    }
+    return receiveFrame(frame);
+}
+
+bool FFmpegVideoDecoder::receiveFrame(DecodedFrame& frame) {
+    const int ret = avcodec_receive_frame(codec_ctx_, frame_);
+    if (ret < 0) {
+        if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
+            LOG_ERROR_FMT("[FFmpegVideoDecoder] avcodec_receive_frame failed: {}", ret);
         return false;
     }
+    if (!pending_ids_.empty()) {
+        frame.frame_id = pending_ids_.front();
+        pending_ids_.pop_front();
+    }
+    if (frame_->pts != AV_NOPTS_VALUE) frame.timestamp_ms = frame_->pts;
 
     // 软件解码器输出多为平面格式（YUV420P 等），而下游 decode 节点期望
     // 单平面 BGR（或 NV12 的 Y+UV）。这里统一转换为 BGR24，只需一次
@@ -79,10 +97,10 @@ bool FFmpegVideoDecoder::decode(const uint8_t* packet_data, int packet_size,
         if (!ensureBgrConverter(frame_->width, frame_->height, frame_->format)) {
             return false;
         }
-        sws_scale(sws_ctx_,
-                  (const uint8_t* const*)frame_->data, frame_->linesize,
-                  0, frame_->height,
-                  bgr_frame_->data, bgr_frame_->linesize);
+        if (sws_scale(sws_ctx_, frame_->data, frame_->linesize, 0, frame_->height,
+                      bgr_frame_->data, bgr_frame_->linesize) != frame_->height) {
+            return false;
+        }
         out = bgr_frame_;
     }
 
@@ -109,20 +127,19 @@ bool FFmpegVideoDecoder::ensureBgrConverter(int width, int height, int src_forma
         return true;
     }
 
-    if (bgr_frame_ &&
-        bgr_frame_->width == width && bgr_frame_->height == height &&
-        bgr_frame_->format == AV_PIX_FMT_BGR24) {
+    // 输入像素格式也可能在分辨率不变时切换。
+    sws_ctx_ = sws_getCachedContext(sws_ctx_, width, height, static_cast<AVPixelFormat>(src_format),
+                                    width, height, AV_PIX_FMT_BGR24,
+                                    SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+    if (!sws_ctx_) {
+        LOG_ERROR("[FFmpegVideoDecoder] Failed to create sws context");
+        return false;
+    }
+    if (bgr_frame_ && bgr_frame_->width == width && bgr_frame_->height == height) {
         return true;
     }
 
-    if (sws_ctx_) {
-        sws_freeContext(sws_ctx_);
-        sws_ctx_ = nullptr;
-    }
-    if (bgr_frame_) {
-        av_frame_free(&bgr_frame_);
-    }
-
+    av_frame_free(&bgr_frame_);
     bgr_frame_ = av_frame_alloc();
     if (!bgr_frame_) {
         LOG_ERROR("[FFmpegVideoDecoder] Failed to allocate BGR frame");
@@ -132,17 +149,11 @@ bool FFmpegVideoDecoder::ensureBgrConverter(int width, int height, int src_forma
     bgr_frame_->width = width;
     bgr_frame_->height = height;
     if (av_frame_get_buffer(bgr_frame_, 32) < 0) {
+        av_frame_free(&bgr_frame_);
         LOG_ERROR("[FFmpegVideoDecoder] Failed to allocate BGR frame buffer");
         return false;
     }
 
-    sws_ctx_ = sws_getContext(width, height, static_cast<AVPixelFormat>(src_format),
-                              width, height, AV_PIX_FMT_BGR24,
-                              SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-    if (!sws_ctx_) {
-        LOG_ERROR("[FFmpegVideoDecoder] Failed to create sws context");
-        return false;
-    }
     return true;
 }
 
@@ -221,6 +232,8 @@ void FFmpegVideoDecoder::cleanup() {
     if (codec_ctx_) {
         avcodec_free_context(&codec_ctx_);
     }
+    pending_ids_.clear();
+    draining_ = false;
     initialized_ = false;
 }
 

@@ -13,6 +13,7 @@
 
 #ifdef WITH_CUDA
 #include <cuda_runtime.h>
+#include "common/cuda_stream_guard.h"
 #include "ai_stream/hal/gpu_buffer_pool.h"
 #endif
 
@@ -42,6 +43,12 @@ OSDDrawNode::~OSDDrawNode() {
     cpu_accelerator_.reset();
     LOG_INFO_FMT("[OSDDraw] Destroyed (frames: {}, snapshots: {})",
                  frame_count_, snapshot_count_);
+}
+
+bool OSDDrawNode::configureImpl(const std::string& node_id, const nlohmann::json& params) {
+    panel_enabled_ = !params.contains("panel") || !params["panel"].is_object() ||
+                     params["panel"].value("enabled", true);
+    return IDrawNode::configure(node_id, params);
 }
 
 void OSDDrawNode::setBoxColor(int b, int g, int r) {
@@ -185,26 +192,30 @@ bool OSDDrawNode::drawGpu(const std::shared_ptr<core::VideoFramePacket>& frame,
     const int height = frame->d_bgr_height;
     if (width <= 0 || height <= 0) return false;
     const int pitch = frame->d_bgr_pitch > 0 ? frame->d_bgr_pitch : width * 3;
-    const size_t gpu_bytes = static_cast<size_t>(height) * static_cast<size_t>(pitch);
-
-    // 池化 D2D 克隆，避免修改共享的源帧缓冲区
-    auto d_clone = hal::GpuBufferPool::instance().acquire(gpu_bytes);
-    if (!d_clone) return false;
-
+    const size_t row_bytes = static_cast<size_t>(width) * 3;
+    if (static_cast<size_t>(pitch) < row_bytes) return false;
+    const auto hal_boxes = toHalBoxes(infer_result->detections);
     auto stream = static_cast<cudaStream_t>(cuda_stream_);
-    if (cudaMemcpyAsync(d_clone.get(), frame->d_bgr_ptr, gpu_bytes,
-                        cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-        LOG_ERROR("[OSDDraw] GPU draw: D2D copy failed");
-        return false;
-    }
-
-    auto hal_boxes = toHalBoxes(infer_result->detections);
+    const void* pixels = frame->d_bgr_ptr;
+    size_t src_pitch = pitch;
+    hal::GpuBufferPool::Buffer d_clone;
+    CudaStreamGuard pending(stream);
     if (!hal_boxes.empty()) {
+        // 仅绘制矩形时才需要私有副本。逐行复制可兼容带 padding 的 ROI。
+        d_clone = hal::GpuBufferPool::instance().acquire(row_bytes * height);
+        if (!d_clone || cudaMemcpy2DAsync(d_clone.get(), row_bytes, pixels, src_pitch,
+                                          row_bytes, height, cudaMemcpyDeviceToDevice,
+                                          stream) != cudaSuccess) {
+            LOG_ERROR("[OSDDraw] GPU draw: D2D copy failed");
+            return false;
+        }
+        pixels = d_clone.get();
+        src_pitch = row_bytes;
         hal::DrawParams params;
         params.bgr = static_cast<uint8_t*>(d_clone.get());
         params.width = width;
         params.height = height;
-        params.pitch = static_cast<size_t>(pitch);
+        params.pitch = src_pitch;
         params.is_gpu = true;
         params.stream = cuda_stream_;
         params.box_color_b = static_cast<int>(box_color_[0]);
@@ -220,14 +231,14 @@ bool OSDDrawNode::drawGpu(const std::shared_ptr<core::VideoFramePacket>& frame,
     }
 
     draw_img = cv::Mat(height, width, CV_8UC3);
-    if (cudaMemcpy2DAsync(draw_img.data, width * 3,
-                          d_clone.get(), pitch,
-                          width * 3, height,
+    if (cudaMemcpy2DAsync(draw_img.data, draw_img.step,
+                          pixels, src_pitch,
+                          row_bytes, height,
                           cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
         LOG_ERROR("[OSDDraw] GPU draw: D2H copy failed");
         return false;
     }
-    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+    if (pending.finish() != cudaSuccess) {
         LOG_ERROR("[OSDDraw] GPU draw: stream sync failed");
         return false;
     }
@@ -382,13 +393,16 @@ void OSDDrawNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
     }
 
     // 绘制告警信息面板（始终在 CPU 上）
-    addPanel(draw_img, infer_result->alert_result);
+    if (panel_enabled_) addPanel(draw_img, infer_result->alert_result);
 
     // 构造新的视频帧包（包含绘制后的图像）
     auto drawn_frame = std::make_shared<core::VideoFramePacket>();
     drawn_frame->ai_sample_decided = frame->ai_sample_decided;
     drawn_frame->ai_sample = frame->ai_sample;
     drawn_frame->stream_id = infer_result->stream_id;
+    drawn_frame->frame_id = infer_result->frame_id;
+    drawn_frame->source_id = infer_result->source_id;
+    drawn_frame->cost_time_map = infer_result->cost_time_map;
     drawn_frame->timestamp_ms = infer_result->timestamp_ms;
     drawn_frame->mat = std::make_shared<cv::Mat>(std::move(draw_img));
     drawn_frame->width = drawn_frame->mat->cols;

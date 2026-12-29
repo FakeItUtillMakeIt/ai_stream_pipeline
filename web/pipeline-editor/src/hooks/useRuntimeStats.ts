@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { streamHealth } from '../api/streamHealth';
+import { useEffect, useState } from 'react';
 import { ApiSettings, api } from '../api/client';
 
 /**
@@ -30,6 +31,7 @@ export interface InferNodeStat {
 export interface PipelineRuntime {
   /** rtmp_sink 节点 FPS；无 sink 节点（纯分析管线）时为 undefined */
   mediaFps?: number;
+  stream?: ReturnType<typeof streamHealth>;
   /** AI 实际推理 FPS：调度器各节点 actual_fps 之和（shouldRun 放行=实际
    *  执行；采样决策透传修复后无双重计数）；无调度节点 undefined */
   aiFps?: number;
@@ -53,6 +55,28 @@ const num = (v: unknown): number => {
   const n = typeof v === 'number' ? v : Number(v);
   return Number.isFinite(n) ? n : 0;
 };
+
+// 系统 CPU 是整机百分比，进程 CPU 每 100% 才代表一核。缺测和真实的 0 分开显示。
+export function validMetric(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+export function processCpuText(percent: unknown): string {
+  return validMetric(percent) ? `${(percent / 100).toFixed(1)} 核` : '—';
+}
+
+export function validUtilization(percent: unknown): percent is number {
+  return validMetric(percent) && percent <= 100;
+}
+
+export function utilizationText(percent: unknown): string {
+  return validUtilization(percent) ? `${percent}%` : '—';
+}
+
+export function gpuMemoryText(mb: unknown): string {
+  if (!validMetric(mb)) return '—';
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GiB` : `${mb} MiB`;
+}
 
 /** 节点数组里取媒体面 sink 的 FPS；没有 sink 节点返回 undefined（显示“—”而非 0） */
 export function pickSinkFps(nodes: any[] | undefined): number | undefined {
@@ -114,6 +138,7 @@ export function mapMetrics(mt: any): RuntimeStats {
   for (const [id, list] of Object.entries(pipes)) {
     const ai = nodes.filter((n) => n.pipeline === id);
     out.pipelines[id] = {
+      stream: streamHealth(list),
       mediaFps: pickSinkFps(list as any[]),
       // AI 实际推理速率 = 调度器各节点 actual_fps 之和（shouldRun 放行即
       // 实际执行；采样决策透传修复后不再双重计数）。无调度节点 → undefined。
@@ -130,12 +155,13 @@ export function mapMetrics(mt: any): RuntimeStats {
 
 // 模块级共享轮询：多个组件挂载同一 settings 时只开一个定时器。
 type Listener = (s: RuntimeStats) => void;
-interface SharedPoll { timer: number; subs: Set<Listener>; last: RuntimeStats }
+interface SharedPoll { timer: number; pending: boolean; subs: Set<Listener>; last: RuntimeStats }
 const pollers = new Map<string, SharedPoll>();
 
 function fetchInto(key: string, settings: ApiSettings) {
   const poll = pollers.get(key);
-  if (!poll) return;
+  if (!poll || poll.pending) return;
+  poll.pending = true;
   api.metrics(settings)
     .then((r) => {
       const stats = r.ok ? mapMetrics(r.json) : { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求失败' };
@@ -143,30 +169,28 @@ function fetchInto(key: string, settings: ApiSettings) {
       poll.subs.forEach((fn) => fn(stats));
     })
     .catch(() => {
-      poll.subs.forEach((fn) => fn({ ...poll.last, error: 'metrics 请求异常' }));
-    });
+      poll.last = { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求异常' };
+      poll.subs.forEach((fn) => fn(poll.last));
+    })
+    .finally(() => { poll.pending = false; });
 }
 
 export function useRuntimeStats(s: ApiSettings, intervalMs = 2000): RuntimeStats {
   const key = `${s.baseUrl}|${s.token}`;
   const [stats, setStats] = useState<RuntimeStats>({ pipelines: {}, inferNodes: [], batchWorkers: [] });
-  const lastRef = useRef<RuntimeStats | null>(null);
 
   useEffect(() => {
-    lastRef.current = null;   // 换服务器：丢弃旧服务器快照，避免闪现
-    setStats({ pipelines: {}, inferNodes: [], batchWorkers: [] });
     let poll = pollers.get(key);
     if (!poll) {
-      poll = { timer: window.setInterval(() => fetchInto(key, s), intervalMs), subs: new Set(), last: { pipelines: {}, inferNodes: [], batchWorkers: [] } };
+      poll = { pending: false, timer: window.setInterval(() => fetchInto(key, s), intervalMs), subs: new Set(), last: { pipelines: {}, inferNodes: [], batchWorkers: [] } };
       pollers.set(key, poll);
       fetchInto(key, s);
     }
-    const listener: Listener = (st) => { lastRef.current = st; setStats(st); };
-    poll.subs.add(listener);
-    if (lastRef.current) setStats(lastRef.current);
+    poll.subs.add(setStats);
+    setStats(poll.last);
     const p = poll;
     return () => {
-      p.subs.delete(listener);
+      p.subs.delete(setStats);
       if (p.subs.size === 0) {
         window.clearInterval(p.timer);
         pollers.delete(key);

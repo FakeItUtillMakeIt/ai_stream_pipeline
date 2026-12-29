@@ -30,7 +30,7 @@ using BatchProcessFn = std::function<
 class SharedBatchWorker {
 public:
     // label 用于日志与 Prometheus 的 model 标签；max_batch 为单次推理帧数上限，
-    // wait_ms 为拿到首个请求后继续凑批的最长等待时间。
+    // wait_ms 从首个请求入队开始计时，包含前一批推理期间的排队时间。
     SharedBatchWorker(std::string label, int max_batch, int wait_ms,
                       BatchProcessFn process);
     ~SharedBatchWorker();
@@ -57,7 +57,9 @@ public:
     int effectiveMaxBatch() const;
     // 最近活跃期内的实际吞吐（frames/s）；无活跃客户端返回 0。
     double capacityFps() const;
-    // 不含 wait 的推理吞吐上限（frames/s），供 scheduler 做每路预算。
+    // 活跃期内成功批次的平滑处理速率，排除限频和凑批等待。
+    double schedulingCapacityFps() const;
+    // 不含 wait 的累计推理吞吐上限（frames/s）。
     double maxThroughputFps() const;
 
 private:
@@ -90,6 +92,9 @@ private:
     uint64_t requests_ = 0;
     double total_wait_ms_ = 0.0;
     double total_infer_ms_ = 0.0;
+    double recent_frames_ = 0.0;
+    double recent_infer_ms_ = 0.0;
+    double recent_batches_ = 0.0;
 
     std::atomic<int> active_clients_{0};
     std::chrono::steady_clock::time_point active_since_{};

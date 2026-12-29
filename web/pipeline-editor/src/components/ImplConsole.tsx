@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
-import { ApiSettings, api, listPipelines, PipelineInfo, waitState } from '../api/client';
-import { useRuntimeStats, EncoderBadge } from '../hooks/useRuntimeStats';
+import { forEachLimited } from '../api/request';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ApiSettings, api, listPipelines, PipelineInfo, buildPipeline, startPipeline, stopPipeline } from '../api/client';
+import { useRuntimeStats, utilizationText, EncoderBadge } from '../hooks/useRuntimeStats';
 import { PipelineDoc, getPath, setPath, deletePath, Overrides, TemplateDef, detectOverrides } from '../types';
 import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
 import { RULE_SCHEMA, defaultAlarmCode } from '../schema/ruleSchema';
@@ -156,119 +157,166 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   const [insts, setInsts] = useState<Inst[]>([]);
   const runtime = useRuntimeStats(settings);
   const [err, setErr] = useState('');
+  const [operationError, setOperationError] = useState('');
   const [busy, setBusy] = useState<Record<string, string>>({});
   const [edit, setEdit] = useState<null | EditState>(null);
   const [openDiag, setOpenDiag] = useState<Record<string, boolean>>({});
   const [tpls, setTpls] = useState<{ name: string; version: string; description: string }[]>([]);
   const [pickTpl, setPickTpl] = useState<{ name: string; version: string; description: string }[] | null>(null);
   const [viewMode, setViewMode] = useState<'card' | 'list'>(() => (localStorage.getItem('implViewMode') === 'list' ? 'list' : 'card'));
-  const [sys, setSys] = useState({ ok: false, cpu: 0, gpu: 0 });
+  const system = runtime.error ? undefined : runtime.system;
   const [fStatus, setFStatus] = useState('all');   // all|running|load_failed|pending
   const [fPush, setFPush] = useState('all');        // all|on|off
   const [fQ, setFQ] = useState('');
   const [sel, setSel] = useState<Record<string, boolean>>({});
   const [logsFor, setLogsFor] = useState<string | null>(null);   // 研发模式日志弹窗
-  const timer = useRef<number | null>(null);
-  useEffect(() => { localStorage.setItem('implViewMode', viewMode); }, [viewMode]);
-  const inflight = useRef(false);
 
-  const loadTpls = async (): Promise<{ name: string; version: string; description: string }[]> => {
-    const r = await api.templates(settings);
-    const t = r.ok && Array.isArray(r.json?.templates) ? r.json.templates : [];
+  useEffect(() => { localStorage.setItem('implViewMode', viewMode); }, [viewMode]);
+  const sync = useMemo(() => ({
+    active: false, pending: false, queued: false, revisions: new Map<string, string>(),
+  }), [settings.baseUrl, settings.token]);
+
+  const loadTpls = async (): Promise<{ name: string; version: string; description: string }[] | null> => {
+    const r = await api.templates(settings).catch(() => null);
+    if (!sync.active) return null;
+    if (!r?.ok) { setErr('模板列表加载失败，请检查服务连接'); return null; }
+    const t = Array.isArray(r.json?.templates) ? r.json.templates : [];
     setTpls(t); return t;
   };
   useEffect(() => { loadTpls(); /* eslint-disable-next-line */ }, [settings.baseUrl, settings.token]);
 
-  useEffect(() => {
-    let alive = true;
-    const load = async () => {
-      const [h, m] = await Promise.all([api.health(settings), api.metrics(settings)]);
-      if (!alive) return;
-      const system = m.ok ? (m.json?.system || {}) : {};
-      setSys({
-        ok: h.ok,
-        cpu: Number(system.cpu_percent) || 0,
-        gpu: Number(system.gpu_memory_mb ?? 0),
-      });
-    };
-    load();
-    const timer = window.setInterval(load, 5000);
-    return () => { alive = false; window.clearInterval(timer); };
-  }, [settings.baseUrl, settings.token]);
-
   const fetchSc = async (id: string) => {
     setInsts((prev) => prev.map((p) => (p.id === id ? { ...p, scBusy: true } : p)));
-    const r = await api.selfcheck(settings, id);
-    const sc: CheckItem[] = r.ok && Array.isArray(r.json?.checks) ? r.json.checks : [];
+    const r = await api.selfcheck(settings, id).catch(() => null);
+    if (!sync.active) return;
+    const sc: CheckItem[] = r?.ok && Array.isArray(r.json?.checks) ? r.json.checks
+      : [{ key: 'api', label: '自检', level: 'warn', detail: '无法获取自检结果，请重试' }];
     setInsts((prev) => prev.map((p) => (p.id === id ? { ...p, sc, scBusy: false } : p)));
   };
 
   const applyList = async (probe = false) => {
-    if (inflight.current) return;   // 不重叠：上一次未完成就跳过，避免旧 ps 快照覆盖新状态
-    inflight.current = true;
+    if (!sync.active) return;
+    if (sync.pending) {
+      if (probe) sync.queued = true;
+      return;
+    }
+    sync.pending = true;
     try {
       const ps = await listPipelines(settings);
+      if (!sync.active) return;
       setErr('');
-      setInsts((prev) => {
-        const byId = new Map(prev.map((p) => [p.id, p]));
-        return ps.map((info) => {
+      const ids = new Set(ps.map(p => p.id));
+      for (const id of sync.revisions.keys()) if (!ids.has(id)) sync.revisions.delete(id);
+      const changed = ps.filter(p => !p.config_revision || sync.revisions.get(p.id) !== p.config_revision);
+      const reload = new Set(changed.map(p => p.id));
+      setInsts(prev => {
+        const byId = new Map(prev.map(p => [p.id, p]));
+        return ps.map(info => {
           const old = byId.get(info.id);
-          return old ? { ...old, info } : { id: info.id, info, sourceUrl: '', rules: [], push: false, loading: true } as Inst;
+          if (old && !reload.has(info.id)) return { ...old, info };
+          // 旧服务不返回版本，定时重读时保留当前显示。
+          if (old && !info.config_revision) return { ...old, info };
+          return { id: info.id, info, sourceUrl: '', rules: [], push: false, loading: true };
         });
       });
-      // 拉每路配置（服务器管道数量通常不大）
-      for (const info of ps) {
-        const c = await api.getConfig(settings, info.id);
-        if (c.ok && c.json?.graph) {
-          const doc: PipelineDoc = { id: info.id, graph: c.json.graph };
-          const dv = derive(doc);
-          setInsts((prev) => prev.map((p) => (p.id === info.id ? { ...p, doc, baseDoc: clone(doc), ...dv, loading: false } : p)));
-        } else {
-          setInsts((prev) => prev.map((p) => (p.id === info.id ? { ...p, loading: false } : p)));
+
+      const recent = api.alertsRecent(settings).then(r => {
+        if (sync.active && r.ok && r.json) {
+          setInsts(prev => prev.map(p => ({ ...p, last: r.json[p.id] })));
         }
+      }).catch(() => {}); // 告警服务暂不可用时保留上次记录
+      const configs = forEachLimited(changed, 4, async info => {
+        if (!sync.active) return;
+        const c = await api.getConfig(settings, info.id, true).catch(() => null);
+        if (!sync.active) return;
+        if (c?.ok && Array.isArray(c.json?.graph?.nodes)) {
+          const doc: PipelineDoc = { id: info.id, graph: c.json.graph };
+          const fields = { doc, baseDoc: clone(doc), ...derive(doc), loading: false };
+          if (info.config_revision) sync.revisions.set(info.id, info.config_revision);
+          setInsts(prev => prev.map(p => p.id === info.id ? { ...p, ...fields } : p));
+        } else {
+          sync.revisions.delete(info.id);
+          setInsts(prev => prev.map(p => p.id === info.id ? { ...p, loading: false } : p));
+        }
+      });
+      await Promise.all([recent, configs]);
+      if (probe && sync.active) {
+        void forEachLimited(ps, 4, async info => { if (sync.active) await fetchSc(info.id); });
       }
-      const rr = await api.alertsRecent(settings);
-      const recent = (rr.ok && rr.json) ? rr.json : {};
-      setInsts((prev) => prev.map((p) => ({ ...p, last: recent[p.id] })));
-      if (probe) for (const info of ps) fetchSc(info.id);   // 探测并发出（各自异步更新）
-    } catch (e: any) { setErr('加载失败: ' + e.message); }
-    finally { inflight.current = false; }
+    } catch (e: any) {
+      if (sync.active) setErr('加载失败 ' + e.message);
+    } finally {
+      sync.pending = false;
+      if (sync.queued && sync.active) {
+        sync.queued = false;
+        void applyList(true);
+      }
+    }
   };
 
-  useEffect(() => { applyList(true); /* eslint-disable-next-line */ }, [settings.baseUrl, settings.token]);
-  useEffect(() => { timer.current = window.setInterval(() => applyList(false), 6000); return () => { if (timer.current) clearInterval(timer.current); }; /* eslint-disable-next-line */ }, [settings.baseUrl, settings.token]);
+  useEffect(() => {
+    sync.active = true;
+    sync.revisions.clear();
+    setInsts([]);
+    void applyList(true);
+    const timer = window.setInterval(() => applyList(false), 6000);
+    return () => { sync.active = false; window.clearInterval(timer); };
+  }, [sync]);
 
   const setB = (id: string, v: string) => setBusy((b) => ({ ...b, [id]: v }));
 
-  const doStart = async (id: string) => { setB(id, 'start'); const r = await api.start(settings, id); setB(id, ''); if (r.ok) applyList(true); };
-  const doStop = async (id: string) => { setB(id, 'stop'); await api.stop(settings, id); setB(id, ''); applyList(true); };
-  const doDel = async (id: string) => { if (!window.confirm(`删除 ${id}？`)) return; setB(id, 'del'); await api.del(settings, id); setB(id, ''); applyList(true); };
+  const runOperation = async (id: string, kind: string, action: () => Promise<void>) => {
+    setB(id, kind);
+    setOperationError('');
+    try {
+      await action();
+    } catch (e: any) {
+      setOperationError(`${id} · ${e.message}`);
+    } finally {
+      setB(id, '');
+      void applyList(true);
+    }
+  };
+  const doStart = (id: string) => runOperation(id, 'start', () => startPipeline(settings, id));
+  const doStop = (id: string) => runOperation(id, 'stop', () => stopPipeline(settings, id));
+  const doDel = (id: string) => {
+    if (!window.confirm(`删除 ${id}？`)) return;
+    return runOperation(id, 'del', async () => {
+      const r = await api.del(settings, id);
+      if (!r.ok) throw new Error(r.json?.error || `删除失败 (HTTP ${r.status})`);
+    });
+  };
   const doBuild = async (i: Inst, start = true) => {
-    if (!i.doc) return; setB(i.id, 'build');
-    const r = await api.build(settings, i.doc, true);
-    if (r.ok && start) { await waitState(settings, i.id, ['stopped', 'running', 'load_failed'], 30000); await api.start(settings, i.id); }
-    setB(i.id, ''); applyList(true);
+    const doc = i.doc;
+    if (!doc) return;
+    await runOperation(i.id, 'build', async () => {
+      await buildPipeline(settings, doc, true);
+      if (start) await startPipeline(settings, i.id);
+    });
   };
 
   const openEdit = (i: Inst) => {
+    setOperationError('');
     const doc = i.doc || { id: i.id, graph: { nodes: [], edges: [] } };
     const ov = detectOverrides(doc);
     const allRuleTypes = ov.alerts?.types || i.rules.map((r) => r.type);
     setEdit({ mode: 'edit', draft: clone(doc), origId: i.id, ov, name: i.id, url: i.sourceUrl, push: i.push, rules: clone(i.rules), allRuleTypes });
   };
   const startNewFromTemplate = (tpl: TemplateDef) => {
+    setOperationError('');
     const doc = tpl.doc; const dv = derive(doc); const ov = tpl.overrides || {};
     const allRuleTypes = ov.alerts?.types || dv.rules.map((r) => r.type);
     let name = tpl.name; let n = 1; while (insts.some((i) => i.id === name)) { n++; name = tpl.name + '_' + n; }
     setEdit({ mode: 'new', draft: clone(doc), origId: doc.id, ov, name, url: dv.sourceUrl, push: dv.push, rules: clone(dv.rules), allRuleTypes });
   };
   const pickTemplate = async (name: string) => {
-    const r = await api.templateGet(settings, name);
-    if (!r.ok || !r.json?.doc?.graph) { setErr('读取模板失败: ' + name); return; }
+    const r = await api.templateGet(settings, name).catch(() => null);
+    if (!r?.ok || !r.json?.doc?.graph) { setErr('读取模板失败: ' + name); return; }
     startNewFromTemplate(r.json as TemplateDef);
   };
   const openNew = async () => {
     const t = await loadTpls();
+    if (!t) return;
     if (t.length === 0) { setErr('模板库为空，请先在研发模式「发布为模板」'); return; }
     if (t.length === 1) { pickTemplate(t[0].name); return; }
     setPickTpl(t);
@@ -298,9 +346,15 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
       // 重新保存时按当前实例名修正，保存一次即可迁移。
       doc = ensureInstanceSinkUrls(doc, edit.name.trim());
     }
-    const r = await api.build(settings, doc, edit.mode === 'edit');
-    if (r.ok) { await api.saveConfig(settings, doc); await api.start(settings, doc.id); setEdit(null); applyList(true); }
-    else setErr('保存/重建失败: ' + JSON.stringify(r.json));
+    const replace = edit.mode === 'edit';
+    await runOperation(doc.id, 'build', async () => {
+      await buildPipeline(settings, doc, replace);
+      // 构建成功后按已有实例重试。等待期间若用户切换或修改了表单，保留新内容。
+      const built: EditState = { ...edit, mode: 'edit', origId: doc.id, draft: doc };
+      setEdit((current) => current === edit ? built : current);
+      await startPipeline(settings, doc.id);
+      setEdit((current) => current === built ? null : current);
+    });
   };
 
   const toggleRule = (type: string) => {
@@ -481,14 +535,15 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
         {role === 'dev' && <button className="btn sm" onClick={onBackToDev} title="当前为研发 token，可进入编辑器">模板编辑 →</button>}
       </div>
       {err && <div className="impl-err">{err}</div>}
+      {!edit && operationError && <div className="impl-err">{operationError}</div>}
       <div className="impl-sum">
         共 <b>{insts.length}</b> 路 ·
         运行中 <b style={{ color: 'var(--ok)' }}>{insts.filter((i) => i.info.state === 'running').length}</b> ·
         异常 <b style={{ color: 'var(--err)' }}>{insts.filter((i) => i.info.state === 'load_failed').length}</b> ·
         待部署 <b style={{ color: 'var(--muted)' }}>{insts.filter((i) => i.info.state !== 'running' && i.info.state !== 'load_failed').length}</b>
-        · API <b style={{ color: sys.ok ? 'var(--ok)' : 'var(--err)' }}>{sys.ok ? '正常' : '异常'}</b>
-        · CPU <b>{(sys.cpu / 100).toFixed(1)} 核</b>
-        · GPU <b>{sys.gpu >= 0 ? (sys.gpu >= 1024 ? `${(sys.gpu / 1024).toFixed(1)} GB` : `${sys.gpu} MB`) : '—'}</b>
+        · API <b style={{ color: system ? 'var(--ok)' : 'var(--err)' }}>{system ? '正常' : '异常'}</b>
+        · 系统 CPU <b>{utilizationText(system?.cpu_percent)}</b>
+        · GPU 利用率 <b>{utilizationText(system?.gpu_util_percent)}</b>
       </div>
 
       <div className="impl-filter">
@@ -554,6 +609,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                       <div className="impl-runtime">
                         {roles.map((r) => <span key={r} className="impl-role" title="调度角色">{r}</span>)}
                         <span title="AI 面：实际推理 FPS（节点处理速率）；目标来自调度器，0=自动">AI {aiFps !== undefined ? aiFps.toFixed(1) : '—'} fps · {target > 0 ? `目标${target.toFixed(1)}` : '自动'}</span>
+                        {rt?.stream && <span className={'impl-enc' + (rt.stream.ok ? ' cyan' : ' warn')} title={rt.stream.detail}>{rt.stream.label}</span>}
                         <span title="媒体面：rtmp_sink 输出 FPS（无 sink 节点显示 —）">{rt?.mediaFps !== undefined ? `流 ${rt.mediaFps.toFixed(1)} fps` : '流 —'}</span>
                         {rt?.mediaFps !== undefined && <span className={'impl-enc' + encCls} title="硬件编码预算状态">{encText}</span>}
                       </div>
@@ -787,10 +843,11 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
 
               <div className="impl-locknote">🔒 未在本模板「可改字段」中开放的参数（节点拓扑/模型/融合/上报）均锁定，实施页不可修改。</div>
             </div>
+            {operationError && <div className="impl-err">{operationError}</div>}
             <div className="impl-df">
               <button className="btn" onClick={() => setEdit(null)}>取消</button>
               <div className="spacer" />
-              <button className="btn primary" onClick={saveEdit} disabled={!edit.name.trim()}>保存并重建</button>
+              <button className="btn primary" onClick={saveEdit} disabled={!edit.name.trim() || !!busy[edit.name.trim()]}>保存并重建</button>
             </div>
           </div>
         </>

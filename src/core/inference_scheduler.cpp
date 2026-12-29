@@ -28,6 +28,10 @@ double clampFps(double value, int min_fps, int max_fps) {
     return value;
 }
 
+int batchWarmupMs() {
+    return std::max(0, envInt("AI_STREAM_BATCH_WARMUP_MS", 10000));
+}
+
 } // namespace
 
 InferenceScheduler& InferenceScheduler::instance() {
@@ -54,10 +58,12 @@ void InferenceScheduler::registerNode(const std::string& pipeline_id,
         st.role = "stream";
     }
     st.registered_ms = static_cast<int64_t>(utils::TimeUtil::currentTimeMs());
+    if (st.target_fps > 0.0) {
+        st.target_fps = clampFps(st.target_fps, st.min_fps, st.max_fps);
+    }
     // batched 节点在首个 tick 之前没有 worker 容量数据。若此时 target=0，
     // 多路会同时按源帧率满速提交，瞬间把共享 worker 队列和显存打满，
-    // 之后再也降不下来。超过 4 路时先按 min_fps 保守启动，tick 后再按
-    // 容量调整；1~4 路仍保持满帧。
+    // 超过 4 路时先保守启动，预热结束后再按容量调整。
     if (st.batched) {
         int clients = 0;
         for (const auto& [k, other] : nodes_) {
@@ -66,17 +72,16 @@ void InferenceScheduler::registerNode(const std::string& pipeline_id,
         if (clients > 4) {
             // 冷启动先按 2 FPS 跑，避免编码器/解码器初始化期间把 worker
             // 队列和显存瞬时打满；tick 完成 warmup 后再升到 min_fps。
-            const double boot_fps = std::min(2, std::max(1, st.min_fps));
+            const int warmup_ms = batchWarmupMs();
             for (auto& [k, other] : nodes_) {
-                if (other.batched && other.worker_key == worker_key &&
-                    other.target_fps <= 0.0) {
-                    other.target_fps = boot_fps;
-                }
+                if (!other.batched || other.worker_key != worker_key) continue;
+                const bool warming = st.registered_ms >= other.registered_ms &&
+                    st.registered_ms - other.registered_ms < warmup_ms;
+                const int boot_fps = warming ? std::min(2, other.min_fps) : other.min_fps;
+                if (other.target_fps <= 0.0 || (warming && other.target_fps > boot_fps))
+                    other.target_fps = clampFps(boot_fps, 1, other.max_fps);
             }
         }
-    }
-    if (st.target_fps > 0.0) {
-        st.target_fps = clampFps(st.target_fps, st.min_fps, st.max_fps);
     }
 }
 
@@ -94,7 +99,15 @@ void InferenceScheduler::setBatchedCapacity(const std::string& worker_key,
 void InferenceScheduler::unregisterNode(const std::string& pipeline_id,
                                         const std::string& node_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    nodes_.erase(NodeKey{pipeline_id, node_id});
+    auto node = nodes_.extract(NodeKey{pipeline_id, node_id});
+    if (node.empty() || !node.mapped().batched) return;
+    const auto& key = node.mapped().worker_key;
+    // 最后一条路退出后，同名 worker 再启动时不能继承旧的容量和活跃路数。
+    if (std::none_of(nodes_.begin(), nodes_.end(), [&](const auto& entry) {
+            return entry.second.batched && entry.second.worker_key == key;
+        })) {
+        batch_capacity_.erase(key);
+    }
 }
 
 bool InferenceScheduler::shouldRun(const std::string& pipeline_id,
@@ -104,23 +117,31 @@ bool InferenceScheduler::shouldRun(const std::string& pipeline_id,
     if (it == nodes_.end()) return true;
 
     auto& st = it->second;
+    const bool first = st.infer_count == 0;
+    const bool backward = !first && now_ms < st.last_seen_ms;
+    const bool jumped = !first && !backward && now_ms - st.last_seen_ms > 5000;
+    st.last_seen_ms = now_ms;
     if (st.target_fps <= 0.0) {
+        st.late_ms = 0.0;
         st.last_run_ms = now_ms;
         st.infer_count++;
         return true;
     }
 
     const double interval_ms = 1000.0 / st.target_fps;
-    const bool first = st.last_run_ms <= 0;
-    const bool backward = !first && now_ms < st.last_run_ms;
-    const bool jumped = !first && !backward && (now_ms - st.last_run_ms) > 5000;
-    const bool stale = first || backward || jumped;
-    if (stale || static_cast<double>(now_ms - st.last_run_ms) >= interval_ms) {
-        if (stale) {
-            st.stale_count++;
-            if (backward) st.backward_count++;
-            if (jumped) st.jump_count++;
-        }
+    // 时钟异常按相邻输入判断；长时间未执行推理可能只是预算低，不能绕过限频。
+    if (first || backward || jumped) {
+        st.stale_count++;
+        if (backward) st.backward_count++;
+        if (jumped) st.jump_count++;
+    }
+    // 保留帧间量化误差，例如 25 FPS 输入采样到 2 FPS 时交替等待 13 和 12 帧。
+    // 最多补偿半个周期，断流或错过整个周期时重新起算，不积攒补帧额度。
+    const double elapsed = static_cast<double>(now_ms) - static_cast<double>(st.last_run_ms);
+    const double due = interval_ms - std::min(st.late_ms, interval_ms * 0.5);
+    if (first || backward || elapsed >= due) {
+        st.late_ms = first || backward || jumped || elapsed >= due + interval_ms
+            ? 0.0 : std::min(elapsed - due, interval_ms * 0.5);
         st.last_run_ms = now_ms;
         st.infer_count++;
         return true;
@@ -196,7 +217,7 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
     const bool constrained = pipeline_count > 1 || constrained_;
     const double load_factor = load_ >= 0.85 ? 0.50 : (load_ >= 0.70 ? 0.75 : 1.0);
     // 冷启动窗口内先压到 2 FPS，等解码/编码器初始化完成后再升到 min_fps。
-    const int warmup_ms = std::max(0, envInt("AI_STREAM_BATCH_WARMUP_MS", 10000));
+    const int warmup_ms = batchWarmupMs();
 
     for (auto& [key, st] : nodes_) {
 
@@ -219,13 +240,12 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
                 capacity_it != batch_capacity_.end() &&
                 capacity_it->second.active_clients > 0 &&
                 capacity_it->second.capacity_fps > 0.0;
-            // worker 尚未上报容量时用注册节点数兜底，避免 16 路首帧全速提交。
-            const int clients = has_capacity
-                ? capacity_it->second.active_clients
-                : std::max(1, batched_clients[st.worker_key]);
+            // 扩路时上次上报的客户端数可能偏小，至少要覆盖当前已注册的节点。
+            const int clients = std::max(batched_clients.at(st.worker_key),
+                has_capacity ? capacity_it->second.active_clients : 0);
             const auto& roles = worker_roles[st.worker_key];
             const bool mixed_roles = roles.video > 0 && roles.analyze > 0;
-            const bool warming = warmup_ms > 0 && st.registered_ms > 0 &&
+            const bool warming = warmup_ms > 0 && clients > 4 && st.registered_ms > 0 &&
                 now_ms >= st.registered_ms &&
                 now_ms - st.registered_ms < warmup_ms;
 
@@ -278,15 +298,13 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
                     desired = (st.role == "analyze")
                         ? std::max(0.01, desired)
                         : std::max(0.5, desired);
-                    if (warming && st.role != "analyze") {
-                        desired = std::min(desired, static_cast<double>(effective_min));
-                    }
                     if (st.max_fps > 0) {
                         desired = std::min(desired, static_cast<double>(st.max_fps));
                     }
                 } else {
                     desired = clampFps(desired, effective_min, st.max_fps);
                 }
+                if (warming) desired = std::min(desired, static_cast<double>(effective_min));
             }
             st.target_fps = desired;
             continue;

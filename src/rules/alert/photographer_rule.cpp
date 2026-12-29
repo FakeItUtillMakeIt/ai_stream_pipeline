@@ -49,7 +49,7 @@ namespace ai_stream
             const std::shared_ptr<core::InferenceResultPacket> packet,
             uint8_t zone_no, ZonePoints zone_points)
         {
-            LOG_INFO_FMT("PhotographerRule::rule_logic()");
+            LOG_DEBUG_FMT("PhotographerRule::rule_logic()");
             std::vector<ai_stream::core::InferenceResultPacket::BBox> person_boxes;
             std::vector<ai_stream::core::InferenceResultPacket::BBox> camera_boxes;
             std::vector<ai_stream::core::InferenceResultPacket::BBox> pad_boxes;

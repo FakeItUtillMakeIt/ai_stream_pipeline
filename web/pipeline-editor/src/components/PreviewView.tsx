@@ -1,8 +1,11 @@
+import { startPolling } from '../api/request';
+import { streamHealth } from '../api/streamHealth';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { MediaImg, LivePlayer, StreamVideo } from './Media';
 import type { LivePlayerStatus, LivePlayerMeta } from './Media';
-import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
+import { ApiSettings, api, listPipelines, PipelineInfo, startPipeline, stopPipeline } from '../api/client';
+import { gpuMemoryText, processCpuText, utilizationText, validMetric, validUtilization } from '../hooks/useRuntimeStats';
 
 export type PreviewTab = 'preview' | 'evidence' | 'metrics' | 'status';
 type Tab = PreviewTab;
@@ -33,6 +36,7 @@ interface EvItem extends EvFile, EvidenceMeta {
 interface MetricRow {
   pipeline: string;
   node: string;
+  stream?: ReturnType<typeof streamHealth>;
   total: number;
   dropped: number;
   fps: number;
@@ -43,8 +47,9 @@ interface MetricRow {
 
 interface MetricSample {
   ts: number;
-  cpu: number;
-  gpu: number;
+  processCpu?: number;  // 旧样本的 cpu 混用了系统与进程数据，不混入新趋势
+  gpu?: number;
+  gpuUtil?: number;
   mem?: number;   // 旧版本 localStorage 样本没有该字段
   active: number;
   fps: number | null;
@@ -130,6 +135,7 @@ function normalizeMetrics(data: any): { rows: MetricRow[]; system: any } {
     const latency = n?.latency_ms || {};
     rows.push({
       pipeline: pipeline || n?.pipeline || n?.pipeline_id || '—',
+      stream: streamHealth([n]),
       node: n?.node_name || n?.node || n?.name || '—',
       total: numberValue(n?.total_packets),
       dropped: numberValue(n?.dropped_packets),
@@ -165,8 +171,9 @@ function buildMetricSample(data: any, ts: number): MetricSample {
   const latency = rows.reduce((max, row) => Math.max(max, row.latencyMax ?? 0), 0) || null;
   return {
     ts,
-    cpu: numberValue(system.process_cpu_percent ?? system.cpu_percent),
-    gpu: numberValue(system.gpu_memory_mb),
+    processCpu: system.process_cpu_percent,
+    gpu: system.gpu_memory_mb,
+    gpuUtil: system.gpu_util_percent,
     mem: numberValue(system.memory_mb),
     active: numberValue(system.active_pipelines),
     fps,
@@ -219,8 +226,10 @@ function latencyText(row: MetricRow): string {
 }
 
 function dropText(row: MetricRow): string {
-  if (row.total > 0) {
-    const rate = (row.dropped / row.total) * 100;
+  // total_packets 仅统计已处理的包，丢弃的包单独计数。
+  const attempts = row.total + row.dropped;
+  if (attempts > 0) {
+    const rate = (row.dropped / attempts) * 100;
     return `${row.dropped} (${rate.toFixed(1)}%)`;
   }
   return String(row.dropped);
@@ -289,25 +298,30 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
   const [pipeBusy, setPipeBusy] = useState(false);
   const [copyHint, setCopyHint] = useState('');
 
+  const listSeq = useRef(0);
   const refreshPipelines = useCallback(async (silent = false) => {
+    const seq = ++listSeq.current;
     if (!silent) setPipeLoading(true);
     try {
       const ps = await listPipelines(settings);
+      if (seq !== listSeq.current) return;
       setPipelines(ps);
       setPipeErr('');
       setPipeUpdated(Date.now());
       setSel((prev) => (prev && ps.some((p) => p.id === prev) ? prev : (ps[0]?.id || '')));
     } catch (e: any) {
-      if (!silent) setPipeErr('加载管道列表失败：' + (e?.message || e));
+      if (seq === listSeq.current) setPipeErr('加载管道列表失败：' + (e?.message || e));
     } finally {
-      if (!silent) setPipeLoading(false);
+      if (seq === listSeq.current) setPipeLoading(false);
     }
   }, [settings]);
 
-  useEffect(() => { refreshPipelines(); }, [refreshPipelines]);
   useEffect(() => {
-    const timer = window.setInterval(() => refreshPipelines(true), 5000);
-    return () => window.clearInterval(timer);
+    let silent = false;
+    return startPolling(async () => {
+      await refreshPipelines(silent);
+      silent = true;
+    }, 5000);
   }, [refreshPipelines]);
   useEffect(() => { if (initialId) setSel(initialId); }, [initialId]);
   useEffect(() => { if (initialTab) setTab(initialTab); }, [initialTab]);
@@ -472,18 +486,16 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
 
   useEffect(() => {
     if (tab !== 'evidence') return;
-    loadEvidence(false);
-    const timer = window.setInterval(() => {
-      if (filesRef.current.length <= 60) loadEvidence(false);
+    let first = true;
+    return startPolling(async () => {
+      if (first || filesRef.current.length <= 60) await loadEvidence(false);
+      first = false;
     }, 10000);
-    return () => window.clearInterval(timer);
   }, [tab, loadEvidence]);
 
   useEffect(() => {
     if (tab !== 'metrics') return;
-    loadMetrics();
-    const timer = window.setInterval(loadMetrics, 5000);
-    return () => window.clearInterval(timer);
+    return startPolling(loadMetrics, 5000);
   }, [tab, loadMetrics]);
 
   useEffect(() => {
@@ -511,9 +523,7 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
 
   useEffect(() => {
     if (tab !== 'status') return;
-    loadStatus();
-    const timer = window.setInterval(loadStatus, 5000);
-    return () => window.clearInterval(timer);
+    return startPolling(loadStatus, 5000);
   }, [tab, loadStatus]);
 
   useEffect(() => {
@@ -553,14 +563,13 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
     }
     let alive = true;
     const load = async () => {
-      const r = await api.alerts(settings, { pipeline: sel, limit: 5, offset: 0 });
-      if (alive && r.ok) setPreviewAlerts(Array.isArray(r.json?.items) ? r.json.items : []);
+      const r = await api.alerts(settings, { pipeline: sel, limit: 5, offset: 0 }).catch(() => null);
+      if (alive && r?.ok) setPreviewAlerts(Array.isArray(r.json?.items) ? r.json.items : []);
     };
-    load();
-    const timer = window.setInterval(load, 10000);
+    const stop = startPolling(load, 10000);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [tab, sel, settings]);
 
@@ -671,31 +680,15 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
     }
   };
 
-  const startPipeline = async () => {
+  const changeRunning = async (start: boolean) => {
     if (!sel || pipeBusy) return;
     setPipeBusy(true);
     setPipeErr('');
     try {
-      const r = await api.start(settings, sel);
-      if (!r.ok) throw new Error(r.json?.error || r.text || `HTTP ${r.status}`);
+      await (start ? startPipeline : stopPipeline)(settings, sel);
       await refreshPipelines(true);
     } catch (e: any) {
-      setPipeErr('启动失败：' + (e?.message || e));
-    } finally {
-      setPipeBusy(false);
-    }
-  };
-
-  const stopPipeline = async () => {
-    if (!sel || pipeBusy) return;
-    setPipeBusy(true);
-    setPipeErr('');
-    try {
-      const r = await api.stop(settings, sel);
-      if (!r.ok) throw new Error(r.json?.error || r.text || `HTTP ${r.status}`);
-      await refreshPipelines(true);
-    } catch (e: any) {
-      setPipeErr('停止失败：' + (e?.message || e));
+      setPipeErr(e?.message || String(e));
     } finally {
       setPipeBusy(false);
     }
@@ -797,7 +790,7 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                 title="管道未运行"
                 desc="启动管道后，实时预览会自动重新加载；当前不会显示播放器，避免误判为黑屏。"
                 icon="■"
-                action={<button className="btn sm primary" onClick={startPipeline} disabled={pipeBusy}>{pipeBusy ? '启动中…' : '启动管道'}</button>}
+                action={<button className="btn sm primary" onClick={() => changeRunning(true)} disabled={pipeBusy}>{pipeBusy ? '启动中…' : '启动管道'}</button>}
               />
             ) : !cur.play_url ? (
               <StateBlock title="未配置播放地址" desc="在 sink 节点的“播放地址”里填入 HLS 地址后重新构建。" icon="◇" />
@@ -828,7 +821,7 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                     <button className="btn tiny" onClick={() => setPreviewNonce((n) => n + 1)}>重连</button>
                     <button className="btn tiny" onClick={copyStream}>复制地址</button>
                     <a className="btn tiny" href={streamUrl} target="_blank" rel="noreferrer">打开流</a>
-                    <button className="btn tiny danger" onClick={stopPipeline} disabled={pipeBusy}>{pipeBusy ? '停止中…' : '停止'}</button>
+                    <button className="btn tiny danger" onClick={() => changeRunning(false)} disabled={pipeBusy}>{pipeBusy ? '停止中…' : '停止'}</button>
                   </div>
                 </div>
                 <div className="pv-live-wrap">
@@ -1067,8 +1060,9 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                   <Kpi label="节点数" value={String(metricRows.length)} sub="有指标上报的节点" />
                   <Kpi label="总丢帧" value={String(totalDrops)} sub="累计 dropped_packets" tone={totalDrops > 0 ? 'warn' : 'ok'} />
                   <Kpi label="平均 FPS" value={avgFps != null ? avgFps.toFixed(1) : '—'} sub="仅统计 FPS > 0 的节点" />
-                  <Kpi label="CPU（进程）" value={system.process_cpu_percent != null ? `${(system.process_cpu_percent / 100).toFixed(1)} 核` : (system.cpu_percent != null ? `${system.cpu_percent}%` : '—')} sub="process_cpu_percent · 100=1核" />
-                  <Kpi label="GPU 专用内存" value={system.gpu_memory_mb != null && system.gpu_memory_mb >= 0 ? mbText(system.gpu_memory_mb) : '—'} sub="process NvMap · system.gpu_memory_mb" />
+                  <Kpi label="进程 CPU" value={processCpuText(system.process_cpu_percent)} sub={`系统 CPU ${utilizationText(system.cpu_percent)}`} />
+                  <Kpi label="GPU 利用率" value={utilizationText(system.gpu_util_percent)} sub="设备利用率" />
+                  <Kpi label="显存占用" value={gpuMemoryText(system.gpu_memory_mb)} sub="进程 NvMap 或 CUDA 设备总占用" />
                   <Kpi label="内存占用" value={system.memory_mb != null ? mbText(system.memory_mb) : '—'} sub="system.memory_mb · 进程 RSS" />
                 </div>
 
@@ -1091,15 +1085,21 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                 </div>
                 <div className="pv-trends">
                   <TrendCard
-                    title="CPU"
-                    value={lastTrend ? `${lastTrend.cpu}%` : '—'}
-                    values={trendSamples.map((sample) => sample.cpu)}
+                    title="进程 CPU"
+                    value={processCpuText(lastTrend?.processCpu)}
+                    values={trendSamples.map((sample) => sample.processCpu).filter(validMetric)}
                     color="var(--warn)"
                   />
                   <TrendCard
-                    title="GPU 显存"
-                    value={lastTrend ? mbText(lastTrend.gpu) : '—'}
-                    values={trendSamples.map((sample) => sample.gpu)}
+                    title="GPU 利用率"
+                    value={utilizationText(lastTrend?.gpuUtil)}
+                    values={trendSamples.map((sample) => sample.gpuUtil).filter(validUtilization)}
+                    color="var(--ok)"
+                  />
+                  <TrendCard
+                    title="显存占用"
+                    value={gpuMemoryText(lastTrend?.gpu)}
+                    values={trendSamples.map((sample) => sample.gpu).filter(validMetric)}
                     color="var(--primary)"
                   />
                   <TrendCard
@@ -1182,7 +1182,9 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                                       }
                                     }}
                                   >
-                                    <td className="pv-node-name">{row.node}</td>
+                                    <td className="pv-node-name">{row.node}
+                                      {row.stream && <small title={row.stream.detail} style={{ color: row.stream.ok ? 'var(--ok)' : 'var(--warn)' }}> · {row.stream.label}</small>}
+                                    </td>
                                     <td>{row.fps.toFixed(1)}</td>
                                     <td>{row.total}</td>
                                     <td className={row.dropped > 0 ? 'bad' : ''}>{dropText(row)}</td>

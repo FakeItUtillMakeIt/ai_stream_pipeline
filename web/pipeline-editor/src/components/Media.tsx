@@ -21,11 +21,13 @@ export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency 
   // /live/* 由 http_server 反向代理到 mediamtx 8888，无需再拼端口。
   const srcUrl = url;
   const [error, setError] = useState('');
-  const [attempt, setAttempt] = useState(0);
+  const [reload, setReload] = useState(0);
+  const retries = useRef(0);
   const statusRef = useRef(onStatus);
   statusRef.current = onStatus;
   const metaRef = useRef(onMeta);
   metaRef.current = onMeta;
+  useEffect(() => { retries.current = 0; }, [url, lowLatency]);
   useEffect(() => {
     const v = ref.current; setError('');
     if (!v || !srcUrl) return;
@@ -33,6 +35,14 @@ export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency 
     let hls: Hls | null = null;
     let retryTimer: number | undefined;
     let disposed = false;
+    let recoveringMedia = false;
+    const reconnect = () => {
+      if (!disposed) setReload(n => n + 1);
+    };
+    const online = () => {
+      retries.current = 0;
+      reconnect();
+    };
     const reportMeta = () => {
       if (!v) return;
       const level = hls?.levels?.[0];
@@ -42,7 +52,13 @@ export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency 
         bitrateKbps: level?.bitrate ? Math.round(level.bitrate / 1000) : null,
       });
     };
-    const onPlaying = () => { statusRef.current?.('playing'); reportMeta(); };
+    const onPlaying = () => {
+      retries.current = 0;
+      recoveringMedia = false;
+      setError('');
+      statusRef.current?.('playing');
+      reportMeta();
+    };
     const onVideoError = () => statusRef.current?.('error');
     const onLoadedMeta = () => reportMeta();
     v.addEventListener('playing', onPlaying);
@@ -50,7 +66,9 @@ export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency 
     v.addEventListener('loadedmetadata', onLoadedMeta);
     const isHls = srcUrl.includes('.m3u8');
     if (isHls && Hls.isSupported()) {
-      hls = new Hls({ lowLatencyMode: lowLatency, enableWorker: true });
+      // 大屏持续播放时限制已播分片的驻留时间，避免多路缓存随运行时间增长。
+      hls = new Hls({ lowLatencyMode: lowLatency, enableWorker: true, backBufferLength: 30 });
+      window.addEventListener('online', online);
       hls.loadSource(srcUrl);
       hls.attachMedia(v);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -59,17 +77,25 @@ export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency 
       });
       hls.on(Hls.Events.LEVEL_SWITCHED, reportMeta);
       hls.on(Hls.Events.ERROR, (_e, data) => {
-        if (!data.fatal) return;
+        if (disposed || !data.fatal || retryTimer !== undefined) return;
         // 网络/清单错误：流可能刚启动未就绪 → 自动重试（最多 8 次，间隔 2.5s）
-        if ((data.type === Hls.ErrorTypes.NETWORK_ERROR || data.type === Hls.ErrorTypes.OTHER_ERROR) && attempt < 8) {
+        if ((data.type === Hls.ErrorTypes.NETWORK_ERROR || data.type === Hls.ErrorTypes.OTHER_ERROR) && retries.current < 8) {
+          retries.current++;
           hls?.destroy();
+          hls = null;
           statusRef.current?.('connecting');
-          retryTimer = window.setTimeout(() => { if (!disposed) setAttempt((a) => a + 1); }, 2500);
+          retryTimer = window.setTimeout(reconnect, 2500);
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveringMedia) {
+          recoveringMedia = true;
+          statusRef.current?.('connecting');
+          hls?.recoverMediaError();
           return;
         }
         let msg = `HLS ${data.type}/${data.details}`;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) msg += '（网络/CORS：确认媒体服务器已开放跨源，或用 ffplay 验证地址可达）';
-        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) { msg += '（媒体错误：尝试恢复）'; hls?.recoverMediaError(); }
+        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) msg += '（媒体错误，自动恢复失败）';
         else if (data.type === Hls.ErrorTypes.OTHER_ERROR) msg += '（无法加载清单，检查 URL/是否 404）';
         setError(msg);
         statusRef.current?.('error');
@@ -82,13 +108,16 @@ export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency 
     }
     return () => {
       disposed = true;
+      window.removeEventListener('online', online);
       v.removeEventListener('playing', onPlaying);
       v.removeEventListener('error', onVideoError);
       v.removeEventListener('loadedmetadata', onLoadedMeta);
-      if (retryTimer) clearTimeout(retryTimer);
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
       hls?.destroy();
+      v.removeAttribute('src');
+      v.load();
     };
-  }, [url, attempt, lowLatency]);
+  }, [url, reload, lowLatency]);
   if (!url) return <div className="pv-empty">该管道未配置 play_url（在 sink 节点填"播放地址"）</div>;
   if (compact) {
     return (

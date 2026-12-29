@@ -2,6 +2,7 @@
 #include "shared_batch_worker.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -61,19 +62,19 @@ SharedBatchWorker::SharedBatchWorker(std::string label, int max_batch,
 }
 
 void SharedBatchWorker::addClient() {
-    const int previous = active_clients_.fetch_add(1);
-    if (previous == 0) {
-        std::lock_guard<std::mutex> lock(stats_mutex_);
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    if (active_clients_.fetch_add(1) == 0) {
+        recent_frames_ = recent_infer_ms_ = recent_batches_ = 0.0;
         active_since_ = std::chrono::steady_clock::now();
         active_start_frames_ = frames_;
     }
 }
 
 void SharedBatchWorker::removeClient() {
-    const int previous = active_clients_.fetch_sub(1);
-    if (previous <= 1) {
-        if (previous < 1) active_clients_.store(0);
-        std::lock_guard<std::mutex> lock(stats_mutex_);
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    if (active_clients_.load() == 0) return;
+    if (active_clients_.fetch_sub(1) == 1) {
+        recent_frames_ = recent_infer_ms_ = recent_batches_ = 0.0;
         active_since_ = {};
         active_start_frames_ = 0;
     }
@@ -81,10 +82,22 @@ void SharedBatchWorker::removeClient() {
 
 int SharedBatchWorker::effectiveWaitMs() const {
     const int clients = active_clients_.load();
+    // 每个检测节点同步提交，单路时不会有第二个请求可以合并。
+    if (clients == 1 || max_batch_ == 1 || wait_ms_ == 0) return 0;
     int dynamic_wait = 30;
     if (clients <= 2) dynamic_wait = 5;
     else if (clients <= 4) dynamic_wait = 20;
     else if (clients <= 8) dynamic_wait = 25;
+    // 连续未满批时，凑批最多花约两批的推理时间。保留 5ms 的到达抖动余量，
+    // 满载时仍可用完整窗口。衰减权重达到 3 至少需要 4 个成功批次。
+    if (clients > 2) {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        const int target = std::min(max_batch_, clients);
+        if (recent_batches_ >= 3 && recent_frames_ < 0.9 * target * recent_batches_) {
+            const int budget = static_cast<int>(std::ceil(2 * recent_infer_ms_ / recent_batches_));
+            dynamic_wait = std::clamp(budget, 5, dynamic_wait);
+        }
+    }
     return std::min(wait_ms_, dynamic_wait);
 }
 
@@ -102,6 +115,11 @@ double SharedBatchWorker::capacityFps() const {
     const uint64_t processed = frames_ >= active_start_frames_
         ? frames_ - active_start_frames_ : 0;
     return static_cast<double>(processed) / seconds;
+}
+
+double SharedBatchWorker::schedulingCapacityFps() const {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    return recent_infer_ms_ > 0.0 ? recent_frames_ * 1000.0 / recent_infer_ms_ : 0.0;
 }
 
 double SharedBatchWorker::maxThroughputFps() const {
@@ -157,7 +175,11 @@ SharedBatchWorker::submit(std::vector<std::shared_ptr<core::VideoFramePacket>> f
     }
     cv_.notify_one();
 
-    if (future.wait_for(kSubmitTimeout) != std::future_status::ready) {
+    if (future.wait_until(request->enqueued_at + kSubmitTimeout) != std::future_status::ready) {
+        // 排队中的帧立即释放；已取出但仍在凑批的请求由派发前的检查过滤。
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = std::find(queue_.begin(), queue_.end(), request);
+        if (it != queue_.end()) queue_.erase(it);
         throw std::runtime_error(
             "SharedBatchWorker(" + label_ + "): submit timed out after 5s");
     }
@@ -198,6 +220,7 @@ nlohmann::json SharedBatchWorker::snapshot() const {
     out["effective_wait_ms"] = effective_wait_ms;
     out["effective_max_batch"] = effective_max_batch;
     out["capacity_fps"] = capacity_fps;
+    out["scheduling_capacity_fps"] = schedulingCapacityFps();
     out["max_throughput_fps"] = max_throughput_fps;
     out["queue_depth"] = queue_depth;
     out["batches"] = batches;
@@ -248,17 +271,14 @@ void SharedBatchWorker::run() {
         }
 
         std::vector<std::shared_ptr<Request>> batch;
-        size_t batch_frames = 0;
         const int wait_ms = effectiveWaitMs();
         const size_t max_batch = static_cast<size_t>(effectiveMaxBatch());
 
-        auto first = queue_.front();
+        batch.push_back(std::move(queue_.front()));
         queue_.pop_front();
-        batch.push_back(first);
-        batch_frames += first->frames.size();
+        size_t batch_frames = batch.front()->frames.size();
 
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        const auto deadline = batch.front()->enqueued_at + std::chrono::milliseconds(wait_ms);
         while (batch_frames < max_batch) {
             const bool ready = cv_.wait_until(lock, deadline, [this] {
                 return !running_ || !queue_.empty();
@@ -288,6 +308,14 @@ void SharedBatchWorker::run() {
         }
 
         const auto dispatched_at = std::chrono::steady_clock::now();
+        // 在同一把队列锁内确定本批成员，避免超时请求进入后端或吞吐统计。
+        batch.erase(std::remove_if(batch.begin(), batch.end(), [&](const auto& request) {
+            if (dispatched_at < request->enqueued_at + kSubmitTimeout) return false;
+            batch_frames -= request->frames.size();
+            failBatch({request}, "submit timed out after 5s");
+            return true;
+        }), batch.end());
+        if (batch.empty()) continue;
         {
             std::lock_guard<std::mutex> stats_lock(stats_mutex_);
             batches_ += 1;
@@ -335,6 +363,13 @@ void SharedBatchWorker::dispatchBatch(
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
         total_infer_ms_ += infer_ms;
+        // 分别平滑帧数和用时，防止短小批次的瞬时 FPS 主导预算。
+        if (!failed && outputs.size() == frame_count && infer_ms > 0.0 && active_clients_ > 0) {
+            constexpr double decay = 0.9;
+            recent_frames_ = recent_frames_ * decay + frame_count;
+            recent_infer_ms_ = recent_infer_ms_ * decay + infer_ms;
+            recent_batches_ = recent_batches_ * decay + 1.0;
+        }
     }
 
     if (failed) {

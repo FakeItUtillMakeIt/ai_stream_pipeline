@@ -1,6 +1,6 @@
 // src/nodes/infer/detection_infer.h
 // 检测推理节点——使用 HAL 抽象接口，支持多后端切换
-// 【加速优化】Pinned Memory + CUDA Graph + 双流异步
+// 【加速优化】Pinned Memory + CUDA Graph
 #pragma once
 
 #include "ai_stream/nodes/i_infer_node.h"
@@ -180,6 +180,7 @@ public:
     }
 
 private:
+    void updateBatchDeadline();
     void flushBatch();
     bool initEngine(const std::string& engine_path);
 
@@ -209,6 +210,7 @@ private:
     // CUDA Graph 相关（TensorRT 特有优化）
     bool captureCudaGraph(int batch_size);
     bool executeCudaGraph();
+    bool bindCudaTensors(void* input);
     void destroyCudaGraph();
 
     // Pinned Memory 管理
@@ -230,9 +232,8 @@ private:
     std::shared_ptr<SharedDetectionEngine> shared_engine_;
     std::shared_ptr<std::mutex> engine_mutex_;
 
-    // 双流架构：compute_stream 用于推理，transfer_stream 用于内存传输
+    // 同一批的输入、推理和输出在同一流上顺序执行
     cudaStream_t compute_stream_ = nullptr;
-    cudaStream_t transfer_stream_ = nullptr;
 
     // Tensor 名称
     std::string input_name_ = "images";
@@ -271,7 +272,6 @@ private:
     // CUDA Graph 相关
     cudaGraph_t cuda_graph_ = nullptr;
     cudaGraphExec_t cuda_graph_exec_ = nullptr;
-    void* cuda_graph_workspace_ = nullptr;
     int cuda_graph_batch_size_ = 0;
     std::atomic<bool> cuda_graph_enabled_{false};
     bool cuda_graph_ready_ = false;
@@ -315,11 +315,12 @@ private:
     };
 
     // 批次收集（仅在 worker 线程内访问，无需锁）
-    std::vector<std::shared_ptr<core::VideoFramePacket>> batch_frames_;
-    std::chrono::steady_clock::time_point batch_start_tp_;
-    uint64_t batch_start_ms_ = 0;
-    bool batch_active_ = false;
-
+    struct PendingFrame {
+        std::shared_ptr<core::VideoFramePacket> frame;
+        std::chrono::steady_clock::time_point arrived;
+        int64_t decision_ms;  // 调度使用到达时的墙钟时间，避免媒体 PTS 回退
+    };
+    std::vector<PendingFrame> batch_;
     std::chrono::milliseconds batch_timeout_ms_{20};
     std::atomic<int> max_batch_size_{1};
 
@@ -334,9 +335,6 @@ private:
     std::string scheduled_node_id_;
     std::unordered_map<std::string, std::vector<core::InferenceResultPacket::BBox>>
         last_detections_;
-    // 调度使用帧到达本节点的墙钟时间（与 GPU 负载的时间口径一致），
-    // 不直接使用媒体 PTS：B 帧解码顺序或文件循环会让 PTS 回退。
-    std::vector<int64_t> batch_decision_ts_;
 
     // 置信度阈值（全局）
     float confidence_threshold_ = 0.25f;

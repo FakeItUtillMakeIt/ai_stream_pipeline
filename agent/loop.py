@@ -41,6 +41,7 @@ from .tools.base import (
 LOOP_TIMEOUT_S = 45.0
 MAX_TOOL_RETRIES = 2
 MAX_CONTEXT_MESSAGES = 24
+MAX_HISTORY_BYTES = 128 * 1024
 MAX_TOOL_CONTENT_CHARS = 8192
 
 APOLOGY_REPLY = "无法在限定步骤内完成，请缩小问题范围后重试。"
@@ -106,6 +107,13 @@ class AgentLoop:
     ) -> ChatResult:
         """Run one request and persist its conversation history on ``session``."""
 
+        result = await self._run_turn(session, user_text, context, token)
+        session.messages[:] = self._recent_history(session.messages)
+        return result
+
+    async def _run_turn(
+        self, session: Session, user_text: str, context: dict, token: str,
+    ) -> ChatResult:
         started = _now()
         role = session.role
         session.context = dict(context or {})
@@ -613,19 +621,18 @@ class AgentLoop:
 
     @staticmethod
     def _recent_history(messages: list[dict]) -> list[dict]:
-        """Keep roughly the last 24 messages, starting at a user boundary.
-
-        Starting only at a ``user`` message keeps assistant tool calls and their
-        tool results together. If no such boundary exists we keep everything.
-        """
-
-        if len(messages) <= MAX_CONTEXT_MESSAGES:
-            return list(messages)
-        start = len(messages) - MAX_CONTEXT_MESSAGES
-        for index in range(start, len(messages)):
-            if messages[index].get("role") == "user":
-                return messages[index:]
-        return list(messages)
+        """Retain whole user turns within both the message and byte limits."""
+        start = len(messages)
+        remaining = MAX_HISTORY_BYTES
+        lower_bound = max(0, len(messages) - MAX_CONTEXT_MESSAGES)
+        for index in range(len(messages) - 1, lower_bound - 1, -1):
+            message = messages[index]
+            remaining -= len(json.dumps(message, ensure_ascii=False).encode())
+            if remaining < 0:
+                break
+            if message.get("role") == "user":
+                start = index
+        return messages[start:]
 
     @staticmethod
     def _merge_usage(total: dict, usage: Any) -> None:

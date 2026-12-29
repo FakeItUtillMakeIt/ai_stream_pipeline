@@ -81,6 +81,6 @@ TEST(EncodedPacketMuxer, RejectsMissingExtradata) {
     p.keyframe = true;
     p.data = {0, 0, 0, 1, 0x65};
     EncodedPacketMuxer muxer;
-    EXPECT_FALSE(muxer.open("/tmp/bad.mp4", "mp4", p));
+    EXPECT_FALSE(muxer.open((std::filesystem::temp_directory_path() / "bad.mp4").string(), "mp4", p));
     muxer.close();
 }

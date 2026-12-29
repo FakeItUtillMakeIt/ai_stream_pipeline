@@ -48,7 +48,7 @@ namespace ai_stream
             const std::shared_ptr<core::InferenceResultPacket> packet,
             uint8_t zone_no, ZonePoints zone_points)
         {
-            LOG_INFO_FMT("DiscoverHoseCutoffRule::rule_logic()");
+            LOG_DEBUG_FMT("DiscoverHoseCutoffRule::rule_logic()");
             int hose_count = 0;
             std::vector<int> hose_track_ids;
             for (const auto &box : packet->detections)

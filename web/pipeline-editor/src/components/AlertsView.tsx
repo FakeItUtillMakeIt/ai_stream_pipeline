@@ -81,13 +81,15 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
   const [stats, setStats] = useState<AlertStats>({});
   const [detail, setDetail] = useState<string | null>(null);
   const [err, setErr] = useState('');
+  const [ackError, setAckError] = useState('');
+  const querySeq = useRef(0);
   const [busy, setBusy] = useState(false);
   const [moreBusy, setMoreBusy] = useState(false);
   const [newAlert, setNewAlert] = useState(0);
   const filterKeyRef = useRef('');
   const lastTotalRef = useRef(0);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [bulkBusy, setBulkBusy] = useState(false);
+  const [ackBusy, setAckBusy] = useState(false);
   const [lightbox, setLightbox] = useState<{ url: string; name: string } | null>(null);
 
   // 当前查看的管道/告警详情回传外层，供 AI 助手上下文使用。
@@ -108,7 +110,9 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
   };
 
   const loadAlerts = useCallback(async (offset: number, append: boolean) => {
-    if (append) setMoreBusy(true); else setBusy(true);
+    const seq = ++querySeq.current;
+    setMoreBusy(append);
+    setBusy(!append);
     try {
       const p: Record<string, string | number> = { limit: ALERT_PAGE, offset, proc };
       if (pipeline) p.pipeline = pipeline;
@@ -117,6 +121,7 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
       if (decision && decision !== 'all') p.decision = decision;
       const f = fromMs(); if (f) p.from = f;
       const r = await api.alerts(settings, p);
+      if (seq !== querySeq.current) return;
       if (r.ok) {
         const incoming: AlertRec[] = Array.isArray(r.json?.items) ? r.json.items : [];
         if (append) {
@@ -144,24 +149,29 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
         setErr('查询失败: ' + JSON.stringify(r.json));
       }
       const s = await api.alertsStats(settings, pipeline);
-      if (s.ok) setStats(s.json || {});
+      if (seq === querySeq.current && s.ok) setStats(s.json || {});
     } catch (e: any) {
-      setErr('查询异常: ' + (e?.message || e));
+      if (seq === querySeq.current) setErr('查询异常: ' + (e?.message || e));
     } finally {
-      if (append) setMoreBusy(false); else setBusy(false);
+      if (seq === querySeq.current) {
+        setMoreBusy(false);
+        setBusy(false);
+      }
     }
   }, [settings, pipeline, type, proc, decision, q, range]);
 
   const refresh = useCallback(() => loadAlerts(0, false), [loadAlerts]);
+  const currentRefresh = useRef(refresh);
+  currentRefresh.current = refresh;
   const loadMore = () => loadAlerts(items.length, true);
 
   useEffect(() => { listPipelines(settings).then(setPipes).catch(() => {}); /* eslint-disable-next-line */ }, [settings.baseUrl, settings.token]);
   useEffect(() => { refresh(); }, [refresh]);
   useEffect(() => {
     // 已加载多页时暂停自动刷新，避免把用户翻出来的记录冲掉
-    const t = setInterval(() => { if (items.length <= ALERT_PAGE) refresh(); }, 8000);
+    const t = setInterval(() => { if (!busy && !moreBusy && items.length <= ALERT_PAGE) refresh(); }, 8000);
     return () => clearInterval(t);
-  }, [refresh, items.length]);
+  }, [refresh, items.length, busy, moreBusy]);
   useEffect(() => { if (initialPipeline) setPipeline(initialPipeline); }, [initialPipeline]);
 
   // 筛选条件写入 URL，刷新/分享/前进后退可恢复
@@ -192,8 +202,6 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  const doAck = async (uid: string, p: string) => { await api.alertsAck(settings, uid, p); refresh(); };
-
   // 筛选条件变化时清空选择；自动刷新/加载更多不会打断勾选
   useEffect(() => {
     setSelected({});
@@ -218,18 +226,34 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
   const allSelected = items.length > 0 && items.every((a) => selected[a.uid]);
   const toggleAll = () => setSelected(allSelected ? {} : Object.fromEntries(items.map((a) => [a.uid, true])));
 
-  const doBulk = async (proc: string) => {
-    const uids = items.filter((a) => selected[a.uid]).map((a) => a.uid);
-    if (!uids.length) return;
-    setBulkBusy(true);
+  const applyStatus = async (uids: string[], status: string) => {
+    if (ackBusy || !uids.length) return;
+    setAckBusy(true);
+    setAckError('');
+    const done = new Set<string>();
+    const expected = new Map(items.map(a => [a.uid, a.proc || 'new']));
+    let conflict = false;
+    let reason = '';
     try {
-      for (const uid of uids) await api.alertsAck(settings, uid, proc);
+      for (const uid of uids) {
+        const previous = expected.get(uid);
+        if (!previous) { conflict = true; continue; }
+        const response = await api.alertsAck(settings, uid, status, '', '', previous);
+        if (response.ok) done.add(uid);
+        else if (response.status === 409) conflict = true;
+        else reason = response.json?.error || `HTTP ${response.status}`;
+      }
+    } catch {
+      reason = '网络连接失败，请检查连接后重试';
     } finally {
-      setBulkBusy(false);
-      setSelected({});
-      refresh();
+      if (conflict) reason = '告警状态已变化，已保留现有处理结果，请重新核对';
+      if (done.size !== uids.length) setAckError(`${uids.length - done.size} 条告警未确认保存成功，${reason}`);
+      setSelected(prev => Object.fromEntries(Object.entries(prev).filter(([uid]) => !done.has(uid))));
+      setAckBusy(false);
+      if (done.size || conflict) currentRefresh.current();
     }
   };
+  const doBulk = (status: string) => applyStatus(items.filter(a => selected[a.uid]).map(a => a.uid), status);
 
   const exportCsv = (onlySelected = false) => {
     const rows = onlySelected ? items.filter((a) => selected[a.uid]) : items;
@@ -314,10 +338,11 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
           已解决 <b style={{ color: 'var(--ok)' }}>{stats.resolve || 0}</b> ·
           共 {stats.total || 0}
         </span>
-        <button className="btn sm" onClick={() => exportCsv(false)} disabled={items.length === 0 || bulkBusy}>导出当前</button>
+        <button className="btn sm" onClick={() => exportCsv(false)} disabled={items.length === 0 || ackBusy}>导出当前</button>
         <button className="btn sm" onClick={refresh} disabled={busy}>{busy ? '刷新中…' : '刷新'}</button>
       </div>
       {err && <div className="al-err">{err}</div>}
+      {ackError && <div className="al-err" role="alert">{ackError}</div>}
       <AlertOverview stats={stats} />
 
       <div className="al-body">
@@ -362,10 +387,10 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
                   <div className="al-time">{a.ts ? new Date(a.ts).toLocaleString() : '—'}</div>
                 </div>
                 <div className="al-acts" onClick={(e) => e.stopPropagation()}>
-                  {pr === 'new' && <button className="btn sm" onClick={() => doAck(a.uid, 'ack')}>确认</button>}
-                  {pr !== 'dismiss' && <button className="btn sm" onClick={() => doAck(a.uid, 'dismiss')}>误报</button>}
-                  {pr !== 'resolve' && <button className="btn sm" onClick={() => doAck(a.uid, 'resolve')}>已解决</button>}
-                  {pr !== 'new' && <button className="btn sm ghost" onClick={() => doAck(a.uid, 'new')}>重置</button>}
+                  {pr === 'new' && <button className="btn sm" disabled={ackBusy} onClick={() => applyStatus([a.uid], 'ack')}>确认</button>}
+                  {pr !== 'dismiss' && <button className="btn sm" disabled={ackBusy} onClick={() => applyStatus([a.uid], 'dismiss')}>误报</button>}
+                  {pr !== 'resolve' && <button className="btn sm" disabled={ackBusy} onClick={() => applyStatus([a.uid], 'resolve')}>已解决</button>}
+                  {pr !== 'new' && <button className="btn sm ghost" disabled={ackBusy} onClick={() => applyStatus([a.uid], 'new')}>重置</button>}
                 </div>
                 {detail === a.uid && (
                   <div className="al-detail">
@@ -416,20 +441,20 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
       {selectedCount > 0 && (
         <div className="al-bulk">
           <span>已选 <b>{selectedCount}</b> 项</span>
-          <button className="btn sm primary" onClick={() => doBulk('ack')} disabled={bulkBusy}>确认</button>
-          <button className="btn sm" onClick={() => doBulk('dismiss')} disabled={bulkBusy}>误报</button>
-          <button className="btn sm" onClick={() => doBulk('resolve')} disabled={bulkBusy}>已解决</button>
-          <button className="btn sm ghost" onClick={() => doBulk('new')} disabled={bulkBusy}>重置</button>
-          <button className="btn sm" onClick={() => exportCsv(true)} disabled={bulkBusy}>导出选中</button>
+          <button className="btn sm primary" onClick={() => doBulk('ack')} disabled={ackBusy}>确认</button>
+          <button className="btn sm" onClick={() => doBulk('dismiss')} disabled={ackBusy}>误报</button>
+          <button className="btn sm" onClick={() => doBulk('resolve')} disabled={ackBusy}>已解决</button>
+          <button className="btn sm ghost" onClick={() => doBulk('new')} disabled={ackBusy}>重置</button>
+          <button className="btn sm" onClick={() => exportCsv(true)} disabled={ackBusy}>导出选中</button>
           <div className="spacer" />
-          {bulkBusy && <span className="al-bulk-busy">处理中…</span>}
+          {ackBusy && <span className="al-bulk-busy">处理中…</span>}
           <button className="btn sm ghost" onClick={() => setSelected({})}>取消选择</button>
         </div>
       )}
       <div className="al-foot">
         <span>显示 {items.length} / {total}</span>
         {items.length < total && (
-          <button className="btn sm" onClick={loadMore} disabled={moreBusy}>
+          <button className="btn sm" onClick={loadMore} disabled={busy || moreBusy}>
             {moreBusy ? '加载中…' : '加载更多'}
           </button>
         )}

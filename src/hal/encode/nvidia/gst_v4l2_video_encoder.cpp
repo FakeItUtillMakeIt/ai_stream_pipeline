@@ -8,6 +8,7 @@
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
 
+#include <opencv2/imgproc.hpp>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -267,13 +268,18 @@ bool GstV4l2VideoEncoder::encode(const uint8_t* yuv420p, size_t size, int64_t pt
 bool GstV4l2VideoEncoder::encodeBgr(const uint8_t* bgr, int width, int height,
                                     int step, int64_t pts,
                                     std::vector<EncodedPacket>& packets) {
-    if (!opened_ || !bgr || width <= 0 || height <= 0 || step < width * 3) {
+    if (!opened_ || !bgr_input_ || !bgr || width <= 0 || height <= 0 || step / 3 < width) {
         return false;
     }
-    // appsrc caps 在 open() 时已按 width_/height_ 协商；尺寸不一致时交给
-    // EncoderBase 回退到 sws 路径（那里有缩放上下文）。
-    if (!bgr_input_ || width != width_ || height != height_) {
-        return false;
+    // appsrc 已协商为 BGR，缩放时也必须保留该格式。
+    cv::Mat resized;
+    if (width != width_ || height != height_) {
+        cv::Mat src(height, width, CV_8UC3, const_cast<uint8_t*>(bgr), step);
+        cv::resize(src, resized, cv::Size(width_, height_));
+        bgr = resized.data;
+        width = width_;
+        height = height_;
+        step = static_cast<int>(resized.step);
     }
 
     // GStreamer 的 BGR caps 按 width*3 的紧凑 stride 解析缓冲区，

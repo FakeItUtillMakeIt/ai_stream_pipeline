@@ -25,6 +25,9 @@
 "queue": { "capacity": 64, "drop_policy": "drop_newest|drop_oldest|block", "push_timeout_ms": 10 }
 ```
 
+三种策略都优先接收流结束包（`STREAM_END`）。队列已满时会淘汰最早的包，为结束包腾出位置。
+结束包入队后，节点拒绝后续写入，消费者按顺序处理剩余数据。重启节点后队列重新接收数据。
+
 ### 鉴权与角色（研发 / 实施）
 
 - **可选鉴权**：`AI_STREAM_API_TOKEN`=研发/管理员 token；`AI_STREAM_IMPL_TOKEN`=实施 token。设置任一即启用；所有 `/api/` 接口需带 `Authorization: Bearer <token>`，否则 `401`。都不设置则视为开放（角色=dev，向后兼容）。
@@ -55,6 +58,7 @@
 | `rtsp_source` | RTSPSourceNode | RTSP 拉流 |
 | `file_source` | FileSourceNode | 文件源（loop/realtime 可选） |
 | `ffmpeg_decode` | FFmpegDecodeNode | FFmpeg 解码 |
+| `media_color` | MediaColorNode | 在分路前将 GPU NV12 转为共享的 GPU BGR |
 | `resize_normalize` | 预处理 | 通过 HAL 图像加速器选择 CPU/RGA/DVPP/NPP 路径 |
 | `ai_sampler` | AI 采样器 | 在 preprocess 之前标记本帧是否推理；不丢视频帧 |
 | `detection_infer` | DetectionInferNode | 目标检测（HAL：TensorRT/RKNN/BPU；动态 batch） |
@@ -79,6 +83,41 @@
 > 具体节点参数请参考各节点的 `configure()` 实现及
 > `config/pipelines/` 下的示例管道 JSON。
 
+### RTSP 断流恢复与抽帧
+
+在 `rtsp_source` 的 `params` 中设置以下参数。首次连接失败仍会返回启动失败，方便调用方发现地址或权限配置错误。
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `io_timeout_ms` | 10000 | 连接、探测、等待视频分别计时，范围 500 至 300000 毫秒。建议大于关键帧间隔，并留出网络抖动余量。 |
+| `reconnect_attempts` | 10 | 断流后最多重试次数，支持 0 至 1000000。0 表示断流即结束，-1 表示持续重试。 |
+| `skip_frames` | 1 | 配合 `ffmpeg_decode` 每解码 N 帧输出一帧。仍拉取并解码完整参考帧，降低下游推理和绘制负载。 |
+
+断流后依次等待 0.5、1、2、4 秒，之后每次等待 5 秒。收到新连接的有效关键帧后重置次数。
+重连保留原有的 `stream_id`，帧号继续递增，时间戳保留断流间隔。解码器丢弃旧连接的延迟帧，使用新连接的编码参数重新初始化。
+用尽重试次数后发送 `STREAM_END`。手动停止可以中断等待。
+
+### NVDEC 解码和画面叠加
+
+如果所有下游都能消费 GPU 帧，可在 `ffmpeg_decode` 的 `params` 中启用纯 GPU NV12 输出。
+
+```json
+{
+  "hw_decoder": true,
+  "output_bgr": false,
+  "output_nv12": true,
+  "gpu_nv12_only": true
+}
+```
+
+`gpu_nv12_only` 默认关闭。开启后，仅在 NVDEC 能够保留设备上的 NV12 帧且无需输出 CPU BGR 时跳过下载。
+其他情况沿用原来的主存输出路径。需要紧凑主存 NV12 的节点应保留默认设置。
+
+媒体和 AI 分路时，建议把 `media_color` 放在 `frame_tee` 之前，让预处理和绘制共用转换结果。
+若下游还需要 CPU BGR，可在 `media_color` 设置 `ensure_cpu_bgr=true`。
+`osd_draw` 默认开启告警面板，设为 `{"panel":{"enabled":false}}` 可隐藏面板，保留检测框和标签。
+绘制后的图像仍会传回主存，供编码器或快照使用。
+
 ### AI 采样前移（`ai_sampler`）
 
 新图可以把采样决策放在预处理之前：
@@ -101,6 +140,7 @@ decode → ai_sampler → resize_normalize → detection_infer
 
 - `ai_sampler` 调用 detection 节点的 scheduler 目标，写入
   `VideoFramePacket.ai_sample_decided/ai_sample`；
+- 采样间隔按媒体时间戳计算。时间戳缺失、停滞或回退时，改用帧到达间隔，保留原始时间戳。
 - **不丢帧**：每个视频帧仍会继续传给 draw/sink，只把“是否推理”前移；
 - detection 对已决策帧直接使用标志，不再重复调用 scheduler；旧图没有
   sampler 时仍走原有门控；
@@ -122,6 +162,8 @@ decode → ai_sampler → resize_normalize → detection_infer
 - `latest_overlay_merge`：按 `(stream_id, branch_id)` 保存最新 AI 结果；
   媒体帧到达时，把未超过 `overlay_ttl_ms` 的各分支 detections/pose/action/
   relations/alert_result 合并成一个结果，供 draw 使用；
+- 合并时优先比较帧号，缺少帧号时比较时间戳。提前到达的结果等到对应帧再使用，
+  迟到的旧结果不会覆盖同一分支的新结果。每个分支只缓存一份结果。
 - overlay 端口容量足够吸收多模型分支的同一轮结果；frame 端口保持低延迟；
 - 所有端口都收到 `STREAM_END` 后节点才停止。
 - 完整双平面示例见 `config/pipelines/media_ai_plane_demo.json`：
@@ -130,6 +172,18 @@ decode → ai_sampler → resize_normalize → detection_infer
 - 该 demo 使用 CPU BGR 解码（`hw_decoder=false, output_bgr=true`），因为当前
   draw 需要 CPU/GPU BGR；GPU NV12-only 媒体帧还需要一个 GPU 色彩转换/OSD
   节点，暂不在本阶段。demo 只使用 `evidence_recorder`，不挂旧 evidence 节点。
+
+### RTMP 推流恢复（`rtmp_sink`）
+
+`rtmp://` 和 `rtmps://` 输出在独立线程中发送。管道启动成功表示节点已就绪，首次握手在收到编码关键帧后进行。
+推流服务离线时，推理和本地 `evidence_recorder` 仍可继续运行，编码器继续占用原有会话。
+本地 FLV 文件仍在编码线程中写入。
+
+- `io_timeout_ms` 默认 5000，允许 500 至 300000 毫秒，限制连接和单次写入的等待时间。
+- 连接或写入失败后，下一次尝试前依次等待 0.5、1、2、4 秒，此后每次等待 5 秒。重连从关键帧开始，新的推流时间戳从零开始。
+- 发送队列最多保留 25 个压缩包，排队超过 1 秒的包会被跳过。丢包后等待新的关键帧，断线期间的视频不会补推。
+- 已知目标分辨率时可设置 `output_width` 和 `output_height`，让编码器在节点启动时初始化。两者留空时按首帧分辨率初始化。
+- 手动停止会中断网络等待。自然结束时会先排空编码和发送队列，再通知下游。
 
 ### 编码包复用证据（`evidence_recorder`）
 
@@ -193,7 +247,9 @@ decode → ai_sampler → resize_normalize → detection_infer
 
 ## POST /api/v1/pipeline/build — 构建管道
 
-请求体：如上。
+请求体见上文。`graph.nodes` 至少需要一个节点。设置 `replace=true` 可覆盖已有管道。
+新图构建并保存成功后，旧实例停止，新实例进入待启动状态，需要另行调用 `start`。
+如果构建或保存失败，旧管道及其重启配置保持不变。切换前两份模型资源可能同时驻留，需预留内存和显存。
 
 **同步模式**：构建完成才返回（含模型加载，可能耗时较长）。
 
@@ -210,13 +266,19 @@ decode → ai_sampler → resize_normalize → detection_infer
      "message": "Pipeline build submitted, poll /api/v1/pipeline/status for progress"}
 ```
 
+异步模式下，`202` 只表示任务已入队。同一 ID 有未完成的构建或删除任务时，再次构建返回 `409`。
+首次构建失败时，状态为 `load_failed`，修正配置后可直接重试。覆盖失败时，状态反映原管道的运行情况，
+本次失败原因见 `last_error`。轮询应先检查 `last_error`，再确认状态为 `stopped` 后启动。
+异步接口也兼容顶层 `nodes`、`edges` 格式，读取时统一返回 `graph`。
+
 ## POST /api/v1/pipeline/start — 启动管道
 
 请求体：`{"id": "my_pipeline"}`
 
 - 同步：`200 {"status":"ok","id":"...","running":true}`；启动失败 `500`
 - 异步：`202 {"status":"accepted","id":"...","state":"starting"}`
-- 管道不存在：`404 {"error":"Pipeline not found"}`
+- 管道不存在时返回 `404`。异步构建已失败且没有可用实例、或正在删除时返回 `409`。
+- 异步模式允许在构建期间提交启动请求。若这次构建失败，该请求不会启动保留下来的旧图。
 
 ## POST /api/v1/pipeline/stop — 停止管道
 
@@ -235,6 +297,8 @@ decode → ai_sampler → resize_normalize → detection_infer
 - 不存在：`404`
 
 ## GET /api/v1/pipeline/list — 管道列表
+
+同步和异步列表均可返回字符串 `config_revision`。部署成功或服务恢复时生成新版本，保存草稿不改变版本。客户端可按管道 ID 和版本复用 `deployed=1` 的配置，切换服务或凭据时清空缓存。缺少版本时仍需重新拉取配置。
 
 ```json
 // 同步模式
@@ -280,10 +344,21 @@ decode → ai_sampler → resize_normalize → detection_infer
 
 ## GET /api/v1/metrics — 全量 JSON 指标
 
+节点连续 3 秒没有处理主数据包时，查询返回的 `fps` 归零。低帧率输入可能短暂显示无数据，判断断线时还应查看连接状态。单路指标接口也返回以下字段。
+
+| 字段 | 含义 |
+|---|---|
+| `last_packet_age_ms` | 距最近一次处理主数据包的毫秒数，尚无记录时为 -1 |
+| `stream_state` | RTSP 源或 RTMP 网络推流的状态，可为 `connecting`、`connected`、`reconnecting`、`stalled`、`failed`、`stopped`。其他节点为空字符串 |
+| `reconnect_attempts` | 本次启动以来实际发起的重连次数 |
+| `consecutive_failures` | 当前连续失败次数，流恢复后清零 |
+
+`stalled` 表示已连接但连续 3 秒无数据。重连期间 FPS 立即归零。预览页用 `dropped_packets / (total_packets + dropped_packets)` 估算累计丢弃比例。
+
 节点 `total_packets` / `fps` 统计的是该节点的**主数据流**，不是所有输入旁路：
 
 - `latest_overlay_merge`：只统计输出的媒体帧，不重复统计 overlay 输入；
-- `rtmp_sink`：只统计输入视频帧，不把编码包 tap 再算一次；
+- `rtmp_sink` 的网络输出按成功写入的编码包计数，延迟从进入发送队列算起。丢包数包含输入队列溢出、发送队列溢出、过期、等待关键帧和推流失败。文件输出按成功编码的输入帧计数。证据旁路不重复计数。
 - `evidence_recorder`：只统计 `ENCODED_FRAME`，不把同一视频周期的告警事件再算一次；
 - 辅助事件仍可继续广播给下游，但使用不记 FPS 的广播接口。
 
@@ -323,7 +398,7 @@ decode → ai_sampler → resize_normalize → detection_infer
         "max_batch": 8, "wait_ms": 25, "queue_depth": 0,
         "active_clients": 4, "effective_wait_ms": 20,
         "effective_max_batch": 4, "capacity_fps": 83.7,
-        "max_throughput_fps": 181.8,
+        "scheduling_capacity_fps": 227.5, "max_throughput_fps": 242.2,
         "batches": 12, "frames": 34,
         "avg_batch": 2.83, "avg_wait_ms": 3.2, "avg_infer_ms": 11.7
       }
@@ -332,22 +407,36 @@ decode → ai_sampler → resize_normalize → detection_infer
 }
 ```
 
-`target_fps=0` 表示不限制（单路低负载保持原行为）；多路或 GPU/内存压力升高时，
-调度器会按优先级和运行路数下发目标 FPS，检测节点按帧时间戳门控推理，
-跳过的帧复用最近一次检测结果并继续输出，因此 draw/sink 帧率不下降。
+`target_fps=0` 表示不限速。检测节点根据帧到达时刻决定是否执行推理。
+当采样时刻落在两帧之间时，调度器会在下一个周期补偿最多半个周期的误差。
+例如，25 FPS 输入采样到 2 FPS 时可以交替间隔 13 帧和 12 帧。
+跳过推理的帧仍会送往绘制和输出节点，调度跳帧与队列丢包分开统计。
 
 `inference.batch_workers` 为共享批量推理 worker 快照，未启用合批时为空数组。
 `label` 由模型路径和配置哈希组成，用于 Prometheus series 区分；`avg_batch`
 为每批平均帧数，`avg_wait_ms` 为请求平均排队等待（按请求统计），`avg_infer_ms`
 为每批平均推理耗时，`queue_depth` 为当前排队请求数。
 
-合批节点的每路预算：
-- 活跃路数 `<= 4`：`target_fps=0`，不主动跳帧，少路优先满帧推理；
-- 活跃路数 `> 4`：`target_fps = min(显式 max_fps, capacity_fps / 活跃路数 * 0.9)`；
-- `capacity_fps` 是 worker 最近活跃期的实际吞吐，`max_throughput_fps` 是不含
-  合批等待的推理上限；
-- 跳过的帧仍会输出当前视频帧并复用上一轮检测/跟踪结果，因此降的是推理 FPS，
-  不是 sink 视频 FPS。
+`wait_ms` 是配置上限，`effective_wait_ms` 是当前凑批窗口。从首个请求入队开始计时，
+前一批推理占用的时间也计入窗口。若前一批推理时间已经超过窗口，线程处理完前一批后
+直接合并队列中已有的请求。此时 `avg_wait_ms` 可能高于窗口。
+
+单路无需等待。三路及以上时，至少积累四个成功批次后，如果近期平均批量低于
+`effective_max_batch` 的 90%，线程会把窗口缩短到约两次平均推理的耗时。
+动态调整保留 5 ms 的余量，用户配置的更短上限仍然生效。负载回升后可恢复完整窗口。
+
+合批 worker 提供三种速率，单位均为帧/秒。
+
+| 指标 | 含义 |
+|---|---|
+| `capacity_fps` | 本次连续活跃期间的平均实际吞吐，受输入帧率、等待和限频影响 |
+| `scheduling_capacity_fps` | 近期成功批次的平滑帧数除以平滑推理用时，排除空闲和凑批等待。最后一路退出时清零 |
+| `max_throughput_fps` | 累计帧数除以累计推理用时，供性能分析 |
+
+同一 worker 的客户端角色相同时，少于或等于 4 路且没有显式上限时默认不限速。
+超过 4 路时，预热结束后按 `0.9 × scheduling_capacity_fps / 活跃路数` 分配，
+并受每路 `min_fps` 和非零 `max_fps` 约束。混合角色优先给推流和录像分配保底帧率，
+其余预算分配给纯分析任务。估算处理能力可能高于输入速率，实际吞吐请查看帧数增量。
 
 非 detection 重模型（relation/action/pose）也会按活跃路数动态隔帧：
 
@@ -388,7 +477,16 @@ relation 节点额外做了两项保护：
 部署 16 路时还应结合 `AI_STREAM_MAX_PIPELINES`、`AI_STREAM_MIN_FREE_GPU_MB`
 做准入。
 
-`gpu_util_percent=-1` 表示当前平台不可读。Jetson 走 sysfs，x86 优先动态加载 NVML，不依赖硬链接。
+资源指标位于 `system` 对象中。
+
+| 字段 | 统计范围和单位 |
+|---|---|
+| `cpu_percent` | 系统所有逻辑核的平均使用率，取值 0 到 100。 |
+| `process_cpu_percent` | 后端进程占用的 CPU 时间，100 对应 1 个逻辑核。例如 196 表示约 1.96 核。 |
+| `gpu_util_percent` | 设备利用率，取值 0 到 100，-1 表示不可读。Jetson 使用 sysfs，x86 优先动态加载 NVML。 |
+| `gpu_memory_mb` | 显存占用，单位 MiB。优先读取本进程的 NvMap 数据。在无 NvMap 的 CUDA 设备上使用设备总显存减去可用显存，包含其他进程占用。-1 表示不可读。 |
+
+调度器、监控大屏和实施台分别使用这些字段。缺少进程数据时，无法从系统平均使用率推算出后端进程的占用核数。
 
 ### 角色化推理调度
 
@@ -410,7 +508,7 @@ relation 节点额外做了两项保护：
 - `stream` / `record`：视频/证据关键路，AI 先拿 `min_fps` 保底；
 - `analyze`：只做分析的纯 AI 路，使用视频路保底后的剩余容量；
 - 缺省 `role="stream"`，旧图行为不变；
-- 所有角色仍共享同一个模型/worker，不额外加载模型。
+- 推理配置相同时，不同角色可以共享同一个模型和 worker。
 
 混合角色时，scheduler 按 worker 计算：
 
@@ -430,13 +528,15 @@ video_target = min_fps
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `AI_STREAM_MAX_PIPELINES` | `16` | 容量准入的最大并行路数；`<=0` 关闭路数限制 |
+| `AI_STREAM_MALLOC_TRIM_INTERVAL_S` | `300` | glibc 定期归还空闲内存页的间隔（秒）。监控线程观测到运行中的管线数降至零时额外回收一次。`<=0` 同时关闭两种回收。 |
+| `MALLOC_ARENA_MAX` | 由 glibc 决定 | glibc 启动时读取的进程级分配区数量上限。若频繁启停多路视频后 RSS 持续升高，可试用 `4`，同时观察吞吐量和队列丢包。 |
 | `AI_STREAM_MAX_NVENC_SESSIONS` | `12` | sink 硬件编码会话预算；`<=0` 不限制。超出后 sink 自动降级 libx264，不抢占已启动路 |
 | `AI_STREAM_MIN_FREE_GPU_MB` | `0` | 启动新管道要求的最小 GPU 空闲显存；`0` 默认关闭，GPU 部署建议设为 `512` |
 | `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，覆盖 detection_infer）；会串行推理并关闭 CUDA Graph。relation 模型不依赖该开关，始终按模型配置进程内共享 |
 | `AI_STREAM_BATCH_INFERENCE` | `0` | 设为 `1` 时所有检测节点默认开启跨路合批推理；节点 `detector_config.batch_inference` 配置优先 |
-| `AI_STREAM_BATCH_MAX` | `8` | 合批最大帧数，限制在 `1..32`；节点默认 `max_batch=8` |
-| `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批等待的上限；实际值按活跃路数动态收敛（≤2 路 5ms、3~4 路 20ms、5~8 路 25ms），限制在 `0..200` |
-| `AI_STREAM_BATCH_WARMUP_MS` | `10000` | 合批节点冷启动窗口；>4 路时窗口内先按 2 FPS 推理，等解码/编码器初始化完成后再升到 `min_fps`，避免瞬时打满显存 |
+| `AI_STREAM_BATCH_MAX` | `8` | 合批最大帧数，限制在 `1..32`。TensorRT 还受当前优化配置（profile）的批量上限约束。 |
+| `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批等待上限（毫秒），限制在 `0..200`。单路直接派发，2 路最多等 5 ms，3～4 路 20 ms，5～8 路 25 ms，更多路 30 ms。 |
+| `AI_STREAM_BATCH_WARMUP_MS` | `10000` | 同一 worker 超过 4 路时，预热期内每路最多 2 FPS，之后按容量和节点配置分配。设为 `0` 可关闭预热 |
 | `AI_STREAM_GPU_LOAD_PATH` | 空 | 覆盖 Jetson GPU 负载 sysfs 路径 |
 
 单节点也可在 `detector_config.inference` 中配置：
@@ -444,7 +544,11 @@ video_target = min_fps
 表示单路低负载不限制、多路/高负载时按 15 FPS 自动上限。`detector_config.share_model`
 可对单个节点开启共享模型池。`detector_config.batch_inference`（默认 `false`）
 开启跨路合批：同模型多路共享一个引擎并按 batch 推理，默认最大 batch 为 `8`、
-凑批等待 `25ms`，可通过上述环境变量覆盖。
+凑批等待上限为 `25ms`，可通过上述环境变量覆盖。
+
+`detector_config.class_thresholds` 可按类别覆盖全局 `conf_threshold`，如
+`{"person":0.4,"helmet":0.6}`。共享合批时，每组不同的阈值配置会分别创建
+worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书写顺序不影响复用。
 
 ## POST /api/v1/metrics — 单管道节点指标
 
@@ -487,9 +591,15 @@ video_target = min_fps
 推理节点通过 `model_role` + `model_categories` 声明能力（detection 节点写在 `detector_config` 内，relation/action 节点写在 params 顶层）。构建/启动时会校验已启用告警规则的模型角色、类别和动作标签；缺失时拒绝构建。
 
 ## GET /api/v1/pipeline/get-config?id=<id>
-返回该管道**已保存的配置**（`build`/`save-config` 时落盘的 `{id, graph}`），供编辑器"从服务器同步/导入"外部（如 Apipost/平台）创建的管道。
+默认优先返回 `save-config` 保存的编辑稿，没有编辑稿时返回上次构建成功的配置。
+使用 `?id=<id>&deployed=1` 可只取已部署配置。实施台、Agent 管线详情和自检使用已部署配置。
 - 无配置：`404 {"error":"config not found","id":"..."}`。
-> 编辑器"同步服务器"按钮 + 每 6s 静默轮询：拉 `list` 刷新运行态，并把"服务器有、本地无"的管道用本接口导入。预览页每 4s 轮询 `list`。
+> 编辑器"同步服务器"按钮 + 每 6s 静默轮询：拉 `list` 刷新运行态，并把"服务器有、本地无"的管道用本接口导入。预览页在上一次请求完成 5 秒后再轮询 `list`。
+
+## POST /api/v1/pipeline/save-config — 保存编辑稿
+
+仅研发角色可用。请求体包含 `id` 和 `graph`。保存不会构建或启停管道，也不改变重启恢复配置。
+同一 ID 的下一次成功构建会清除编辑稿。
 
 ## GET /api/v1/selfcheck?id=<id>
 实施页环境自检：后端真实探测该管道健康度，返回结构化 `checks`（每项 `key/label/level/detail`，`level ∈ ok|warn|err|idle`）。
@@ -530,12 +640,18 @@ video_target = min_fps
 - **闸门之前**（`evidence` 节点，`pre_gate`）：所有触发的告警都记（不受 VLM 闸门判决影响），含 `triggered/alert_name/snapshot`。
 - **闸门之后**（`vlm_gate` 节点，`post_gate`）：判决 `decision(PUSH|HOLD|DROP|PASSTHROUGH)/verdict/confidence/reason/error/pushed/latency_ms/model/snapshot`。
 - `report` 节点在告警 PUSH 到平台时也会补 `snapshot/vlm`（可选，无 gate 时兜底）。
-存储：`<state>/alerts-YYYYMMDD[.N].jsonl`（事件，**按天轮转**，同天超 `AI_STREAM_ALERT_MAX_FILE_MB` 再切片）+ `<state>/alert_proc.json`（处理状态）。启动只加载最近 `AI_STREAM_ALERT_LOAD_DAYS` 天、内存裁 `cap`(5000) 条；删除超过 `AI_STREAM_ALERT_RETENTION_DAYS` 天的旧文件。记录字段：`uid/pipeline/ts/type/level/description/proc/pre_gate/post_gate/snapshot/vlm/alert`。
+
+事件按天追加到 `<state>/alerts-YYYYMMDD[.N].jsonl`，处理状态保存在 `<state>/alert_proc.json`。
+同一天的文件超过 `AI_STREAM_ALERT_MAX_FILE_MB` 后切片。重启时按日期和切片编号从小到大合并记录，继续写入当天最后一个切片。
+启动清理只删除超过 `AI_STREAM_ALERT_RETENTION_DAYS` 天、符合事件文件命名规则的普通文件。
+启动时从最近 `AI_STREAM_ALERT_LOAD_DAYS` 个有记录的日期恢复数据，内存保留时间戳最新的 **500 条**告警。
+`uid/pipeline/ts/type/level/description/proc/pre_gate/post_gate/snapshot/vlm/alert` 为主要记录字段。
+
 > 环境变量：`AI_STREAM_ALERT_RETENTION_DAYS`(默认90)、`AI_STREAM_ALERT_MAX_FILE_MB`(默认50)、`AI_STREAM_ALERT_LOAD_DAYS`(默认90)。
 
 - `GET /api/v1/alerts?pipeline=&type=&proc=&decision=&from=&to=&q=&limit=&offset=` → `{total, items[]}`（新→旧）
   - `proc ∈ all|new|ack|dismiss|resolve`；`decision ∈ all|PUSH|HOLD|DROP|PASSTHROUGH|none`（`none`=无 post_gate）；`from/to` epoch 毫秒；`q` 匹配 描述/类型/管道；`limit/offset` 分页。
-- `POST /api/v1/alerts/ack` → `{uid, proc, note?, by?}`；非法 proc `400`，不存在 `404`。
+- `POST /api/v1/alerts/ack` 接收 `{uid, proc, note?, by?, expected_proc?}`。建议携带上次读到的 `expected_proc`（`new`、`ack`、`resolve` 或 `dismiss`）。若当前状态已改变，服务端返回 `409` 并保留已有结果，请刷新后重新判断。省略该字段时兼容旧客户端。字段类型错误或处理状态无效时返回 `400`，缓存中找不到该告警时返回 `404`。状态文件写入失败时返回 `500`，保留原处理状态。
 - `GET /api/v1/alerts/stats?pipeline=` → `{new,ack,dismiss,resolve,total,types,decisions,daily}`（`daily` 为最近 7 天日期/数量，`types` 为告警类型分布）
 - `GET /api/v1/alerts/file?path=` → 取告警快照（限服务器运行目录内，越界 `403`；Range 由 httplib 处理）
 
@@ -745,7 +861,7 @@ Agent 是与主服务同容器的 Python FastAPI 服务，生产只监听 `127.0
 ```bash
 # 1. 提交构建
 curl -X POST :8080/api/v1/pipeline/build -d @pipeline.json
-# 2. 轮询直到 state 变为 stopped（构建完成）或 load_failed
+# 2. 轮询直到 stopped。出现 last_error 或 load_failed 时停止并检查配置
 curl -X POST :8080/api/v1/pipeline/status -d '{"id":"my_pipeline"}'
 # 3. 启动并轮询 running
 curl -X POST :8080/api/v1/pipeline/start -d '{"id":"my_pipeline"}'
@@ -766,14 +882,16 @@ curl -X DELETE :8080/api/v1/pipeline/delete -d '{"id":"my_pipeline"}'
 - 结构：
   - `api_state/requests.log` —— 历史文本，**每行一条 JSON 记录**，最新在最后一行：
     ```
-    {"ts":1791776804425,"action":"build","id":"pipeB","config":"api_state/pipelines/pipeB.json"}
+    {"ts":1791776804425,"action":"build","id":"pipeB","config":"api_state/pipelines/pipeB~0.json"}
     ```
     `action` ∈ `build | start | stop | delete`。
-  - `api_state/pipelines/<id>.json` —— build 请求体（含 `id` + `graph`），即"配置文件"，恢复时据此重建。
+  - `api_state/pipelines/<编码后的 ID>~0.json` 和 `~1.json` 交替保存构建配置。空格等字符按字节转义，避免不同 ID 写入同一文件。当前版本以日志中的 `config` 路径为准。
+  - `api_state/drafts/<编码后的 ID>.json` 保存编辑稿，不参与恢复。
+  - 旧日志引用的配置仍可读取。文件中 ID 与请求 ID 不匹配时会跳过该配置，避免启动错误的视频源。
 
 ### 记录时机
 
-每个接口**成功**后追加一行：`build` 会把请求体存成配置文件；`start/stop/delete` 复用同一配置文件路径。同步/异步两种模式都会记录。
+构建成功后写入候选配置并追加 `build` 记录，成功提交后切换实例。`start/stop/delete` 复用已部署配置路径。异步操作由任务线程记录，提交请求时不预写成功记录。
 
 ### 恢复规则（按每个 pipeline 的最后状态独立恢复）
 
@@ -788,6 +906,8 @@ curl -X DELETE :8080/api/v1/pipeline/delete -d '{"id":"my_pipeline"}'
 | 配置文件缺失/坏行 | 跳过并告警 |
 
 即：**只有处于 `start` 末态的管道会被重新拉起运行**；`build`/`stop` 末态只重建到"待命"；`delete` 不恢复。多管道各自独立恢复（不是只看全局最后一行）。
+
+同步恢复与手动启动执行相同的路数和显存检查，超限时保留待启动实例。异步模式在加载时检查容量，计入已加载的待命管道，排队中的任务和被替换实例不会重复计数。
 
 ### 恢复日志
 

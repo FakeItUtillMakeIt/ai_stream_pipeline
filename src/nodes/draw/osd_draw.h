@@ -49,6 +49,9 @@ public:
     void setSnapshotDir(const std::string& dir) override;
 
 private:
+    bool configureImpl(const std::string& node_id, const nlohmann::json& params) override;
+    bool panel_enabled_ = true;
+
     // 设备端 BGR 画框 + D2H，成功时填充 draw_img 并返回 true
     bool drawGpu(const std::shared_ptr<core::VideoFramePacket>& frame,
                  const std::shared_ptr<core::InferenceResultPacket>& infer_result,

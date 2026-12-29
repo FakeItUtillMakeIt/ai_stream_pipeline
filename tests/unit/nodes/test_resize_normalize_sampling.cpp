@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
 #include "preprocess/resize_normalize.h"
 #include "ai_stream/core/packet.h"
+#include "registry/node_factory.h"
 #include <opencv2/core.hpp>
+#ifdef WITH_CUDA
+#include <cuda_runtime.h>
+#endif
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -95,3 +99,92 @@ TEST(ResizeNormalizeSampling, SkipPathPreservesOriginalDecision) {
     node.stop();
     collect->stop();
 }
+
+TEST(OsdDrawTest, DisabledPanelPreservesPixelsAndFrameIdentity) {
+    auto node = core::NodeFactory::instance().create("osd_draw", {});
+    ASSERT_TRUE(node);
+    ASSERT_TRUE(node->configure("draw", {{"panel", {{"enabled", false}}}}));
+    auto sink = std::make_shared<CollectNode>();
+    node->addDownstream(sink);
+    ASSERT_TRUE(node->start());
+    auto result = std::make_shared<core::InferenceResultPacket>();
+    result->source_frame = makeFrame(true, false);
+    result->frame_id = 123;
+    result->source_id = "camera";
+    result->cost_time_map["decode"] = 7;
+    node->pushData(result);
+    ASSERT_TRUE(sink->waitFor(1));
+    auto out = std::dynamic_pointer_cast<core::VideoFramePacket>(sink->at(0));
+    ASSERT_TRUE(out && out->mat);
+    EXPECT_EQ(out->frame_id, 123);
+    EXPECT_EQ(out->source_id, "camera");
+    EXPECT_EQ(out->cost_time_map.at("decode"), 7u);
+    EXPECT_EQ(cv::norm(*out->mat, *result->source_frame->mat, cv::NORM_INF), 0);
+    node->stop();
+}
+
+#ifdef WITH_CUDA
+TEST(ResizeNormalizeSampling, ReusesPaddedGpuBgrBeforeHostNv12AndDrawKeepsSourceIntact) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) GTEST_SKIP();
+    auto frame = makeFrame(true, true);
+    const auto reference = frame->mat;
+    frame->mat.reset();
+    frame->source_mat.reset();
+    frame->is_nv12 = true;
+    frame->nv12_width = frame->nv12_height = 64;
+    frame->nv12 = std::make_shared<std::vector<uint8_t>>(64 * 64 * 3 / 2, 0);
+    frame->d_bgr_width = frame->d_bgr_height = 64;
+    frame->d_bgr_pitch = 64 * 3 + 32;
+    ASSERT_EQ(cudaMalloc(&frame->d_bgr_ptr, frame->d_bgr_pitch * 64), cudaSuccess);
+    frame->d_bgr_owner.reset(frame->d_bgr_ptr, [](void* p) { cudaFree(p); });
+    ASSERT_EQ(cudaMemcpy2D(frame->d_bgr_ptr, frame->d_bgr_pitch, reference->data,
+                           reference->step, 64 * 3, 64, cudaMemcpyHostToDevice), cudaSuccess);
+
+    ResizeNormalizeNode resize;
+    ASSERT_TRUE(resize.configure("resize", {{"output_width", 32}, {"output_height", 32}}));
+    auto collect = std::make_shared<CollectNode>();
+    resize.addDownstream(collect);
+    ASSERT_TRUE(resize.start());
+    resize.pushData(frame);
+    ASSERT_TRUE(collect->waitFor(1));
+    auto out = std::dynamic_pointer_cast<core::VideoFramePacket>(collect->at(0));
+    ASSERT_TRUE(out && out->d_ptr);
+    EXPECT_EQ(out->d_bgr_ptr, frame->d_bgr_ptr);
+    EXPECT_EQ(out->d_bgr_owner, frame->d_bgr_owner);
+    std::vector<float> nchw(32 * 32 * 3);
+    ASSERT_EQ(cudaMemcpy(nchw.data(), out->d_ptr, nchw.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_NEAR(nchw[0], 30.0f / 255, 1e-5f);
+    EXPECT_NEAR(nchw[32 * 32 * 2], 10.0f / 255, 1e-5f);
+    resize.stop();
+
+    auto draw = core::NodeFactory::instance().create("osd_draw", {});
+    ASSERT_TRUE(draw);
+    ASSERT_TRUE(draw->configure("draw", {{"panel", {{"enabled", false}}}}));
+    auto sink = std::make_shared<CollectNode>();
+    draw->addDownstream(sink);
+    ASSERT_TRUE(draw->start());
+    for (int i = 0; i < 2; ++i) {
+        auto result = std::make_shared<core::InferenceResultPacket>();
+        result->source_frame = out;
+        if (i == 0) {
+            core::InferenceResultPacket::BBox box{};
+            box.x = box.y = 12;
+            box.w = box.h = 32;
+            result->detections.push_back(box);
+        }
+        draw->pushData(result);
+        ASSERT_TRUE(sink->waitFor(i + 1));
+        auto drawn = std::dynamic_pointer_cast<core::VideoFramePacket>(sink->at(i));
+        ASSERT_TRUE(drawn && drawn->mat);
+        const auto diff = cv::norm(*drawn->mat, *reference, cv::NORM_INF);
+        if (i == 0) {
+            EXPECT_GT(diff, 0);
+        } else {
+            EXPECT_EQ(diff, 0);
+        }
+    }
+    draw->stop();
+}
+#endif

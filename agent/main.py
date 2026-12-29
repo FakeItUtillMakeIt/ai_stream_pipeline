@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import fields, replace
 from typing import Any
 
@@ -169,6 +169,7 @@ def create_app(
             )
         config = replace(config, **overrides)
 
+    owns_backend = backend is None
     backend = backend if backend is not None else BackendClient(config.backend_url)
     sessions = (
         sessions
@@ -203,7 +204,8 @@ def create_app(
         if config.llm_configured:
             app.state.tool_probe_at = time.monotonic()
             app.state.tool_calling = await _probe_tool_calling(llm_factory)
-        yield
+        async with backend.pooled() if owns_backend else nullcontext():
+            yield
 
     app = FastAPI(
         title="Sevnce AI Pipe Agent",

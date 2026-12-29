@@ -207,8 +207,6 @@ void* TrtCore::stream() const { return impl_->stream; }
 bool TrtCore::enqueue() {
     if (!impl_->context) return false;
     // kUSER_MANAGED 下每次执行前确保绑定的是本类自管 workspace。
-    // （CUDA Graph 路径可能用更大的临时 workspace 替换过绑定，回退普通
-    //   enqueue 时必须恢复，否则可能指向已释放的内存。）
     if (impl_->workspace) {
 #if AI_TRT_HAS_SET_DEVICE_MEMORY_V2
         impl_->context->setDeviceMemoryV2(impl_->workspace,

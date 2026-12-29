@@ -21,6 +21,7 @@ public:
     bool isConnected() const override;
 
 protected:
+    bool configureImpl(const std::string& node_id, const nlohmann::json& params) override;
     bool onStartup() override;
     void onShutdown() override;
     void processPacket(std::shared_ptr<core::BasePacket> packet) override;
@@ -28,6 +29,24 @@ protected:
 private:
     bool initEncoder(int width, int height);
     void closeEncoder();
+    void publishLoop();
+    void stopPublisher();
+
+    using Clock = std::chrono::steady_clock;
+    struct PendingPacket {
+        std::shared_ptr<const core::EncodedFramePacket> packet;
+        Clock::time_point queued;
+        uint64_t sequence;
+    };
+    // 只缓冲压缩包。慢连接不能阻塞编码和本地告警录像。
+    core::BoundedQueue<PendingPacket> publish_queue_{25};
+    std::thread publisher_;
+    std::atomic<bool> publisher_done_{false};
+    std::atomic<bool> request_keyframe_{false};
+    uint64_t sequence_ = 0;
+    bool network_output_ = false;
+    int io_timeout_ms_ = 5000;
+    Clock::time_point retry_encoder_at_{};
 
     std::string output_url_;
     int output_width_ = 0;
@@ -38,7 +57,6 @@ private:
     std::unique_ptr<EncoderBase> encoder_;
     int64_t next_pts_ = 0;
     uint32_t current_stream_id_ = 0;
-    bool hardware_lease_ = false;
     std::atomic<bool> connected_{false};
 };
 

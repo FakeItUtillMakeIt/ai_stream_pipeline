@@ -39,3 +39,14 @@ else()
     message(STATUS
         "test_relation_cpp skipped: needs WITH_CUDA=ON and TensorRT")
 endif()
+
+# 独立回环服务和临时状态目录，不依赖已部署的 API 或 GPU。
+if(TARGET http_server AND EXISTS "${PROJECT_SOURCE_DIR}/tests/data/sample_5s.mp4")
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME pipeline_lifecycle
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/pipeline_lifecycle.py
+                    $<TARGET_FILE:http_server> ${PROJECT_SOURCE_DIR}/tests/data/sample_5s.mp4)
+        set_tests_properties(pipeline_lifecycle PROPERTIES TIMEOUT 90)
+    endif()
+endif()

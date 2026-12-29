@@ -76,7 +76,7 @@ namespace ai_stream
             const std::shared_ptr<core::InferenceResultPacket> packet,
             uint8_t zone_no, ZonePoints zone_points)
         {
-            LOG_INFO_FMT("HumanGatheringRule::rule_logic()");
+            LOG_DEBUG_FMT("HumanGatheringRule::rule_logic()");
             // P1：按 track_id 去重，避免同一人被重复检测框凑数（未跟踪的框各自计数）
             std::set<int> unique_track_ids;
             int untracked_count = 0;

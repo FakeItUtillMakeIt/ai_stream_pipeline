@@ -360,3 +360,11 @@ TEST_F(PipelineTest, RestartAfterAllNodesSelfStopped) {
     EXPECT_EQ(events[1], "start:a");
     pipeline->stop();
 }
+
+TEST_F(PipelineTest, EmptyGraphCannotBuildOrStart) {
+    auto pipeline = std::make_shared<Pipeline>("empty");
+    EXPECT_FALSE(pipeline->buildFromJson({{"nodes", nlohmann::json::array()}}));
+    EXPECT_FALSE(pipeline->buildError().empty());
+    EXPECT_FALSE(pipeline->start());
+    EXPECT_FALSE(pipeline->isRunning());
+}

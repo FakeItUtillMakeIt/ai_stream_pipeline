@@ -47,7 +47,7 @@ bool AlertNode::onStartup() {
     if (!snapshot_dir_.empty()) {
         std::filesystem::create_directories(snapshot_dir_);
     }
-    startPool();
+    if (enable_parallel_.load() && rule_count > 1) startPool(rule_count);
     LOG_INFO_FMT("[AlertNode] Started with {} rules", rule_count);
     return true;
 }
@@ -60,12 +60,7 @@ void AlertNode::onShutdown() {
     LOG_INFO("[AlertNode] Stopped");
 }
 
-void AlertNode::startPool() {
-    size_t rule_count = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        rule_count = rules_.size();
-    }
+void AlertNode::startPool(size_t rule_count) {
     size_t hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 4;
     size_t threads = std::max<size_t>(1, std::min(rule_count, std::min<size_t>(hw, 8)));
@@ -155,13 +150,16 @@ void AlertNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         rule_packet = std::move(filtered);
     }
 
-    auto all_alert_results = enable_parallel_.load()
-        ? process_all_alerts_parallel(rule_packet)
-        : process_all_alerts_sequence(rule_packet);
-    for (auto& r : all_alert_results) {
-        if (r.alert_events.empty()) continue;
-        for (auto& e : r.alert_events) {
-            LOG_INFO_FMT("[AlertNode] Alert: {}-{}-status({}-{})", e.alert_name, rules::alertTypeMap[e.alert_type],static_cast<int>(e.status),e.description);
+    auto all_alert_results = processRules(rule_packet);
+    for (const auto& result : all_alert_results) {
+        for (const auto& event : result.alert_events) {
+            // 持续告警仍逐帧传给下游，INFO 只记录事件边界。
+            if (event.status == rules::AlertStatus::ALERT_STATUS_OCCUR ||
+                event.status == rules::AlertStatus::ALERT_STATUS_END) {
+                LOG_INFO_FMT("[AlertNode] Alert: {} zone={} status={} {}",
+                             event.alert_name, static_cast<int>(event.zone_no),
+                             static_cast<int>(event.status), event.description);
+            }
         }
     }
     infer_packet->alert_result = all_alert_results;
@@ -184,7 +182,7 @@ void AlertNode::setSnapshotDir(const std::string& dir) {
     snapshot_dir_ = dir;
 }
 
-std::vector<rules::AlertResult> AlertNode::process_all_alerts_parallel(std::shared_ptr<core::InferenceResultPacket> packet)
+std::vector<rules::AlertResult> AlertNode::processRules(std::shared_ptr<core::InferenceResultPacket> packet)
 {
     std::vector<rules::AlertResult> all_alert_results;
 
@@ -195,12 +193,12 @@ std::vector<rules::AlertResult> AlertNode::process_all_alerts_parallel(std::shar
     }
 
     all_alert_results.reserve(rules_snapshot.size());
-    if (rules_snapshot.empty()) {
+    // 节点已有消费线程。单规则直接执行，避免每帧提交任务再阻塞等候。
+    if (!pool_ || rules_snapshot.size() < 2 || !enable_parallel_.load()) {
+        for (const auto& rule : rules_snapshot) {
+            all_alert_results.push_back(process_single_alert(rule, packet));
+        }
         return all_alert_results;
-    }
-    // 线程池未就绪时回退串行，保证不丢结果
-    if (!pool_) {
-        return process_all_alerts_sequence(packet);
     }
 
     std::vector<std::future<rules::AlertResult>> futures;
@@ -236,30 +234,7 @@ std::vector<rules::AlertResult> AlertNode::process_all_alerts_parallel(std::shar
     return all_alert_results;
 }
 
-std::vector<rules::AlertResult> AlertNode::process_all_alerts_sequence(std::shared_ptr<core::InferenceResultPacket> packet)
-{
-    auto infer = std::dynamic_pointer_cast<core::InferenceResultPacket>(packet);
-    if (!infer) return {};
-
-    std::vector<rules::AlertResult> all_alert_results;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& rule : rules_) {
-            rules::AlertResult alert_result = process_single_alert(rule, packet);
-            // if (!alert_result.alert_events.empty()) {
-            //     for (const auto& e : alert_result.alert_events) {
-            //         if (e.status == rules::AlertStatus::ALERT_STATUS_OCCUR) {
-            //             saveSnapshot(infer, e);
-            //         }
-            //     }
-            // }
-            all_alert_results.push_back(alert_result);
-        }
-    }
-    return all_alert_results;
-}
-
-rules::AlertResult AlertNode::process_single_alert(rules::AlertRulePtr rule,
+rules::AlertResult AlertNode::process_single_alert(const rules::AlertRulePtr& rule,
                                     std::shared_ptr<core::InferenceResultPacket> packet)
 {
     rules::AlertResult alert_result;
@@ -269,8 +244,8 @@ rules::AlertResult AlertNode::process_single_alert(rules::AlertRulePtr rule,
     {
         alert_result.rule_status = rule->process(packet, alert_result);
         alert_result.process_time_ms = utils::TimeUtil::currentTimeMs() - start_time;
-        if(alert_result.rule_status == rules::RuleStatus::RULE_STATUS_OK)
-            LOG_INFO_FMT("Alert type:{} - {} processed success: {} ms", rules::alertTypeMap[rule->getType()] ,rule->getName(), alert_result.process_time_ms);
+        if (alert_result.rule_status == rules::RuleStatus::RULE_STATUS_OK)
+            LOG_DEBUG_FMT("[AlertNode] Rule {} processed in {} ms", alert_result.rule_name, alert_result.process_time_ms);
         else
             LOG_WARN_FMT("Alert {} processed failed, status code: {}", rule->getName(), static_cast<int>(alert_result.rule_status));
     }

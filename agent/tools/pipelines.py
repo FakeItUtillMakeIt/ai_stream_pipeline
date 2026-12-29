@@ -217,6 +217,41 @@ def _problem_key(item: dict) -> tuple[int, str]:
     return severity, item["id"]
 
 
+def _attach_streams(item: dict, metrics: dict | None) -> None:
+    """Use an allowlist so metrics cannot introduce raw URLs into a card."""
+    pipelines = metrics.get("pipelines") if isinstance(metrics, dict) else None
+    nodes = pipelines.get(item["id"]) if isinstance(pipelines, dict) else None
+    if not isinstance(nodes, list):
+        return
+    streams = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        state = node.get("stream_state")
+        if state not in ("connecting", "connected", "reconnecting", "stalled", "failed", "stopped"):
+            continue
+        name = node.get("node_name")
+        stream: dict[str, Any] = {
+            "node_name": redact_text(name)[:128] if isinstance(name, str) else "",
+            "type": node.get("type") if node.get("type") in ("rtmp_sink", "rtsp_source") else "",
+            "stream_state": state,
+        }
+        for field in (
+            "last_packet_age_ms", "reconnect_attempts", "consecutive_failures",
+            "total_packets", "dropped_packets", "fps",
+        ):
+            value = node.get(field)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                stream[field] = value
+        streams.append(stream)
+        if item["running"] and state in ("reconnecting", "stalled", "failed", "stopped"):
+            reason = "stream_" + state
+            if reason not in item["problem_reasons"]:
+                item["problem_reasons"].append(reason)
+    if streams:
+        item["streams"] = streams
+
+
 def _problem_summary(item: dict) -> dict:
     return {
         "id": item["id"],
@@ -225,6 +260,7 @@ def _problem_summary(item: dict) -> dict:
         "fps": item["fps"],
         "last_error": item["last_error"],
         "reasons": list(item["problem_reasons"]),
+        **({"streams": item["streams"]} if "streams" in item else {}),
     }
 
 
@@ -256,6 +292,7 @@ def pipeline_overview(
             encoder=encoder_map.get(pipeline_id),
         )
         if item is not None:
+            _attach_streams(item, metrics)
             items.append(item)
     items.sort(key=lambda entry: entry["id"])
 
@@ -369,11 +406,13 @@ async def _get_pipeline_detail(args: dict, ctx: ToolContext) -> ToolResult:
     warnings: list[dict] = []
     results = await asyncio.gather(
         ctx.backend.post_json(STATUS_PATH, ctx.token, {"id": pipeline_id}),
-        ctx.backend.get_json(CONFIG_PATH, ctx.token, params={"id": pipeline_id}),
+        ctx.backend.get_json(CONFIG_PATH, ctx.token, params={"id": pipeline_id, "deployed": 1}),
+        fetch_optional(ctx.backend.get_json(METRICS_PATH, ctx.token), METRICS_PATH),
         ctx.backend.get_json(LIST_PATH, ctx.token),
         return_exceptions=True,
     )
-    status_result, config_result, list_result = results
+    status_result, config_result, metrics_result, list_result = results
+    metrics = unpack_optional(metrics_result, METRICS_PATH, warnings)
     if isinstance(status_result, BaseException):
         raise status_result
     if isinstance(config_result, BackendError):
@@ -540,6 +579,7 @@ async def _get_pipeline_detail(args: dict, ctx: ToolContext) -> ToolResult:
         "model_count": len(models),
         "warnings": warnings,
     }
+    _attach_streams(data, metrics)
     if ctx.role == "dev":
         # Rule/model detail is dev-only; raw graph is never returned because it
         # can contain credentials and is not needed by either role.
@@ -653,7 +693,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="list_pipelines",
         description=(
-            "列出所有管线的状态、FPS、编码器、播放地址、最近错误和问题管线。"
+            "列出所有管线的状态、FPS、编码器、流连接状态、播放地址、最近错误和问题管线。"
         ),
         parameters={
             "type": "object",
@@ -667,7 +707,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="get_pipeline_detail",
         description=(
-            "查看指定管线的配置摘要：源、推流、规则、模型和证据目录；"
+            "查看指定管线的已部署配置摘要、流状态、重连和丢包计数。"
             "按角色裁剪模型路径和原始图，始终隐藏密钥。"
         ),
         parameters=_PIPELINE_ID_PARAMETERS,

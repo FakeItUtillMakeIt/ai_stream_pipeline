@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ai_stream/core/pipeline.h"
+#include "ai_stream/core/inference_scheduler.h"
 #include <nlohmann/json.hpp>
 #include <thread>
 #include <atomic>
@@ -11,6 +12,8 @@
 #include <queue>
 #include <unordered_map>
 #include <future>
+#include <functional>
+#include <unordered_set>
 #include <string>
 
 namespace ai_stream {
@@ -39,6 +42,15 @@ public:
     };
     static std::string stateToString(PipelineState state);
 
+    struct Status {
+        PipelineState state = PipelineState::UNKNOWN;
+        bool running = false;
+        std::string last_error;
+    };
+    Status status(const std::string& id) const;
+
+    // 在任务线程确认操作成功后执行，返回 false 表示持久化失败。
+    using Commit = std::function<bool()>;
     AsyncPipelineManager();
     ~AsyncPipelineManager();
 
@@ -59,21 +71,22 @@ public:
      * @param config 完整配置 JSON
      * @return 流水线 ID，空字符串表示配置无效或 ID 重复
      */
-    std::string loadPipelineFromJsonAsync(const nlohmann::json& config);
+    std::string loadPipelineFromJsonAsync(const nlohmann::json& config,
+                                          bool replace = false, Commit commit = {});
 
     /**
      * @brief 异步启动流水线
      * @param pipeline_id 流水线 ID
      * @return 是否成功提交启动请求（false 表示流水线不存在）
      */
-    bool startPipelineAsync(const std::string& pipeline_id);
+    bool startPipelineAsync(const std::string& pipeline_id, Commit commit = {});
 
     /**
      * @brief 异步停止流水线
      * @param pipeline_id 流水线 ID
      * @return 是否成功提交停止请求（false 表示流水线不存在）
      */
-    bool stopPipelineAsync(const std::string& pipeline_id);
+    bool stopPipelineAsync(const std::string& pipeline_id, Commit commit = {});
 
     /**
      * @brief 获取流水线运行状态
@@ -110,7 +123,7 @@ public:
      * @param pipeline_id 流水线 ID
      * @return 是否成功提交移除请求（false 表示流水线不存在）
      */
-    bool removePipeline(const std::string& pipeline_id);
+    bool removePipeline(const std::string& pipeline_id, Commit commit = {});
 
     /**
      * @brief 获取系统资源使用情况
@@ -125,22 +138,32 @@ public:
     ResourceStats getResourceStats() const;
 
 private:
+    // 只有任务线程读写结果。排在 LOAD 后的启停任务只依赖这次构建，
+    // 不会把用户后续重试或清除错误当成本次构建成功。
+    struct LoadResult { bool succeeded = false; };
+
     struct PipelineTask {
         enum class Type { LOAD, START, STOP, REMOVE } type;
         std::string pipeline_id;
-        std::string config_path;
-        nlohmann::json config;                       // 内联配置（非空时优先于 config_path）
+        Commit commit;
+        std::shared_ptr<LoadResult> load;
+        nlohmann::json config;
         std::shared_ptr<std::promise<std::string>> promise; // 用于阻塞式 LOAD 任务返回 pipeline_id
     };
 
+    bool enqueueLoad(std::unique_ptr<PipelineTask> task, bool replace);
+    bool enqueueControl(PipelineTask::Type type, const std::string& id, Commit commit);
+    InferenceScheduler::Admission admissionFor(const std::string& id) const;
     void taskWorker();
     void processTask(PipelineTask& task);
     void processLoadTask(PipelineTask& task);
-    void setLifecycleState(const std::string& pipeline_id, PipelineState state);
+    void failLoad(PipelineTask& task, const std::string& reason);
     void monitorResourceUsage();
 
     mutable std::mutex mutex_;
-    mutable std::mutex task_mutex_;
+    // 注册状态和入队必须在同一个临界区内完成。
+    std::unordered_set<std::string> removing_;
+    std::unordered_map<std::string, std::shared_ptr<LoadResult>> loading_;
     std::condition_variable task_cv_;
     std::queue<std::unique_ptr<PipelineTask>> task_queue_;
     std::unordered_map<std::string, std::shared_ptr<Pipeline>> pipelines_;

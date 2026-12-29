@@ -4,6 +4,7 @@
 #include "ai_stream/core/pipeline.h"
 #include "ai_stream/core/packet.h"
 #include <chrono>
+#include <filesystem>
 #include <memory>
 #include <thread>
 
@@ -31,13 +32,13 @@ TEST(RtmpSinkBudget, InitFailureClearsFallback) {
     RTMPSinkNode sink;
     sink.setPipeline(pipe);
     nlohmann::json params = {
-        {"output_url", "rtmp://127.0.0.1:1/budget_test"},  // 端口 1 拒绝连接，init 必失败
+        // RTMP 网络连接现已异步化。以目录作文件名，稳定触发同步输出初始化失败。
+        {"output_url", std::filesystem::temp_directory_path().string()},
         {"output_width", 64}, {"output_height", 64},
         {"encoder", "auto"},                             // 显式走硬件申请路径
     };
     ASSERT_TRUE(sink.configure("fb_sink", params));
-    sink.start();   // onStartup → initEncoder：acquire 失败 → recordFallback → init 失败
-    waitMs(300);
+    EXPECT_FALSE(sink.start());
     EXPECT_FALSE(fallbackHas("fb_pipe_init")) << "init 失败后 fallback 记录泄漏";
     sink.stop();
     b.release("other");

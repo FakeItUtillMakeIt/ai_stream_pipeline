@@ -4,6 +4,7 @@
 // （历史 bug：自停后线程未 join，析构 joinable 线程触发 std::terminate）
 #include <gtest/gtest.h>
 #include "source/file_source.h"
+#include "source/rtsp_source.h"
 #include "ai_stream/core/packet.h"
 #include <chrono>
 #include <memory>
@@ -133,4 +134,126 @@ TEST(FileSourceLifecycleTest, StreamEndBroadcastOnEof) {
     ASSERT_TRUE(waitUntil([&] { return sink->got_eos_.load(); }));
     ASSERT_TRUE(waitUntil([&] { return !node->isRunning(); }));
     node->stop();
+}
+
+// 样本为 125 帧、25 FPS 的 H.264 视频，含显示顺序与解码顺序不同的 B 帧。
+TEST(FileSourceLifecycleTest, LoopPreservesPresentationTimestampsAndRestartResetsOffset) {
+    class Sink final : public core::Node {
+    public:
+        Sink() : core::Node("timestamps") {}
+        bool start() override { return true; }
+        void stop() override {}
+        void pushData(std::shared_ptr<core::BasePacket> packet) override {
+            if (packet->type == core::PacketType::STREAM_END) return;
+            if (timestamps.size() < 127) timestamps.push_back(packet->timestamp_ms);
+            if (timestamps.size() == 127) ready = true;
+        }
+        std::vector<int64_t> timestamps;
+        std::atomic<bool> ready{false};
+    };
+
+    auto sink = std::make_shared<Sink>();
+    FileSourceNode src;
+    ASSERT_TRUE(src.configure("loop", {{"url", sampleVideoUrl()}, {"realtime", false}, {"loop", true}}));
+    src.addDownstream(sink);
+    ASSERT_TRUE(src.start());
+    ASSERT_TRUE(waitUntil([&] { return sink->ready.load(); }));
+    src.stop();
+    EXPECT_EQ(sink->timestamps[0], 0);
+    EXPECT_EQ(sink->timestamps[1], 160);
+    EXPECT_EQ(sink->timestamps[125], 5000);
+    EXPECT_EQ(sink->timestamps[126], 5160);
+
+    sink->timestamps.clear();
+    src.setLoopEnabled(false);
+    ASSERT_TRUE(src.start());
+    ASSERT_TRUE(waitUntil([&] { return !src.isRunning(); }));
+    src.stop();
+    ASSERT_EQ(sink->timestamps.size(), 125u);
+    EXPECT_EQ(sink->timestamps.front(), 0);
+}
+
+TEST(FileSourceLifecycleTest, StopInterruptsPacingAcrossLoopsWithLargeStride) {
+    class FirstFrame final : public core::Node {
+    public:
+        FirstFrame() : core::Node("first") {}
+        bool start() override { return true; }
+        void stop() override {}
+        void pushData(std::shared_ptr<core::BasePacket> packet) override {
+            frame_id.store(packet->frame_id);
+        }
+        std::atomic<int64_t> frame_id{0};
+    };
+
+    auto sink = std::make_shared<FirstFrame>();
+    FileSourceNode src;
+    // 256 不能截断成 8 位的 0。下一次送帧需等待 10.24 秒，停止时应立即唤醒。
+    ASSERT_TRUE(src.configure("stride", {{"url", sampleVideoUrl()}, {"skip_frames", 256},
+                                          {"loop", true}, {"realtime", true}}));
+    src.addDownstream(sink);
+    ASSERT_TRUE(src.start());
+    ASSERT_TRUE(waitUntil([&] { return sink->frame_id.load() > 0; }, 3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto before = std::chrono::steady_clock::now();
+    src.stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::seconds(1));
+    EXPECT_EQ(sink->frame_id.load(), 256);
+}
+
+TEST(RTSPSourceLifecycleTest, ValidatesTimeoutAndRetryBudget) {
+    RTSPSourceNode source;
+    EXPECT_FALSE(source.configure("src", {{"io_timeout_ms", 499}}));
+    EXPECT_FALSE(source.configure("src", {{"io_timeout_ms", 300001}}));
+    EXPECT_FALSE(source.configure("src", {{"reconnect_attempts", -2}}));
+    EXPECT_TRUE(source.configure("src", {{"io_timeout_ms", 500}, {"reconnect_attempts", -1}}));
+}
+
+// 用文件 EOF 模拟断流，每次重新打开都会从 PTS 0 开始，无需外部 RTSP 服务。
+TEST(RTSPSourceLifecycleTest, ReconnectKeepsTimelineAndReferences) {
+    class Sink final : public core::Node {
+    public:
+        bool start() override { return true; }
+        void stop() override {}
+        void pushData(std::shared_ptr<core::BasePacket> packet) override {
+            if (auto raw = std::dynamic_pointer_cast<core::RawVideoPacket>(packet)) {
+                if (packets.size() < 250) packets.push_back(raw);
+                if (packets.size() == 250) ready = true;
+            } else if (packet->type == core::PacketType::STREAM_END) {
+                ++ends;
+            }
+        }
+        std::vector<std::shared_ptr<core::RawVideoPacket>> packets;
+        std::atomic<bool> ready{false};
+        int ends = 0;
+    };
+
+    auto sink = std::make_shared<Sink>();
+    RTSPSourceNode src;
+    src.addDownstream(sink);
+    ASSERT_TRUE(src.configure("cam", {{"url", sampleVideoUrl()}, {"skip_frames", 5},
+                                      {"reconnect_attempts", 1}}));
+    ASSERT_TRUE(src.start());
+    ASSERT_TRUE(waitUntil([&] { return sink->ready.load(); }, 4000));
+    src.stop();
+    EXPECT_EQ(sink->ends, 0);
+    const auto& packets = sink->packets;
+    ASSERT_EQ(packets.size(), 250u);
+    EXPECT_TRUE(packets.front()->is_key_frame);
+    EXPECT_TRUE(packets[125]->is_key_frame);
+    EXPECT_EQ(packets[125]->stream_id, packets.front()->stream_id);
+    EXPECT_NE(packets[125]->connection_id, packets.front()->connection_id);
+    EXPECT_EQ(packets[125]->frame_id, 126);
+    EXPECT_EQ(packets[125]->decode_stride, 5);
+    EXPECT_GT(packets[125]->timestamp_ms, 4960);
+    for (size_t i = 0; i < 125; ++i) {
+        EXPECT_EQ(packets[i + 125]->timestamp_ms - packets[125]->timestamp_ms,
+                  packets[i]->timestamp_ms);
+    }
+
+    // 关闭重试后，同一个节点重新启动应在 EOF 广播一次结束包并自行退出。
+    ASSERT_TRUE(src.configure("cam", {{"url", sampleVideoUrl()}, {"reconnect_attempts", 0}}));
+    ASSERT_TRUE(src.start());
+    ASSERT_TRUE(waitUntil([&] { return !src.isRunning(); }, 3000));
+    src.stop();
+    EXPECT_EQ(sink->ends, 1);
 }
