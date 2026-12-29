@@ -1,3 +1,4 @@
+import ResourceTrends from './ResourceTrends';
 import { useEffect, useState } from 'react';
 import { api, ApiSettings } from '../api/client';
 import { gpuMemoryText, processCpuText, useRuntimeStats } from '../hooks/useRuntimeStats';
@@ -17,7 +18,7 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
   onNavigate: (view: NavView) => void;
 }) {
   const [health, setHealth] = useState<HealthState>({ api: false, hls: false, rtmp: false });
-  const { system, error } = useRuntimeStats(settings, view === 'impl' ? 2000 : 5000);
+  const { system, resources, error } = useRuntimeStats(settings, view === 'impl' ? 2000 : 5000);
 
   useEffect(() => {
     let alive = true;
@@ -59,6 +60,7 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
         <button className={view === 'alerts' ? 'on' : ''} onClick={() => onNavigate('alerts')}>告警</button>
       </div>
       <div className="spacer" />
+      <ResourceTrends settings={settings} summary={resources} />
       <div className="gnav-health">
         {pill('API', health.api, '后端 /health')}
         {pill('HLS', health.hls, 'mediamtx HLS 127.0.0.1:8888')}

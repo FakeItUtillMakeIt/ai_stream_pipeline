@@ -641,3 +641,32 @@ def test_overview_reports_stalled_source_even_if_sink_still_has_frames() -> None
     assert data["problem_pipelines"] == ["p"]
     assert data["problems"][0]["reasons"] == ["stream_stalled"]
     assert data["problems"][0]["streams"][0]["last_packet_age_ms"] == 3200
+
+
+async def test_diagnostics_use_only_requested_pipeline_and_valid_samples() -> None:
+    result = await tool("get_pipeline_detail").handler(
+        {"pipeline_id": "p1"},
+        make_ctx(route_handler({
+            STATUS_PATH: {"id": "p1", "running": True},
+            CONFIG_PATH: detail_config(),
+            METRICS_PATH: {
+                "pipelines": {"p1": [
+                    {"stream_state": "recovering", "type": "rtsp_source"},
+                    {"type": "rtmp_sink", "stream_state": "connected",
+                     "total_packets": 75, "dropped_packets": 25},
+                ]},
+                "encoder": {"fallback_pipelines": ["p1"]},
+                "inference": {"nodes": [
+                    {"node": "private", "pipeline": "p2"},
+                    {"node": "det", "pipeline": "p1", "actual_fps": 3, "target_fps": 10,
+                     "infer_count": 100, "latency_ms": -1},
+                ]},
+            },
+        }), role="impl"),
+    )
+    assert "stream_recovering" in result.data["problem_reasons"]
+    assert result.data["streams"][1]["drop_percent"] == 25
+    assert result.data["inference"] == [
+        {"node": "det", "actual_fps": 3, "target_fps": 10, "infer_count": 100}
+    ]
+    assert len(result.data["diagnostics"]) == 4

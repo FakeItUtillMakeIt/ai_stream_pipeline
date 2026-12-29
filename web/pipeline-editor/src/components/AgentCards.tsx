@@ -235,6 +235,21 @@ function pipeColumns(): Column[] {
 
 // ===== 已知卡片 =====
 
+function ResourceTable({ rows }: { rows: unknown }) {
+  const resources = records(rows);
+  if (!resources.length) return null;
+  return <Section title="近 5 分钟资源使用率（%）">
+    <DataTable rows={resources} columns={[
+      { key: 'resource', label: '资源' },
+      { key: 'current', label: '当前' },
+      { key: 'avg', label: '均值' },
+      { key: 'peak', label: '峰值' },
+      { key: 'samples', label: '采样数' },
+      { key: 'warning', label: '预警', render: row => row.warning === true ? '持续超限' : '—' },
+    ]} />
+  </Section>;
+}
+
 function SituationCard({ data }: { data: unknown }) {
   const d = isRecord(data) ? data : {};
   const health = isRecord(d.health) ? d.health : null;
@@ -270,6 +285,7 @@ function SituationCard({ data }: { data: unknown }) {
           <KeyValues data={system} />
         </Section>
       )}
+      <ResourceTable rows={d.resources_5min} />
       {pipelines.length > 0 && (
         <Section title="管线状态">
           <DataTable columns={pipeColumns()} rows={pipelines} limit={50} />
@@ -352,9 +368,23 @@ function PipelineDetailCard({ data }: { data: unknown }) {
             { key: 'last_packet_age_ms', label: '距上次收发 (ms)' },
             { key: 'reconnect_attempts', label: '重连次数' },
             { key: 'dropped_packets', label: '累计丢包' },
+            { key: 'drop_percent', label: '累计丢包率 (%)' },
           ]} rows={records(d.streams)} />
         </Section>
       )}
+      {records(d.inference).length > 0 && (
+        <Section title="推理性能">
+          <DataTable rows={records(d.inference)} columns={[
+            { key: 'node', label: '节点' },
+            { key: 'target_fps', label: '目标 FPS' },
+            { key: 'actual_fps', label: '实际 FPS' },
+            { key: 'skip_fps', label: '跳过 FPS' },
+            { key: 'latency_ms', label: '耗时 (ms)' },
+          ]} />
+        </Section>
+      )}
+      {Array.isArray(d.diagnostics) && d.diagnostics.map((hint, i) =>
+        typeof hint === 'string' && <div className="agent-note" key={i}>{hint}</div>)}
       {sources.length > 0 && (
         <Section title="源">
           <DataTable
@@ -459,6 +489,7 @@ function HealthCard({ data }: { data: unknown }) {
           <KeyValues data={system} />
         </Section>
       )}
+      <ResourceTable rows={d.resources_5min} />
       {encoder && (
         <Section title="编码器">
           <KeyValues data={encoder} />

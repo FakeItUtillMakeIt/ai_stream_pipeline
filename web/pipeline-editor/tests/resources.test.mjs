@@ -1,0 +1,14 @@
+import assert from 'node:assert/strict';
+import { build } from 'esbuild';
+const result = await build({ entryPoints: ['src/api/resources.ts'], bundle: true, write: false, format: 'esm' });
+const { series } = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].contents).toString('base64'));
+const rows = [0, 40, -1, 100, null, 101].map((cpu, i) => ({ cpu, timestamp_ms: i * 5000 }));
+const trend = series(rows, 'cpu');
+assert.equal(trend.avg, '46.7');
+assert.equal(trend.peak, 100);
+assert.equal(trend.count, 3);
+assert.equal(trend.path.match(/M/g).length, 2);
+assert.equal(series([], 'cpu'), null);
+assert.equal(series(rows, 'gpu'), null);
+assert(!series([rows[0]], 'cpu').path.includes('NaN'));
+console.log('resources tests passed');

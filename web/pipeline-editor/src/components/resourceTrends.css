@@ -1,0 +1,22 @@
+.resource-trigger {
+  background: transparent; color: var(--cyan); cursor: pointer; white-space: nowrap;
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; font-size: 12px;
+}
+.resource-dialog {
+  width: min(760px, 94vw); max-height: 90vh; overflow: auto; box-sizing: border-box;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  padding: 18px; border-radius: 12px; font-size: 13px; font-variant-numeric: tabular-nums;
+  margin: auto; text-align: left;
+}
+.resource-dialog::backdrop { background: rgba(0, 5, 16, .72); }
+.resource-dialog header, .resource-dialog footer, .resource-dialog section > div {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+}
+.resource-dialog header, .resource-dialog footer { justify-content: space-between; }
+.resource-dialog header strong { font-size: 17px; }
+.resource-dialog button[aria-pressed=true] { color: var(--cyan); border-color: currentColor; }
+.resource-dialog p, .resource-dialog small, .resource-dialog footer { font-size: 12px; color: var(--muted); }
+.resource-dialog section { border-top: 1px solid var(--line); padding: 9px 0; color: var(--cyan); }
+.resource-dialog section small { margin-left: auto; }
+.resource-dialog svg { display: block; width: 100%; height: clamp(40px, 7vh, 82px); margin-top: 6px; background: var(--panel-2); }
+.resource-trigger.warning, .resource-dialog section.warning, .resource-dialog [role=alert] { color: var(--warn); }

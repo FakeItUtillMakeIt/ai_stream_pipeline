@@ -1,5 +1,5 @@
 const labels = {
-  failed: '连接失败', reconnecting: '重连中', stalled: '无数据',
+  failed: '连接失败', recovering: '等待恢复', reconnecting: '重连中', stalled: '无数据',
   stopped: '已停止', connecting: '连接中', connected: '已连接',
 };
 const priority = Object.keys(labels);

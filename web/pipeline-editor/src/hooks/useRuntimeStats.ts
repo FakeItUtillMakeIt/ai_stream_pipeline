@@ -1,3 +1,4 @@
+import type { ResourceSummary } from '../api/resources';
 import { streamHealth } from '../api/streamHealth';
 import { useEffect, useState } from 'react';
 import { ApiSettings, api } from '../api/client';
@@ -32,6 +33,7 @@ export interface PipelineRuntime {
   /** rtmp_sink 节点 FPS；无 sink 节点（纯分析管线）时为 undefined */
   mediaFps?: number;
   stream?: ReturnType<typeof streamHealth>;
+  sourceOnline?: boolean;
   /** AI 实际推理 FPS：调度器各节点 actual_fps 之和（shouldRun 放行=实际
    *  执行；采样决策透传修复后无双重计数）；无调度节点 undefined */
   aiFps?: number;
@@ -45,6 +47,7 @@ export interface PipelineRuntime {
 export interface RuntimeStats {
   encoder?: EncoderState;
   system?: any;
+  resources?: ResourceSummary;
   pipelines: Record<string, PipelineRuntime>;
   inferNodes: InferNodeStat[];
   batchWorkers: any[];
@@ -113,6 +116,7 @@ export function mapMetrics(mt: any): RuntimeStats {
   const out: RuntimeStats = { pipelines: {}, inferNodes: [], batchWorkers: [] };
   if (!mt || typeof mt !== 'object') return out;
   out.system = mt.system;
+  out.resources = mt.resources;
   if (mt.encoder && typeof mt.encoder === 'object') {
     out.encoder = {
       hw_used: num(mt.encoder.hw_used),
@@ -139,6 +143,8 @@ export function mapMetrics(mt: any): RuntimeStats {
     const ai = nodes.filter((n) => n.pipeline === id);
     out.pipelines[id] = {
       stream: streamHealth(list),
+      sourceOnline: Array.isArray(list)
+        ? streamHealth(list.filter(n => n?.type === 'rtsp_source'))?.ok : undefined,
       mediaFps: pickSinkFps(list as any[]),
       // AI 实际推理速率 = 调度器各节点 actual_fps 之和（shouldRun 放行即
       // 实际执行；采样决策透传修复后不再双重计数）。无调度节点 → undefined。

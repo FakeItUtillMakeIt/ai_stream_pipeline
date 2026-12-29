@@ -58,6 +58,8 @@ export const api = {
   getConfig: (s: ApiSettings, id: string, deployed = false) =>
     req(s, 'GET', '/api/v1/pipeline/get-config?id=' + encodeURIComponent(id) + (deployed ? '&deployed=1' : '')),
   metrics: getMetrics,
+  resourceHistory: (s: ApiSettings, minutes: number) =>
+    req(s, 'GET', '/api/v1/metrics/history?minutes=' + minutes),
   health: (s: ApiSettings) => req(s, 'GET', '/health'),
   evidenceList: (s: ApiSettings, pipeline: string, params: {
     limit?: number; offset?: number; kind?: string; q?: string; from?: number; to?: number;

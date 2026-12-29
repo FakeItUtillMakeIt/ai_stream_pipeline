@@ -10,6 +10,7 @@ call per chat turn and ten seconds.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Awaitable
 from typing import Any
 
@@ -228,7 +229,7 @@ def _attach_streams(item: dict, metrics: dict | None) -> None:
         if not isinstance(node, dict):
             continue
         state = node.get("stream_state")
-        if state not in ("connecting", "connected", "reconnecting", "stalled", "failed", "stopped"):
+        if state not in ("connecting", "connected", "recovering", "reconnecting", "stalled", "failed", "stopped"):
             continue
         name = node.get("node_name")
         stream: dict[str, Any] = {
@@ -241,15 +242,63 @@ def _attach_streams(item: dict, metrics: dict | None) -> None:
             "total_packets", "dropped_packets", "fps",
         ):
             value = node.get(field)
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 and math.isfinite(value):
                 stream[field] = value
+        total = stream.get("total_packets")
+        dropped = stream.get("dropped_packets")
+        if total is not None and dropped is not None and total + dropped > 0:
+            stream["drop_percent"] = round(100 * dropped / (total + dropped), 2)
         streams.append(stream)
-        if item["running"] and state in ("reconnecting", "stalled", "failed", "stopped"):
+        if item["running"] and state in ("recovering", "reconnecting", "stalled", "failed", "stopped"):
             reason = "stream_" + state
             if reason not in item["problem_reasons"]:
                 item["problem_reasons"].append(reason)
     if streams:
         item["streams"] = streams
+
+
+def _diagnose_pipeline(item: dict, metrics: dict | None) -> None:
+    """Keep observations separate from suggested checks. Do not infer causes from counters."""
+    if not isinstance(metrics, dict):
+        return
+    checks: list[str] = []
+    if item.get("running"):
+        for stream in item.get("streams", []):
+            state = stream["stream_state"]
+            if state == "recovering":
+                checks.append("拉流已进入低频自动恢复，请检查摄像头和网络，等待下一次探测。")
+            elif state in ("failed", "reconnecting", "stopped"):
+                checks.append("检查 RTMP 接收服务、推流路径和网络。" if stream["type"] == "rtmp_sink"
+                              else "检查 RTSP 源、账号权限和网络连通性。")
+            elif state == "stalled":
+                checks.append("检查上游帧率和最近成功收发时间，低帧率也会触发无数据提示。")
+    if any(s.get("dropped_packets", 0) for s in item.get("streams", [])):
+        checks.append("丢包为累计值，请间隔采样确认是否仍在增长。")
+    encoder = metrics.get("encoder")
+    fallback = encoder.get("fallback_pipelines") if isinstance(encoder, dict) else None
+    if isinstance(fallback, list) and item["id"] in fallback:
+        checks.append("编码已降级，请检查硬编名额及进程 CPU 负载。")
+    inference = metrics.get("inference")
+    nodes = inference.get("nodes") if isinstance(inference, dict) else None
+    perf = []
+    for node in nodes if isinstance(nodes, list) else []:
+        if not isinstance(node, dict) or node.get("pipeline") != item["id"]:
+            continue
+        row = {"node": redact_text(node["node"])[:128] if isinstance(node.get("node"), str) else ""}
+        for key in ("target_fps", "actual_fps", "skip_fps", "latency_ms", "infer_count"):
+            v = node.get(key)
+            if type(v) in (int, float) and 0 <= v < 1e18:
+                row[key] = round(v, 2)
+        if (item.get("running") and row.get("infer_count", 0) >= 10 and "actual_fps" in row
+                and row["actual_fps"] < 0.8 * row.get("target_fps", 0)):
+            checks.append("推理帧率低于目标的 80%，请结合输入帧率、采样设置、推理耗时和资源预警检查。")
+        perf.append(row)
+        if len(perf) >= 32:
+            break
+    if perf:
+        item["inference"] = perf
+    if checks:
+        item["diagnostics"] = list(dict.fromkeys(checks))
 
 
 def _problem_summary(item: dict) -> dict:
@@ -580,6 +629,7 @@ async def _get_pipeline_detail(args: dict, ctx: ToolContext) -> ToolResult:
         "warnings": warnings,
     }
     _attach_streams(data, metrics)
+    _diagnose_pipeline(data, metrics)
     if ctx.role == "dev":
         # Rule/model detail is dev-only; raw graph is never returned because it
         # can contain credentials and is not needed by either role.
@@ -707,7 +757,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="get_pipeline_detail",
         description=(
-            "查看指定管线的已部署配置摘要、流状态、重连和丢包计数。"
+            "诊断指定管线故障，查看已部署配置、重连、累计丢包率、推理目标与实际 FPS、延迟和排查建议。"
             "按角色裁剪模型路径和原始图，始终隐藏密钥。"
         ),
         parameters=_PIPELINE_ID_PARAMETERS,

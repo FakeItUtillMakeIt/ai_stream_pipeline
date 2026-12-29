@@ -303,6 +303,8 @@ async def test_system_health_combines_health_and_system_metrics() -> None:
                 "device_model": "JP72",
                 "uptime_s": 99,
             },
+            "resources": {"warnings": ["ram"], "ram": {"current": 92, "peak": 97, "avg": 88,
+                          "samples": 20, "limit": 90, "private": "ignored"}, "gpu": {"samples": 0}},
             "encoder": {"hw_used": 1, "hw_limit": 12, "fallback_pipelines": ["p2"]},
         },
     }
@@ -319,6 +321,10 @@ async def test_system_health_combines_health_and_system_metrics() -> None:
     assert result.data["system"]["gpu_util_percent"] == 40.0
     assert result.data["system"]["active_pipelines"] == 3
     assert result.data["system"]["device_model"] == "JP72"
+    assert result.data["resources_5min"] == [
+        {"resource": "内存", "warning": True, "current": 92, "peak": 97, "avg": 88,
+         "samples": 20, "limit": 90}
+    ]
     assert result.data["encoder"]["hw_used"] == 1
     assert result.card is not None
     assert result.card["type"] == "health"

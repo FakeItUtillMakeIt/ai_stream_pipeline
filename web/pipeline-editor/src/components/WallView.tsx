@@ -1,5 +1,6 @@
 import { startPolling } from '../api/request';
 import { useEffect, useMemo, useState } from 'react';
+import ResourceTrends from './ResourceTrends';
 import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
 import { useRuntimeStats, wallEncoderBadge, InferNodeStat, gpuMemoryText, utilizationText, validUtilization } from '../hooks/useRuntimeStats';
 import { LivePlayer, MediaImg } from './Media';
@@ -147,7 +148,9 @@ export default function WallView({ settings, onBack }: Props) {
   const today = daily.length ? daily[daily.length - 1].count : Number(stats.total || 0);
   const pending = Number(stats.new || 0);
   const processed = Number(stats.ack || 0) + Number(stats.dismiss || 0) + Number(stats.resolve || 0);
-  const online = pipelines.filter((p) => p.running).length;
+  // 低频恢复期间 worker 仍在运行，只有拉流状态可判断设备是否在线。
+  const isOnline = (p: PipelineInfo) => p.running && runtime.pipelines[p.id]?.sourceOnline !== false;
+  const online = pipelines.filter(isOnline).length;
   const onlineRate = pipelines.length ? (online / pipelines.length) * 100 : 0;
 
   const types = useMemo(() => Object.entries(stats.types || {})
@@ -207,6 +210,7 @@ export default function WallView({ settings, onBack }: Props) {
           <h1>AI Stream 智能监控大屏</h1>
           <span className="wall-title-line" />
         </div>
+        <ResourceTrends settings={settings} summary={runtime.resources} />
         <div className="wall-clock">
           <b>{fmtClock(clock)}</b>
           <span>{fmtDate(clock)}</span>
@@ -390,7 +394,7 @@ export default function WallView({ settings, onBack }: Props) {
                   </div>
                 )}
                 <div className="wall-cell-top">
-                  <span className={'wall-dot ' + (p?.running ? 'ok' : 'off')} />
+                  <span className={'wall-dot ' + (p && isOnline(p) ? 'ok' : 'off')} />
                   <b>{p?.id || `通道 ${i + 1}`}</b>
                   <em>{p?.running ? (runtime.pipelines[p.id]?.stream?.ok === false ? '异常' : 'LIVE') : 'OFF'}</em>
                 </div>
