@@ -143,19 +143,14 @@ int TensorrtDetectionEngine::getMaxSupportedBatchSize() const {
         return 1;
     }
 
-    // 动态 batch 引擎以 optimization profile 的 kMAX 为准；多个 profile
-    // 时取覆盖 batch 最大的那个。静态引擎没有 profile，回退静态 shape。
-    const int profiles = engine->getNbOptimizationProfiles();
-    if (profiles > 0) {
-        int max_batch = 0;
-        for (int i = 0; i < profiles; ++i) {
-            const auto dims = engine->getProfileShape(
-                input_name.c_str(), i, nvinfer1::OptProfileSelector::kMAX);
-            if (dims.nbDims > 0 && dims.d[0] > max_batch) {
-                max_batch = static_cast<int>(dims.d[0]);
-            }
-        }
-        return max_batch > 0 ? max_batch : 1;
+    // 推理时不切换 profile，不能按其他 profile 的更大上限派发或分配缓冲。
+    if (engine->getNbOptimizationProfiles() > 0) {
+        auto* context = static_cast<nvinfer1::IExecutionContext*>(core_.context());
+        const int profile = context ? context->getOptimizationProfile() : -1;
+        if (profile < 0) return 1;
+        const auto dims = engine->getProfileShape(
+            input_name.c_str(), profile, nvinfer1::OptProfileSelector::kMAX);
+        if (dims.nbDims > 0 && dims.d[0] > 0) return static_cast<int>(dims.d[0]);
     }
 
     const auto dims = engine->getTensorShape(input_name.c_str());

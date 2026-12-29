@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <memory>
@@ -17,6 +18,11 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+
+#ifdef WITH_CUDA
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+#endif
 
 using namespace ai_stream;
 using namespace ai_stream::nodes;
@@ -96,6 +102,69 @@ protected:
         core::InferenceScheduler::instance().reset();
     }
 };
+
+#ifdef WITH_CUDA
+TEST_F(DetectionSchedulerTest, TensorRtReusesBuffersAcrossGpuAndPaddedCpuInputs) {
+    const char* path = std::getenv("AI_STREAM_TEST_DETECTION_ENGINE");
+    if (!path || !*path) GTEST_SKIP() << "requires a 640x640 dynamic batch TensorRT detector";
+
+    DetectionInferNode node;
+    node.setBatchInferenceEnabled(false);
+    node.setInferenceBackend(hal::DetectionBackend::TENSORRT);
+    node.setInputSize(640, 640);
+    node.setBatchSize(2);
+    node.setConfidenceThreshold(0.1f);
+    ASSERT_TRUE(node.loadModel(path));
+    ASSERT_GE(node.getMaxSupportedBatchSize(), 2);
+
+    auto image = cv::imread(std::string(TEST_DATA_DIR) + "/../../resources/ref.jpg");
+    ASSERT_FALSE(image.empty());
+    cv::resize(image, image, {640, 640});
+    cv::Mat padded(640, 660, CV_32FC3, cv::Scalar::all(0));
+    auto cpu = makeFrame(1, 40);
+    cpu->mat = std::make_shared<cv::Mat>(padded.colRange(0, 640));
+    image.convertTo(*cpu->mat, CV_32FC3, 1.0 / 255);
+    ASSERT_FALSE(cpu->mat->isContinuous());
+
+    std::vector<cv::Mat> channels;
+    cv::split(*cpu->mat, channels);
+    cv::Mat rgb;
+    cv::vconcat(std::vector<cv::Mat>{channels[2], channels[1], channels[0]}, rgb);
+    const size_t bytes = rgb.total() * rgb.elemSize();
+    auto gpu = makeFrame(2, 80);
+    gpu->is_gpu = true;
+    ASSERT_EQ(cudaMalloc(&gpu->d_ptr, bytes), cudaSuccess);
+    gpu->d_buf_owner.reset(gpu->d_ptr, [](void* ptr) { cudaFree(ptr); });
+    ASSERT_EQ(cudaMemcpy(gpu->d_ptr, rgb.data, bytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+    auto reference = node.processBatchForShared({gpu, gpu});
+    ASSERT_EQ(reference.size(), 2u);
+    const auto& expected = reference[1]->detections;
+    ASSERT_FALSE(expected.empty());
+    ASSERT_EQ(cudaMemset(gpu->d_ptr, 0, bytes), cudaSuccess);
+    auto invalid = makeFrame(3, 120);
+    invalid->mat = std::make_shared<cv::Mat>(32, 32, CV_32FC3);
+    EXPECT_THROW(node.processBatchForShared({gpu, invalid}), std::runtime_error);
+    EXPECT_THROW(node.processBatchForShared({gpu, gpu, gpu}), std::runtime_error);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(node.processBatchForShared({gpu}).size(), 1u);
+        auto mixed = node.processBatchForShared({cpu, gpu});
+        ASSERT_EQ(mixed.size(), 2u);
+        EXPECT_EQ(mixed[0]->source_frame, cpu);
+        EXPECT_EQ(mixed[1]->source_frame, gpu);
+        ASSERT_EQ(mixed[0]->detections.size(), expected.size());
+        for (size_t j = 0; j < expected.size(); ++j) {
+            const auto& box = mixed[0]->detections[j];
+            EXPECT_EQ(box.class_id, expected[j].class_id);
+            EXPECT_FLOAT_EQ(box.confidence, expected[j].confidence);
+            EXPECT_EQ(box.x, expected[j].x);
+            EXPECT_EQ(box.y, expected[j].y);
+            EXPECT_EQ(box.w, expected[j].w);
+            EXPECT_EQ(box.h, expected[j].h);
+        }
+    }
+}
+#endif
 
 TEST_F(DetectionSchedulerTest, SkippedFramesAreForwardedWithCachedDetections) {
     auto infer = std::make_shared<DetectionInferNode>();

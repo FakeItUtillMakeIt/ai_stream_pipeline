@@ -1,6 +1,6 @@
 // src/nodes/infer/detection_infer.h
 // 检测推理节点——使用 HAL 抽象接口，支持多后端切换
-// 【加速优化】Pinned Memory + CUDA Graph + 双流异步
+// 【加速优化】Pinned Memory + CUDA Graph
 #pragma once
 
 #include "ai_stream/nodes/i_infer_node.h"
@@ -210,6 +210,7 @@ private:
     // CUDA Graph 相关（TensorRT 特有优化）
     bool captureCudaGraph(int batch_size);
     bool executeCudaGraph();
+    bool bindCudaTensors(void* input);
     void destroyCudaGraph();
 
     // Pinned Memory 管理
@@ -231,9 +232,8 @@ private:
     std::shared_ptr<SharedDetectionEngine> shared_engine_;
     std::shared_ptr<std::mutex> engine_mutex_;
 
-    // 双流架构：compute_stream 用于推理，transfer_stream 用于内存传输
+    // 同一批的输入、推理和输出在同一流上顺序执行
     cudaStream_t compute_stream_ = nullptr;
-    cudaStream_t transfer_stream_ = nullptr;
 
     // Tensor 名称
     std::string input_name_ = "images";
@@ -272,7 +272,6 @@ private:
     // CUDA Graph 相关
     cudaGraph_t cuda_graph_ = nullptr;
     cudaGraphExec_t cuda_graph_exec_ = nullptr;
-    void* cuda_graph_workspace_ = nullptr;
     int cuda_graph_batch_size_ = 0;
     std::atomic<bool> cuda_graph_enabled_{false};
     bool cuda_graph_ready_ = false;
