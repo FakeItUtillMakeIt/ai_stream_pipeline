@@ -167,7 +167,10 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
   }, [settings.baseUrl, settings.token]);
 
   const daily: DayCount[] = Array.isArray(stats.daily) ? stats.daily : [];
-  const today = daily.length ? daily[daily.length - 1].count : '—';
+  const summaries = Object.values(recent);
+  const today = summaries.length && summaries.every(s => Number.isFinite(s.countToday))
+    ? summaries.reduce((n, s) => n + s.countToday, 0)
+    : daily.length ? daily[daily.length - 1].count : '—';
   const pending = Number(stats.new || 0);
   const processed = Number(stats.ack || 0) + Number(stats.dismiss || 0) + Number(stats.resolve || 0);
   // 低频恢复期间 worker 仍在运行，只有拉流状态可判断设备是否在线。
@@ -261,7 +264,7 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
     document.querySelector('.wall-center')?.scrollIntoView({ block: 'nearest' });
   };
 
-  const recovery = recoveryNotice(health);
+  const recovery = health.alert_storage?.ok === false ? '告警存储异常' : recoveryNotice(health);
   const enterFullscreen = () => {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
   };
@@ -296,14 +299,14 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
             <div className="wall-panel-head"><span>运行概况</span><em>{clock.toLocaleDateString('zh-CN')}</em></div>
             <div className="wall-stats">
               <div className="wall-stat main"><label>今日告警</label><b>{today}</b></div>
-              <div className="wall-stat"><label>累计已处理</label><b className="ok">{processed}</b></div>
-              <div className="wall-stat"><label>未处理</label><b className="warn">{pending}</b></div>
+              <div className="wall-stat"><label title="按全部设备最近 500 条记录统计">已处理</label><b className="ok">{processed}</b></div>
+              <div className="wall-stat"><label title="按全部设备最近 500 条记录统计">未处理</label><b className="warn">{pending}</b></div>
               <div className="wall-stat"><label>在线设备</label><b className="ok">{online}/{pipelines.length}</b></div>
             </div>
           </section>
 
           <section className="wall-panel">
-            <div className="wall-panel-head"><span>告警趋势</span><em>7 DAYS</em></div>
+            <div className="wall-panel-head"><span>告警趋势</span><em>近 7 天 · 最近 500 条</em></div>
             <div className="wall-trend">
               {daily.map((d) => (
                 <div className="wall-bar-wrap" key={d.date} title={`${d.date}：${d.count}`}>

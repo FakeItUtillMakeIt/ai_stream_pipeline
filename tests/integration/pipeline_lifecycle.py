@@ -160,6 +160,21 @@ class PipelineLifecycle(unittest.TestCase):
             self.request("build", config("missing"))
             self.assertEqual(self.wait_ready_state("ready")["status"], "ready")
 
+    def test_recent_alerts_include_devices_outside_detail_cache(self):
+        self.state.mkdir()
+        now = int(time.time() * 1000)
+        path = self.state / time.strftime("alerts-%Y%m%d.jsonl")
+        with path.open("w") as out:
+            for i in range(601):
+                print(json.dumps({"uid": str(i), "pipeline": "A" if i < 101 else "B",
+                                  "ts": now - 601 + i, "type": "intrusion"}), file=out)
+        with self.server():
+            recent = self.request("../alerts/recent")
+            self.assertEqual({k: v["count24h"] for k, v in recent.items()}, {"A": 101, "B": 500})
+            self.assertEqual(self.request("../alerts")["total"], 500)
+            self.assertEqual(self.request("/health")["alert_storage"], {"ok": True, "errors": 0})
+            self.assertEqual(self.request("../metrics")["alert_storage"]["errors"], 0)
+
     def test_evidence_filter_precedes_pagination(self):
         doc = config("camera")
         doc["graph"]["nodes"].append({"id": "ev", "type": "evidence", "params": {

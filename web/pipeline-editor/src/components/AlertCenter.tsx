@@ -82,7 +82,7 @@ function Statistics({ settings, pipeline }: { settings: ApiSettings; pipeline: s
     {error && <p role="alert">统计更新失败，正在重试</p>}
     {!stats && !error && <p>正在加载统计…</p>}
     {stats && <>
-      <h3>告警处理情况 <small>按服务端保留的记录统计</small></h3>
+      <h3>告警处理情况 <small>按全部设备最近 500 条记录筛选</small></h3>
       <div className="overview-strip">
         <div><span>告警总数</span><strong>{total}</strong></div>
         <div><span>未处理</span><strong>{stats.new ?? 0}</strong></div>

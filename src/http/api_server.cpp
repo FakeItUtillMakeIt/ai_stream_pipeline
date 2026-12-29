@@ -1574,12 +1574,17 @@ bool ApiServer::start(const std::string& host, int port) {
     history_thread_ = std::thread([this] {
         std::unique_lock<std::mutex> lock(history_mutex_);
         bool initial = true;
+        auto nextMaintenance = std::chrono::steady_clock::now() + std::chrono::hours(1);
         while (running_) {
             auto sample = core::MetricsCollector::instance().getSystemMetrics();
             // 首次采样时 CPU 还没有两个时间点可供计算，避免把初始值记为 0%。
             if (initial) sample.cpu_usage_percent = -1;
             initial = false;
             history_.record(utils::TimeUtil::currentTimeMs(), sample);
+            if (std::chrono::steady_clock::now() >= nextMaintenance) {
+                core::AlertStore::instance().maintain();
+                nextMaintenance = std::chrono::steady_clock::now() + std::chrono::hours(1);
+            }
             history_stop_.wait_for(lock, std::chrono::seconds(ResourceHistory::interval),
                                    [this] { return !running_.load(); });
         }
@@ -2360,6 +2365,7 @@ void ApiServer::handleHealth(const httplib::Request& /*req*/, httplib::Response&
         json health = {
             {"status", "healthy"},
             {"recovery", readiness()},
+            {"alert_storage", core::AlertStore::instance().storageHealth()},
             {"mode", async_mode_ ? "async" : "sync"},
             {"timestamp", std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count()},
@@ -2505,6 +2511,7 @@ void ApiServer::handleMetricsJson(const httplib::Request& /*req*/, httplib::Resp
         metrics["inference"]["batch_workers"] =
             nodes::SharedBatchWorkerPool::instance().snapshot();
         metrics["resources"] = history_.summary();
+        metrics["alert_storage"] = core::AlertStore::instance().storageHealth();
         metrics["encoder"] = core::EncoderBudget::instance().snapshotJson();
     } catch (const std::exception& e) {
         LOG_ERROR_FMT("[Metrics] attach runtime details failed: {}", e.what());

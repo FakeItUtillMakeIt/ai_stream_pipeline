@@ -8,6 +8,7 @@ import type { NavView } from '../api/navigation';
 
 interface HealthState {
   recovery?: string;
+  storageFailed?: boolean;
   api: boolean;
   hls: boolean;
   rtmp: boolean;
@@ -31,6 +32,7 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
       setHealth({
         api: !!h?.ok,
         recovery: recoveryNotice(h?.json),
+        storageFailed: h?.json?.alert_storage?.ok === false,
         hls: !!checks.mediamtx_hls,
         rtmp: !!checks.mediamtx_rtmp,
       });
@@ -61,6 +63,7 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
       <div className="gnav-health">
         {pill('API', health.api, '后端 /health')}
         {health.recovery && pill(health.recovery, false, '请检查启动日志和管道配置')}
+        {health.storageFailed && pill('告警存储异常', false, '请检查磁盘空间、状态目录写入权限及服务日志')}
         {pill('HLS', health.hls, 'mediamtx HLS 127.0.0.1:8888')}
         {pill('RTMP', health.rtmp, 'mediamtx RTMP 127.0.0.1:1935')}
         <span className="gnav-metric" title="后端进程 CPU 占用">进程 CPU {error ? '—' : processCpuText(system?.process_cpu_percent)}</span>

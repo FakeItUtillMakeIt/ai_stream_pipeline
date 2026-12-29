@@ -20,6 +20,7 @@ try {
     stream_state: i === 1 ? 'recovering' : 'connected', reconnect_attempts: i === 1 ? 3 : 0,
   }]]));
   let metricsDown = false;
+  let storageOk = true;
   let recovery = { status: 'ready', failed: 0 };
   let failAlerts = false;
   const draftWrites = [];
@@ -43,7 +44,7 @@ try {
     }
     const send = json => route.fulfill({ json });
     if (p.endsWith('/whoami')) return send({ role: req.headers().authorization ? 'dev' : 'anon', auth_enabled: true });
-    if (p === '/health') return send({ status: 'healthy', recovery, checks: { mediamtx_hls: true, mediamtx_rtmp: true } });
+    if (p === '/health') return send({ status: 'healthy', recovery, alert_storage: { ok: storageOk }, checks: { mediamtx_hls: true, mediamtx_rtmp: true } });
     if (p.endsWith('/pipeline/list')) return send({ pipelines: pipes });
     if (p.endsWith('/pipeline/save-config')) {
       draftWrites.push(req.postDataJSON());
@@ -71,7 +72,7 @@ try {
         node: 'infer', role: 'detect', pipeline: id, target_fps: 12, actual_fps: i === 1 ? 0 : 11.9,
       })) }, system: { cpu_percent: 25, gpu_util_percent: 56, process_cpu_percent: 105 },
     });
-    if (p.endsWith('/alerts/recent')) return send({ cam06: { type: '人员入侵', ts: Date.now(), count24h: 3 } });
+    if (p.endsWith('/alerts/recent')) return send({ cam06: { type: '人员入侵', ts: Date.now(), count24h: 3, countToday: 3 } });
     if (p.endsWith('/alerts/stats')) return send({
       total: 10, new: 4, ack: 3, dismiss: 1, resolve: 2, types: { person_intrusion: 10 },
       daily: Array.from({ length: 7 }, (_, i) => ({ date: '2026-12-2' + (3 + i), count: i % 4 })),
@@ -244,12 +245,20 @@ try {
   await button('告警中心').click();
   await page.waitForURL(/#\/alerts$/);
   await page.waitForFunction(() => document.querySelector('[aria-label="筛选管道"]')?.value === '');
+  storageOk = false;
+  await page.locator('.gnav-health').getByText('告警存储异常').waitFor({timeout: 10000});
+  storageOk = true;
   recovery = { status: 'degraded', failed: 1 };
   pipes[0].play_url = '/test.mp4';
   await button('监控大屏').click();
   await see('.wall-cell.recovery');
+  assert.equal(await page.locator('.wall-stat.main b').innerText(), '3');
   await page.locator('.wall-status').getByText('1 路恢复异常').waitFor();
   recovery = { status: 'ready', failed: 0 };
+  storageOk = false;
+  await page.locator('.wall-status').getByText('告警存储异常').waitFor({timeout: 12000});
+  storageOk = true;
+  await page.locator('.wall-status').getByText('系统运行中').waitFor({timeout: 12000});
   await page.setViewportSize({ width: 1024, height: 720 });
   assert((await page.locator('.wall-grid').boundingBox()).y < 260);
   await snap('smallwall');
