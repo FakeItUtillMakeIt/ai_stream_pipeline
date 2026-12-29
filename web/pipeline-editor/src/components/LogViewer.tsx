@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { startPolling } from '../api/request';
+import { useLayoutEffect, useEffect, useRef, useState } from 'react';
 import { publicAddress } from '../api/deviceHealth';
 import { ApiSettings, api } from '../api/client';
 
@@ -23,6 +24,8 @@ export default function LogViewer({ settings, pipeline, scoped }: {
   const stickBottom = useRef(true);
   const lastTs = useRef('');   // 增量拉取的游标（ts 字符串可直接比较）
 
+  const requestSeq = useRef(0);
+  const loading = useRef(false);
   const activeLevels = LEVELS.filter((l) => enabled[l]);
   const levelKey = activeLevels.join(',');
   const lineKey = (ln: LogLine) => `${ln.ts}|${ln.level}|${ln.src}|${ln.msg}`;
@@ -30,14 +33,13 @@ export default function LogViewer({ settings, pipeline, scoped }: {
   // mode=replace：过滤条件变化/手动刷新，整表替换
   // mode=append：自动刷新，只取 ts>=lastTs 的新行；无新行时完全不触发渲染，避免闪烁
   const fetchLogs = async (mode: 'replace' | 'append' = 'replace') => {
-    if (activeLevels.length === 0) {
-      if (mode === 'replace') {
-        lastTs.current = '';
-        setData({ lines: [], matched: 0 });
-        setErr('');
-      }
+    if (mode === 'append' && loading.current) return;
+    const seq = ++requestSeq.current;
+    if (!activeLevels.length) {
+      setBusy(false);
       return;
     }
+    loading.current = true;
     if (mode === 'replace') setBusy(true);
     const params: Record<string, string | number> = {
       pipeline: scoped || onlyThis ? pipeline : '',
@@ -45,8 +47,19 @@ export default function LogViewer({ settings, pipeline, scoped }: {
       limit: 500,
     };
     if (mode === 'append' && lastTs.current) params.since = lastTs.current;
-    const r = await api.logs(settings, params);
-    if (mode === 'replace') setBusy(false);
+    let r;
+    try {
+      r = await api.logs(settings, params);
+    } catch (error) {
+      if (seq === requestSeq.current) setErr(error instanceof Error ? error.message : '日志加载失败');
+      return;
+    } finally {
+      if (seq === requestSeq.current) {
+        loading.current = false;
+        setBusy(false);
+      }
+    }
+    if (seq !== requestSeq.current) return;
     if (!r.ok) {
       const msg = (r.json && (r.json as any).error) || `HTTP ${r.status}`;
       setErr((prev) => (prev === msg ? prev : msg));
@@ -75,22 +88,22 @@ export default function LogViewer({ settings, pipeline, scoped }: {
       setData(d);
     }
     const tail = incoming.length ? incoming[incoming.length - 1].ts : '';
-    if (tail) lastTs.current = tail;
+    lastTs.current = tail;
     setErr('');
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     lastTs.current = '';
-    fetchLogs('replace');
-    /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [settings.baseUrl, settings.token, pipeline, onlyThis, levelKey]);
+    setData(null);
+    setErr('');
+    void fetchLogs('replace');
+    return () => { ++requestSeq.current; loading.current = false; };
+  }, [settings.baseUrl, settings.token, pipeline, scoped, onlyThis, levelKey]);
 
   useEffect(() => {
-    if (!auto) return;
-    const t = setInterval(() => { fetchLogs('append'); }, 3000);
-    return () => clearInterval(t);
-    /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [auto, settings.baseUrl, settings.token, pipeline, onlyThis, levelKey]);
+    if (!auto || !levelKey) return;
+    return startPolling(() => fetchLogs('append'), 3000, false);
+  }, [auto, settings.baseUrl, settings.token, pipeline, scoped, onlyThis, levelKey]);
 
   const lines = data?.lines || [];
   const download = () => {
@@ -110,7 +123,6 @@ export default function LogViewer({ settings, pipeline, scoped }: {
 
   const toggle = (l: Level) => setEnabled((v) => ({ ...v, [l]: !v[l] }));
 
-  // Esc 关闭（抽屉不阻塞页面其余操作）
   return (
     <section className="log-drawer inline-logs" aria-label={`日志 ${pipeline}`}>
         <div className="log-head">

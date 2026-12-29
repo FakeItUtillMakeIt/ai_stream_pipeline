@@ -29,18 +29,35 @@ export async function fetchText(url: string, init: RequestInit, timeoutMs: numbe
 }
 
 // 以请求完成为下一次计时的起点，慢响应也有机会更新界面。
-export function startPolling(load: () => Promise<void>, interval: number) {
+export function startPolling(load: () => Promise<void>, interval: number, immediate = true) {
   let stopped = false;
+  let pending = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const schedule = () => {
+    if (!stopped && !document.hidden) timer = setTimeout(poll, interval);
+  };
   const poll = async () => {
+    if (stopped || pending || document.hidden) return;
+    pending = true;
     try {
       await load();
     } finally {
-      if (!stopped) timer = setTimeout(poll, interval);
+      pending = false;
+      schedule();
     }
   };
-  void poll();
-  return () => { stopped = true; clearTimeout(timer); };
+  const visibility = () => {
+    clearTimeout(timer);
+    if (!document.hidden) void poll();
+  };
+  document.addEventListener('visibilitychange', visibility);
+  if (immediate) void poll();
+  else schedule();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    document.removeEventListener('visibilitychange', visibility);
+  };
 }
 
 export async function forEachLimited<T>(items: T[], limit: number, task: (item: T) => Promise<void>) {

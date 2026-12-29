@@ -148,7 +148,7 @@ export default function PipelineOverview({ settings, cur, runtime, onToggle, pen
               <span className={'pv-state-badge ' + (cur.running ? 'running' : 'stopped')}>运行中</span>
               <strong>{cur.id}</strong>
               <span className={'pv-live-status ' + previewState}>
-                {previewState === 'playing' ? '直播中' : previewState === 'error' ? '流异常' : previewState === 'connecting' ? '连接中' : ''}
+                {previewState === 'playing' ? '直播中' : previewState === 'error' ? '流异常' : previewState === 'paused' ? '已暂停' : previewState === 'ended' ? '播放结束' : previewState === 'connecting' ? '连接中' : ''}
               </span>
               <span className="pv-meta">
                 {previewMeta?.width ? `${previewMeta.width}×${previewMeta.height}` : '—'}

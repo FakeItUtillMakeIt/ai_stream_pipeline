@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { startPolling } from '../api/request';
+import { useLayoutEffect, useCallback, useEffect, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
 import { alertsLink, detailsLink } from '../api/navigation';
 import { MediaImg } from './Media';
@@ -167,12 +168,25 @@ export default function AlertsView({ settings, initialPipeline, embedded = false
   const loadMore = () => loadAlerts(items.length, true);
 
   useEffect(() => { if (embedded) return; listPipelines(settings).then(setPipes).catch(() => {}); /* eslint-disable-next-line */ }, [settings.baseUrl, settings.token]);
-  useEffect(() => { refresh(); }, [refresh]);
+  // 筛选条件改变时立即移除旧记录及操作入口，查询失败也不能操作上一组结果。
+  useLayoutEffect(() => {
+    setItems([]);
+    setTotal(0);
+    setStats({});
+    setErr('');
+    setAckError('');
+    setLightbox(null);
+    setSelected({});
+    setNewAlert(0);
+    filterKeyRef.current = '';
+    lastTotalRef.current = 0;
+    void refresh();
+    return () => { ++querySeq.current; };
+  }, [refresh]);
   useEffect(() => {
-    // 已加载多页时暂停自动刷新，避免把用户翻出来的记录冲掉
-    const t = setInterval(() => { if (!busy && !moreBusy && items.length <= ALERT_PAGE) refresh(); }, 8000);
-    return () => clearInterval(t);
-  }, [refresh, items.length, busy, moreBusy]);
+    if (busy || moreBusy || ackBusy || items.length > ALERT_PAGE) return;
+    return startPolling(refresh, 8000, false);
+  }, [refresh, items.length, busy, moreBusy, ackBusy]);
   useEffect(() => { if (initialPipeline) setPipeline(initialPipeline); }, [initialPipeline]);
 
   // 筛选条件写入 URL，刷新/分享/前进后退可恢复
@@ -190,14 +204,6 @@ export default function AlertsView({ settings, initialPipeline, embedded = false
     const next = '#/alerts' + (query ? '?' + query : '');
     if (location.hash !== next) history.replaceState(null, '', next);
   }, [pipeline, type, proc, decision, range, q, detail, embedded]);
-
-  // 筛选条件变化时清空选择；自动刷新/加载更多不会打断勾选
-  useEffect(() => {
-    setSelected({});
-    setNewAlert(0);
-    filterKeyRef.current = '';
-    lastTotalRef.current = 0;
-  }, [pipeline, type, proc, decision, range, q]);
 
   useEffect(() => {
     if (!lightbox) return;
@@ -337,7 +343,7 @@ export default function AlertsView({ settings, initialPipeline, embedded = false
         {busy && items.length === 0 ? (
           <div className="al-empty">查询中…</div>
         ) : items.length === 0 ? (
-          <div className="al-empty">当前筛选条件下无告警记录（有告警且管道含 evidence 节点即自动记录）</div>
+          <div className="al-empty">{err ? '加载失败，请刷新重试' : '当前筛选条件下无告警记录（有告警且管道含 evidence 节点即自动记录）'}</div>
         ) : items.map((a) => {
           const pr = a.proc || 'new';
           const snap = a.pre_gate?.snapshot || a.snapshot;

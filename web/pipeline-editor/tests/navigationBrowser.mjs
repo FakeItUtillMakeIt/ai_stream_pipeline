@@ -20,10 +20,21 @@ try {
     stream_state: i === 1 ? 'recovering' : 'connected', reconnect_attempts: i === 1 ? 3 : 0,
   }]]));
   let metricsDown = false;
+  let failAlerts = false;
+  let releaseLogs;
+  const delayedLogs = new Promise(resolve => { releaseLogs = resolve; });
+  const counts = new Map();
+  const count = path => counts.get('/api/v1/' + path) || 0;
+  const waitForCount = async (path, n) => {
+    for (let i = 0; i < 100 && count(path) < n; ++i) await page.waitForTimeout(30);
+    assert.equal(count(path), n, path);
+  };
   await page.route('**/*', async route => {
     const req = route.request();
     const url = new URL(req.url());
     const p = url.pathname;
+    counts.set(p, (counts.get(p) || 0) + 1);
+    if (p === '/test.mp4') return route.fulfill({ status: 404 });
     if (url.origin !== new URL(base).origin) return route.abort();
     if (p === '/' || /^\/assets\/[\w.-]+$/.test(p)) {
       return route.fulfill({ path: path.join(process.env.WEB_DIST || 'dist', p === '/' ? 'index.html' : p) });
@@ -34,6 +45,7 @@ try {
     if (p.endsWith('/pipeline/list')) return send({ pipelines: pipes });
     if (p.endsWith('/pipeline/stop')) {
       stops.push(req.postDataJSON().id);
+      await new Promise(resolve => setTimeout(resolve, 80));
       return send({ status: 'ok' });
     }
     if (p.endsWith('/pipeline/status')) return send({ status: 'ok', running: true });
@@ -52,6 +64,7 @@ try {
       total: 10, new: 4, ack: 3, dismiss: 1, resolve: 2, types: { person_intrusion: 10 },
       daily: Array.from({ length: 7 }, (_, i) => ({ date: '2026-12-2' + (3 + i), count: i % 4 })),
     });
+    if (failAlerts && p.endsWith('/alerts')) return route.fulfill({ status: 503, json: { error: 'offline' } });
     if (p.endsWith('/alerts')) return send({ total: 1, items: [{
       uid: 'evt6', type: 'person_intrusion', proc: 'new', ts: Date.now(),
       pipeline: url.searchParams.get('pipeline') || 'cam06',
@@ -59,6 +72,10 @@ try {
     if (p.endsWith('/evidence/list')) return send({ files: [
       { dir_index: 0, kind: 'video', category: 'event', name: 'person_intrusion_20261224_103521.mp4', size: 9000 },
     ] });
+    if (p.endsWith('/logs') && !url.searchParams.get('pipeline')) {
+      await delayedLogs;
+      return send({ lines: [{ ts: '12:02', level: 'info', msg: 'other-pipeline' }] });
+    }
     if (p.endsWith('/logs')) return send({ lines: [{ ts: '12:01', level: 'info', msg: 'log-' + url.searchParams.get('pipeline') + ' rtsp://demo:secret@example.invalid/cam' }] });
     if (p === '/agent/health') return send({ enabled: true, ok: true, tool_calling: true, backend: 'ok' });
     if (p === '/agent/chat') {
@@ -121,6 +138,18 @@ try {
   await snap('metrics');
   await link('运行日志').click();
   await page.getByText('log-cam02 rtsp://***@example.invalid/cam', { exact: true }).waitFor();
+  const onlyThis = page.getByLabel('仅本实例');
+  const globalLogs = page.waitForRequest(r => r.url().includes('/logs?pipeline=&'));
+  await onlyThis.uncheck();
+  await globalLogs;
+  assert.equal(await page.locator('.log-msg').count(), 0);
+  await onlyThis.check();
+  await see('.log-msg');
+  const lateResponse = page.waitForResponse(r => r.url().includes('/logs?pipeline=&'));
+  releaseLogs();
+  await (await lateResponse).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await page.locator('.log-msg').allTextContents(), ['log-cam02 rtsp://***@example.invalid/cam']);
   const downloading = page.waitForEvent('download');
   await button('下载当前日志').click();
   const download = await downloading;
@@ -167,7 +196,13 @@ try {
   await snap('alerts');
   await page.locator('.al-main').first().click();
   await see('.al-detail');
+  failAlerts = true;
   await page.getByLabel('筛选管道').selectOption('cam01');
+  await see('.al-err');
+  assert.equal(await page.locator('.al-row').count(), 0);
+  assert(await button('导出当前').isDisabled());
+  assert.equal(count('alerts/ack'), 0);
+  failAlerts = false;
   await page.locator('.al-detail').waitFor({ state: 'hidden' });
   await page.waitForURL(/#\/alerts\?pipeline=cam01$/);
   await button('告警中心').click();
@@ -177,6 +212,7 @@ try {
   await button('告警中心').click();
   await page.waitForURL(/#\/alerts$/);
   await page.waitForFunction(() => document.querySelector('[aria-label="筛选管道"]')?.value === '');
+  pipes[0].play_url = '/test.mp4';
   await button('监控大屏').click();
   await see('.wall-cell.recovery');
   await page.setViewportSize({ width: 1024, height: 720 });
@@ -186,6 +222,19 @@ try {
   await button('8').click();
   assert.equal(await page.locator('.wall-cell').count(), 8);
   await snap('wall');
+  // Use a canvas video track to exercise native playback without requiring an H.264 codec in CI.
+  const player = page.locator('.wall-cell video').first();
+  await player.evaluate(async video => {
+    const canvas = document.createElement('canvas');
+    video.srcObject = canvas.captureStream(5);
+    canvas.getContext('2d').fillRect(0, 0, 8, 8);
+    await video.play();
+  });
+  await see('.wall-video-state.playing');
+  await player.evaluate(video => video.pause());
+  await see('.wall-video-state.paused');
+  assert.equal(await page.locator('.wall-video-state.playing').count(), 0);
+  await player.evaluate(video => video.srcObject.getTracks().forEach(track => track.stop()));
   await page.locator('.wall-cell').first().dblclick();
   await see('.wall-grid.zoomed');
   await button('还原').click();
@@ -206,6 +255,35 @@ try {
   assert.equal(await page.getByText('LIVE', { exact: true }).and(page.locator('.wall-cell *')).count(), 0);
   await link('告警详情').click();
   await see('.al-detail');
+  metricsDown = false;
+  pipes[0].play_url = '';
+  pipes[7].running = true;
+  counts.clear();
+  stops.length = 0;
+  await button('实施台').click();
+  await waitForCount('selfcheck', 8);
+  await page.getByLabel('全选当前', { exact: false }).check();
+  counts.clear();
+  page.once('dialog', dialog => dialog.accept());
+  await button('批量停止').click();
+  await page.locator('.ilbulk').waitFor({ state: 'hidden' });
+  await waitForCount('selfcheck', 8);
+  assert.equal(count('pipeline/list'), 1);
+  assert.equal(count('alerts/stats'), 1);
+  assert.equal(count('alerts/recent'), 1);
+  assert.deepEqual(stops.sort(), pipes.map(p => p.id));
+  const visibility = hidden => page.evaluate(hidden => {
+    if (hidden) Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    else delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  await visibility(true);
+  counts.clear();
+  await page.waitForTimeout(2200);
+  assert.equal(count('metrics'), 0);
+  await visibility(false);
+  await waitForCount('metrics', 1);
+  await waitForCount('pipeline/list', 1);
   assert.deepEqual(errors, []);
   console.log('Navigation and operations passed');
 } finally {

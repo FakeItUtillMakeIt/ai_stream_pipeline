@@ -103,7 +103,7 @@ function WallStream({ url, healthy }: { url: string; healthy: boolean }) {
   return <>
     <LivePlayer url={url} compact onStatus={setStatus} />
     {healthy && <span className={'wall-video-state ' + status}>
-      {status === 'playing' ? 'LIVE' : status === 'error' ? '播放失败' : '连接中'}
+      {status === 'playing' ? 'LIVE' : status === 'error' ? '播放失败' : status === 'paused' ? '已暂停' : status === 'ended' ? '播放结束' : '连接中'}
     </span>}
   </>;
 }

@@ -41,7 +41,7 @@ export default function AgentBall({
     setChecked(false);
 
     const check = async () => {
-      if (!alive || inFlight) return;
+      if (!alive || inFlight || document.hidden) return;
       inFlight = true;
       try {
         const result = await agentApi.health(settings);

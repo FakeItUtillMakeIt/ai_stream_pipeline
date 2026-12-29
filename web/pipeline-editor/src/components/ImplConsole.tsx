@@ -1,4 +1,4 @@
-import { forEachLimited } from '../api/request';
+import { forEachLimited, startPolling } from '../api/request';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo, buildPipeline, startPipeline, stopPipeline } from '../api/client';
 import { useRuntimeStats } from '../hooks/useRuntimeStats';
@@ -165,7 +165,7 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
   const [sel, setSel] = useState<Record<string, boolean>>({});
   useEffect(() => { localStorage.setItem('implViewMode', viewMode); }, [viewMode]);
   const sync = useMemo(() => ({
-    active: false, pending: false, queued: false, revisions: new Map<string, string>(),
+    active: false, pending: false, queued: false, batching: false, revisions: new Map<string, string>(),
   }), [settings.baseUrl, settings.token]);
 
   const loadTpls = async (): Promise<{ name: string; version: string; description: string }[] | null> => {
@@ -186,6 +186,7 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
 
   const applyList = async (probe = false) => {
     if (!sync.active) return;
+    if (sync.batching) return;
     if (sync.pending) {
       if (probe) sync.queued = true;
       return;
@@ -254,8 +255,8 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
     sync.revisions.clear();
     setInsts([]);
     void applyList(true);
-    const timer = window.setInterval(() => applyList(false), 6000);
-    return () => { sync.active = false; window.clearInterval(timer); };
+    const stop = startPolling(() => applyList(false), 6000, false);
+    return () => { sync.active = false; stop(); };
   }, [sync]);
 
   const setB = (id: string, v: string) => setBusy((b) => ({ ...b, [id]: v }));
@@ -448,6 +449,7 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
     if (batchBusy || !jobs.length) return;
     const label = { build: '重建并启动', start: '启动', stop: '停止', del: '删除' }[kind];
     if (!window.confirm(`确认${label}以下 ${jobs.length} 路设备？\n${jobs.map(i => i.id).join('、')}`)) return;
+    sync.batching = true;
     setBatchBusy(true);
     const failures: string[] = [];
     try {
@@ -458,7 +460,12 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
         if (!done) failures.push(i.id);
       }
       if (failures.length) setOperationError('以下设备操作失败，请查看日志 · ' + failures.join('、'));
-    } finally { setSel({}); setBatchBusy(false); }
+    } finally {
+      sync.batching = false;
+      setSel({});
+      setBatchBusy(false);
+      void applyList(true);
+    }
   };
 
   const badge = (i: Inst) => <span className={'device-badge ' + health(i)}
@@ -848,7 +855,7 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
       )}
     </div>
     {route.id && <PipelineDetails settings={settings} route={route} pipelines={insts.map(i => i.info)}
-      runtime={runtime.pipelines[route.id]} scoped={role !== 'dev'} pending={!!busy[route.id]}
+      runtime={runtime.pipelines[route.id]} scoped={role !== 'dev'} pending={batchBusy || !!busy[route.id]}
       error={publicAddress(err || operationError)} onSelectionChange={onSelectionChange} onDiagnose={onDiagnose}
       onToggle={() => current?.info.running ? doStop(route.id) : doStart(route.id)}>
       {current && checks(current)}

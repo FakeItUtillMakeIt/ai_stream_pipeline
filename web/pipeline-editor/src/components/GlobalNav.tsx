@@ -1,3 +1,4 @@
+import { startPolling } from '../api/request';
 import ResourceTrends from './ResourceTrends';
 import { useEffect, useState } from 'react';
 import { api, ApiSettings } from '../api/client';
@@ -32,13 +33,8 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
         rtmp: !!checks.mediamtx_rtmp,
       });
     };
-    let timer: number;
-    const poll = async () => {
-      await load();
-      if (alive) timer = window.setTimeout(poll, 5000);
-    };
-    void poll();
-    return () => { alive = false; window.clearTimeout(timer); };
+    const stop = startPolling(load, 5000);
+    return () => { alive = false; stop(); };
   }, [settings.baseUrl, settings.token]);
 
   const pill = (label: string, ok: boolean, title: string) => (

@@ -1,3 +1,4 @@
+import { startPolling } from '../api/request';
 import type { ResourceSummary } from '../api/resources';
 import { streamHealth } from '../api/streamHealth';
 import { useEffect, useState } from 'react';
@@ -176,24 +177,17 @@ export function mapMetrics(mt: any): RuntimeStats {
 
 // 模块级共享轮询：多个组件挂载同一 settings 时只开一个定时器。
 type Listener = (s: RuntimeStats) => void;
-interface SharedPoll { timer: number; pending: boolean; subs: Set<Listener>; last: RuntimeStats }
+interface SharedPoll { stop: () => void; subs: Set<Listener>; last: RuntimeStats }
 const pollers = new Map<string, SharedPoll>();
 
-function fetchInto(key: string, settings: ApiSettings) {
-  const poll = pollers.get(key);
-  if (!poll || poll.pending) return;
-  poll.pending = true;
-  api.metrics(settings)
-    .then((r) => {
-      const stats = r.ok ? mapMetrics(r.json) : { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求失败' };
-      poll.last = stats;
-      poll.subs.forEach((fn) => fn(stats));
-    })
-    .catch(() => {
-      poll.last = { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求异常' };
-      poll.subs.forEach((fn) => fn(poll.last));
-    })
-    .finally(() => { poll.pending = false; });
+async function fetchInto(poll: SharedPoll, settings: ApiSettings) {
+  try {
+    const r = await api.metrics(settings);
+    poll.last = r.ok ? mapMetrics(r.json) : { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求失败' };
+  } catch {
+    poll.last = { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求异常' };
+  }
+  poll.subs.forEach(fn => fn(poll.last));
 }
 
 export function useRuntimeStats(s: ApiSettings, intervalMs = 2000): RuntimeStats {
@@ -203,9 +197,10 @@ export function useRuntimeStats(s: ApiSettings, intervalMs = 2000): RuntimeStats
   useEffect(() => {
     let poll = pollers.get(key);
     if (!poll) {
-      poll = { pending: false, timer: window.setInterval(() => fetchInto(key, s), intervalMs), subs: new Set(), last: { pipelines: {}, inferNodes: [], batchWorkers: [] } };
+      const shared: SharedPoll = { stop: () => {}, subs: new Set(), last: { pipelines: {}, inferNodes: [], batchWorkers: [] } };
+      shared.stop = startPolling(() => fetchInto(shared, s), intervalMs);
+      poll = shared;
       pollers.set(key, poll);
-      fetchInto(key, s);
     }
     poll.subs.add(setStats);
     setStats(poll.last);
@@ -213,7 +208,7 @@ export function useRuntimeStats(s: ApiSettings, intervalMs = 2000): RuntimeStats
     return () => {
       p.subs.delete(setStats);
       if (p.subs.size === 0) {
-        window.clearInterval(p.timer);
+        p.stop();
         pollers.delete(key);
       }
     };

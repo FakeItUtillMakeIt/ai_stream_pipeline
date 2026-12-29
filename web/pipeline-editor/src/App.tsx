@@ -9,6 +9,7 @@ import Palette from './components/Palette';
 import PropertyPanel from './components/PropertyPanel';
 import PipelineNode from './components/PipelineNode';
 import AlertCenter from './components/AlertCenter';
+import { startPolling } from './api/request';
 import { detailsLink, parseRoute, type NavView } from './api/navigation';
 import GlobalNav from './components/GlobalNav';
 import ImplConsole from './components/ImplConsole';
@@ -358,17 +359,10 @@ function Editor() {
   syncRef.current = syncFromServer;
   useEffect(() => {
     if (!checked || role !== 'dev' || view !== 'editor') return;
-    let alive = true;
-    let timer: number;
-    const poll = async () => {
-      await syncRef.current(true);
-      if (alive) timer = window.setTimeout(poll, 6000);
-    };
-    timer = window.setTimeout(poll, 6000);
+    const stop = startPolling(() => syncRef.current(true), 6000, false);
     return () => {
-      alive = false;
       syncVersion.current++;
-      window.clearTimeout(timer);
+      stop();
     };
   }, [checked, role, view, settings.baseUrl, settings.token]);
 
