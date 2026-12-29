@@ -2,6 +2,7 @@
 #include "api_server.h"
 #include "ai_stream/core/metrics.h"
 #include "src/core/allocator_trim.h"
+#include "src/core/metrics_json.h"
 #include "ai_stream/core/inference_scheduler.h"
 #include "ai_stream/core/alert_store.h"
 #include "ai_stream/core/alert_catalog.h"
@@ -431,15 +432,48 @@ void ApiServer::handleSelfcheck(const httplib::Request& req, httplib::Response& 
     { std::lock_guard<std::mutex> lk(meta_mutex_); auto it = meta_.find(id); if (it != meta_.end()) dirs = it->second.evidence_dirs; }
     if (dirs.empty()) add("evidence", "证据目录", "warn", "未配置证据目录");
     else {
-        std::error_code ec; int total = 0; bool anyExist = false; std::string missing, abslist;
-        for (auto& d : dirs) {
-            fs::path abs = fs::absolute(d, ec); abslist += abs.string() + " ";
-            if (fs::is_directory(abs, ec)) { anyExist = true; for (auto& e : fs::directory_iterator(abs, ec)) if (e.is_regular_file()) total++; }
-            else missing += d + " ";
+        // 证据可能挂载在独立分区。每个目录只抽查前 1000 项，避免自检遍历整盘。
+        std::sort(dirs.begin(), dirs.end());
+        dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
+        int total = 0;
+        bool truncated = false, missing = false, readable = false, warning = false, full = false;
+        std::string detail;
+        for (const auto& dir : dirs) {
+            std::error_code ec;
+            const auto abs = fs::absolute(dir, ec);
+            if (!detail.empty()) detail += " · ";
+            detail += ec ? dir : abs.string();
+            if (ec || !fs::is_directory(abs, ec)) {
+                missing = true;
+                detail += " 不存在或无法访问";
+                continue;
+            }
+            const auto space = fs::space(abs, ec);
+            if (ec || !space.capacity || space.available > space.capacity) {
+                warning = true;
+                detail += " 可用空间未知";
+            } else {
+                const auto used = static_cast<int>(100.0 * (space.capacity - space.available) / space.capacity);
+                const bool high = history_.diskLimit() > 0 && used >= history_.diskLimit();
+                full |= space.available == 0;
+                warning |= high;
+                detail += " 可用 " + std::to_string(space.available / (1024 * 1024)) +
+                          " MiB，已用 " + std::to_string(used) + "%" + (high ? "（达到预警阈值）" : "");
+            }
+            int visited = 0;
+            for (fs::directory_iterator it(abs, ec), end; !ec && it != end; it.increment(ec)) {
+                if (++visited > 1000) { truncated = true; break; }
+                std::error_code error;
+                if (fs::is_regular_file(it->symlink_status(error))) ++total;
+            }
+            if (ec) {
+                warning = true;
+                detail += " 无法完成目录检查";
+            } else readable = true;
         }
-        std::string lvl = !anyExist ? "err" : (total > 0 ? "ok" : "warn");
-        std::string det = !anyExist ? ("目录不存在: " + missing) : (std::to_string(total) + " 个文件 · " + abslist);
-        add("evidence", "证据目录", lvl, det);
+        const auto level = full || !readable ? "err" : (missing || warning || total == 0 ? "warn" : "ok");
+        add("evidence", "证据目录", level, std::to_string(total) +
+            (truncated ? " 个文件（部分统计） · " : " 个文件 · ") + detail);
     }
 
     json out = {{"id", id}, {"checks", checks}};
@@ -2302,19 +2336,16 @@ void ApiServer::handleMetricsJson(const httplib::Request& /*req*/, httplib::Resp
 
     if (!async_mode_) updateSyncPipelineCounts(false);
 
-    const std::string payload = mc.formatJson();
+    auto metrics = core::metricsSnapshot(mc);
     try {
-        json j = json::parse(payload);
-        j["inference"]["batch_workers"] =
+        metrics["inference"]["batch_workers"] =
             nodes::SharedBatchWorkerPool::instance().snapshot();
-        j["resources"] = history_.summary();
-        j["encoder"] = core::EncoderBudget::instance().snapshotJson();
-        res.set_content(j.dump(2), "application/json");
+        metrics["resources"] = history_.summary();
+        metrics["encoder"] = core::EncoderBudget::instance().snapshotJson();
     } catch (const std::exception& e) {
-        // 理论上 formatJson 始终合法；解析失败时退回原始指标，避免接口整体 500。
-        LOG_ERROR_FMT("[Metrics] attach batch workers failed: {}", e.what());
-        res.set_content(payload, "application/json");
+        LOG_ERROR_FMT("[Metrics] attach runtime details failed: {}", e.what());
     }
+    res.set_content(metrics.dump(), "application/json");
 }
 
 void ApiServer::handleMetricsPipeline(const httplib::Request& req, httplib::Response& res) {

@@ -57,7 +57,7 @@ class PipelineLifecycle(unittest.TestCase):
                         time.sleep(0.025)
                 else:
                     self.fail("server did not start")
-                yield
+                yield proc
             finally:
                 proc.terminate()
                 try:
@@ -78,6 +78,74 @@ class PipelineLifecycle(unittest.TestCase):
             data = json.load(response)
             self.assertEqual(response.code, expected, data)
             return data
+
+    def test_crash_recover_and_concurrent_readers(self):
+        name = "restart-test"
+        with self.server() as proc:
+            self.request("build", config(name))
+            self.request("start", {"id": name})
+            self.wait_for(name, running=True)
+            proc.kill()
+            proc.wait(timeout=5)
+        with self.server():
+            self.wait_for(name, running=True)
+            revision = self.revision(name)
+
+            def read_snapshot(_):
+                metrics = self.request("../metrics")
+                self.assertIn("batch_workers", metrics["inference"])
+                self.assertIn("resources", metrics)
+                self.assertIn("encoder", metrics)
+                self.assertIn(name, metrics["pipelines"])
+                self.assertEqual(self.revision(name), revision)
+                self.assertEqual(self.request("get-config?deployed=1&id=" + name), config(name))
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(read_snapshot, range(24)))
+            self.request("stop", {"id": name})
+        with self.server():
+            self.wait_for(name, running=False)
+
+    def test_evidence_storage_selfcheck(self):
+        name = "disk-test"
+        doc = config(name)
+        doc["graph"]["nodes"].append({"id": "evidence", "type": "evidence", "params": {
+            "video": {"output_dir": "recordings"}, "rollover": {"retention_hours": 0},
+        }})
+        doc["graph"]["edges"].append({"from": "tee", "to": "evidence"})
+        with self.server():
+            self.request("build", doc)
+
+            def evidence_check():
+                checks = self.request("../selfcheck?id=" + name)["checks"]
+                return next(row for row in checks if row["key"] == "evidence")
+
+            folder = self.root / "recordings" / name
+            folder.mkdir(parents=True, exist_ok=True)
+            self.assertEqual(evidence_check()["level"], "warn")
+            for i in range(1001):
+                (folder / f"clip{i}.mp4").touch()
+            report = evidence_check()
+            self.assertIn("MiB", report["detail"])
+            self.assertIn("部分统计", report["detail"])
+
+    def test_log_rotation(self):
+        directory = self.root / "config" / "logging"
+        directory.mkdir(parents=True)
+        (directory / "logging.json").write_text(json.dumps({
+            "max_file_size_mb": 1, "max_files": 2, "async_mode": False,
+        }))
+        with self.server():
+            pass
+        active, = (self.root / "logs").glob("ai_stream.*.log")
+        for index in range(3):
+            active.write_bytes(bytes([index]) * (1024 * 1024))
+            with self.server():
+                pass
+        self.assertLess(active.stat().st_size, 1024 * 1024)
+        self.assertEqual(active.with_suffix(".1.log").read_bytes()[0], 2)
+        self.assertEqual(active.with_suffix(".2.log").read_bytes()[0], 1)
+        self.assertFalse(active.with_suffix(".3.log").exists())
 
     def test_resource_history_both_modes(self):
         for asynchronous in [False, True]:

@@ -221,7 +221,8 @@ decode → ai_sampler → resize_normalize → detection_infer
 - `ring_seconds`：编码包 ring 长度，必须 ≥ `pre_seconds`；配置小于时会自动
   抬到 `pre_seconds`。`max_ring_packets` 默认 1024，防止时间戳异常导致内存增长。
 - `retention_hours`：证据保留小时数，默认 24；`0` 表示不清理。
-  `check_interval_min` 控制清理周期，复用 `VideoRollover`。
+  `check_interval_min` 控制清理周期。旧 `evidence` 节点使用 `rollover.retention_hours`，设为 0 或关闭 `rollover.enabled` 都会停用清理。
+  启用时在启动和周期检查中清理视频目录的过期 `.mp4` 和快照目录的过期 `.jpg`。仅处理本层普通文件，跳过符号链接。请为证据使用专用目录，避免混放同扩展名的其他文件。
 - 事件触发后从最近的 IDR 开始写 pre-roll + post-roll，输出 MP4。文件名使用
   `<alert_name>_YYYYMMDD_HHMMSS_mmm.mp4`（无告警名时用 `filename_prefix`），
   与既有证据 UI 解析一致；同毫秒冲突时时间戳递增 1ms，避免覆盖历史证据。
@@ -635,11 +636,11 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 - `model` 引擎/模型：递归扫描节点参数里的 `.engine/.onnx/.pth/.npz` 路径，按服务器 CWD 解析后查存在
 - `push` RTMP 推流：解析 `rtmp_sink.output_url` 的 host:port 做 TCP 探测（mediamtx 是否可达）
 - `play` 播放地址：对 `play_url` 发 HTTP(HEAD)，200→可播、404→无 publisher、连不上→err（CORS 属浏览器侧，服务端探不出）
-- `evidence` 证据目录：解析绝对路径 + 统计文件数（不存在→err，空→warn）
+- `evidence` 检查每个证据目录所在的文件系统，显示可用 MiB 和已用比例。每个目录最多检查 1000 个条目，超过时标注“部分统计”。目录全部不可用或任一分区可用空间为零时返回 `err`。目录为空、部分不可用或达到 `AI_STREAM_WARN_DISK` 时返回 `warn`。该阈值默认 90%，设为 0 关闭比例预警。自检只报告当前情况，不触发清理。
 ```json
 {"id":"p1","checks":[{"key":"play","label":"播放地址","level":"warn","detail":"404 无 publisher（流没推上/路径不对）：http://…"}]}
 ```
-> 探测含网络超时（TCP 1.5s、HTTP 3s），故编辑器仅在载入/手动"服务器同步"/"重新自检"时调用，6s 自动轮询只刷新状态不调用本接口。
+> 自检包含网络探测。实施台每 6 秒的常规刷新会跳过自检，批量操作结束后统一刷新列表和自检，最多同时检查 4 台设备。
 
 ## 模板系统（研发发布 / 实施选用）
 模板存于 `<AI_STREAM_STATE_DIR>/templates/<name>.json`，结构：

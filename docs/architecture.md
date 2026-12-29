@@ -317,6 +317,7 @@ tracker 重建轨迹导致 ID 跳变）。配置示例：
 `MetricsCollector` 单例（`include/ai_stream/core/metrics.h`）：
 - 每节点 total/dropped/latency(min/max/avg/last)/fps 窗口统计
 - 系统级 GPU 显存、CPU 和管道数由异步管道管理器或同步模式的 HTTP 服务采集。
+- JSON、Prometheus 和历史查询在一秒内复用主机内存、根分区、CPU 核数和开机时长的采样。节点流状态和管道计数按请求读取。
 - `ApiServer` 每 5 秒读取一次系统快照。`ResourceHistory` 保留最近一小时，计算 5 分钟摘要和带回差的资源预警。Web 打开趋势窗口后才请求历史序列，Agent 使用指标摘要。
 - 输出：`/metrics`（Prometheus）、`/api/v1/metrics`（JSON）、`/api/v1/metrics`（POST 按管道查询）
 

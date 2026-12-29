@@ -54,6 +54,8 @@ public:
                                 limit("AI_STREAM_WARN_DISK", 90)} {}
     explicit ResourceHistory(Limits limits) : limits_(limits) {}
 
+    int diskLimit() const { return limits_.back(); }
+
     void record(int64_t timestamp, const core::MetricsCollector::SystemMetrics& s) {
         Sample sample{timestamp, {s.cpu_usage_percent, s.gpu_util_percent,
             percent(s.memory_used_mb, s.memory_total_mb),

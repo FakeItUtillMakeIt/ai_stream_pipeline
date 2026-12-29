@@ -2,6 +2,7 @@
 #pragma once
 
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -59,7 +60,7 @@ private:
     std::unordered_map<std::string, std::string> deployed_;
     std::string state_dir_;
     std::string log_path_;
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
 };
 
 }  // namespace http

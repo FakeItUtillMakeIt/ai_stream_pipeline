@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "evidence/evidence_recorder_node.h"
 #include "sink/rtmp_sink.h"
+#include "evidence/video_rollover.h"
 #include "encoded_test_utils.h"
 #include "ai_stream/core/alert_store.h"
 #include "utils/time_util.h"
@@ -469,6 +470,37 @@ TEST(EvidenceRecorder, FilenameMatchesEvidenceUiPattern) {
     // PreviewView.parseEvidenceName expects <label>_YYYYMMDD_HHMMSS[_mmm].
     const std::regex ui_pattern(R"(^(.*)_([0-9]{8})_([0-9]{6})(?:_([0-9]{3}))?$)");
     EXPECT_TRUE(std::regex_match(stem, ui_pattern)) << stem;
+}
+
+TEST(VideoRollover, KeepsUnrelatedFilesLinksAndDisabledEvidence) {
+    namespace fs = std::filesystem;
+    const auto dir = uniqueTestDir("rollover_limits");
+    fs::create_directories(dir);
+    for (const auto& name : {"clip.mp4", "snap.jpg", "notes.txt", "writing.mp4.tmp"}) {
+        std::ofstream(dir / name) << "data";
+        fs::last_write_time(dir / name, fs::file_time_type::clock::now() - std::chrono::hours(2));
+    }
+    fs::create_symlink(dir / "notes.txt", dir / "link.mp4");
+    std::ofstream(dir / "fresh.mp4") << "data";
+    VideoRolloverConfig cfg;
+    cfg.video_dir = cfg.snapshot_dir = dir.string();
+    VideoRollover worker;
+    for (const auto hours : {0u, 0xffffffffu, 1u}) {
+        cfg.retention_hours = hours;
+        cfg.enabled = hours != 1;
+        worker.configure(cfg);
+        worker.forceCheck();
+        EXPECT_EQ(worker.getDeletedCount(), 0u);
+    }
+    cfg.enabled = true;
+    worker.configure(cfg);
+    worker.forceCheck();
+    EXPECT_EQ(worker.getDeletedCount(), 2u);
+    EXPECT_FALSE(fs::exists(dir / "clip.mp4"));
+    EXPECT_FALSE(fs::exists(dir / "snap.jpg"));
+    for (const auto& name : {"notes.txt", "writing.mp4.tmp", "fresh.mp4", "link.mp4"})
+        EXPECT_TRUE(fs::exists(dir / name));
+    fs::remove_all(dir);
 }
 
 TEST(EvidenceRecorder, RetentionDeletesExpiredClips) {

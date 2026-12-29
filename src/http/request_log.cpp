@@ -99,12 +99,12 @@ RequestLog::RequestLog(std::string state_dir) : state_dir_(std::move(state_dir))
 
 std::string RequestLog::saveDraft(const std::string& id, const nlohmann::json& body) {
     const auto path = fs::path(state_dir_) / "drafts" / (encodedName(id) + ".json");
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::shared_mutex> lock(mutex_);
     return writeConfig(path, body) ? path.string() : std::string();
 }
 
 nlohmann::json RequestLog::configFor(const std::string& id, bool prefer_draft) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     if (prefer_draft) {
         auto draft = readConfig(fs::path(state_dir_) / "drafts" / (encodedName(id) + ".json"), id);
         if (!draft.is_null()) return draft;
@@ -118,7 +118,7 @@ nlohmann::json RequestLog::configFor(const std::string& id, bool prefer_draft) c
 
 bool RequestLog::record(const std::string& action, const std::string& id,
                         const nlohmann::json* build_body) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::shared_mutex> lock(mutex_);
     const auto it = deployed_.find(id);
     std::string path = it == deployed_.end() ? std::string() : it->second;
     const auto name = encodedName(id);
@@ -148,7 +148,7 @@ bool RequestLog::record(const std::string& action, const std::string& id,
 RequestLog::LastRecord RequestLog::last() const
 {
     LastRecord r;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     std::ifstream in(log_path_);
     if (!in) return r;   // 无历史文件
 
@@ -175,7 +175,7 @@ RequestLog::LastRecord RequestLog::last() const
 std::vector<RequestLog::PipelineState> RequestLog::finalStates() const
 {
     std::vector<RequestLog::PipelineState> out;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     std::ifstream in(log_path_);
     if (!in) return out;
 
