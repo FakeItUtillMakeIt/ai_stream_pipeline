@@ -20,7 +20,9 @@ try {
     stream_state: i === 1 ? 'recovering' : 'connected', reconnect_attempts: i === 1 ? 3 : 0,
   }]]));
   let metricsDown = false;
+  let recovery = { status: 'ready', failed: 0 };
   let failAlerts = false;
+  const draftWrites = [];
   let releaseLogs;
   const delayedLogs = new Promise(resolve => { releaseLogs = resolve; });
   const counts = new Map();
@@ -41,8 +43,16 @@ try {
     }
     const send = json => route.fulfill({ json });
     if (p.endsWith('/whoami')) return send({ role: req.headers().authorization ? 'dev' : 'anon', auth_enabled: true });
-    if (p === '/health') return send({ status: 'healthy', checks: { mediamtx_hls: true, mediamtx_rtmp: true } });
+    if (p === '/health') return send({ status: 'healthy', recovery, checks: { mediamtx_hls: true, mediamtx_rtmp: true } });
     if (p.endsWith('/pipeline/list')) return send({ pipelines: pipes });
+    if (p.endsWith('/pipeline/save-config')) {
+      draftWrites.push(req.postDataJSON());
+      if (draftWrites.length === 1) return send({ config_revision: '2', draft_revision: 'draft2' });
+      return route.fulfill({ status: 409, json: { code: 'revision_conflict', error: '服务器草稿已变更' } });
+    }
+    if (p.endsWith('/pipeline/build')) return route.fulfill({
+      status: 409, json: { code: 'revision_conflict', error: '部署配置已变更' },
+    });
     if (p.endsWith('/pipeline/stop')) {
       stops.push(req.postDataJSON().id);
       await new Promise(resolve => setTimeout(resolve, 80));
@@ -50,6 +60,8 @@ try {
     }
     if (p.endsWith('/pipeline/status')) return send({ status: 'ok', running: true });
     if (p.endsWith('/get-config')) return send({
+      draft_revision: 'draft1',
+      config_revision: pipes.find(pipe => pipe.id === url.searchParams.get('id'))?.config_revision,
       template_name: url.searchParams.get('id') === 'cam01' ? '外场' : '室内',
       graph: { nodes: [
       { id: 'src', type: 'rtsp_source', params: { url: 'rtsp://demo:secret@example.invalid/cam?key=secret' } },
@@ -115,6 +127,18 @@ try {
   assert.equal(await drawer.locator('input[type=text]').first().inputValue(), 'cam01_copy');
   await see('.masked-address');
   assert(!(await drawer.innerText()).includes('secret'));
+  await button('取消').click();
+  await button('配置').click();
+  await button('显示并编辑').click();
+  const source = drawer.locator('.editable-combo input').first();
+  await source.fill('rtsp://local.invalid/new');
+  pipes[0].config_revision = '2';
+  const writing = page.waitForRequest(r => r.url().endsWith('/pipeline/build'));
+  await button('保存并重建').click();
+  assert.equal((await writing).postDataJSON().expected_revision, '1');
+  await drawer.getByText(/部署配置已变更/).waitFor();
+  assert.equal(await source.inputValue(), 'rtsp://local.invalid/new');
+  assert.equal(count('pipeline/start'), 0);
   await button('取消').click();
   await page.getByLabel('设备模板').selectOption('');
   await page.getByLabel('设备状态').selectOption('issues');
@@ -186,6 +210,14 @@ try {
   await see('.ev-card-title');
   assert(page.url().includes('#/alerts?pipeline=cam06&tab=evidence'));
   await snap('evidence');
+  const filtered = page.waitForRequest(r => r.url().includes('/evidence/list?') &&
+    new URL(r.url()).searchParams.get('category') === 'snapshot');
+  await page.getByRole('group', { name: '证据来源分类' }).getByText('快照').click();
+  assert.equal(new URL((await filtered).url()).searchParams.get('offset'), '0');
+  const chinese = page.waitForRequest(r => r.url().includes('/evidence/list?') &&
+    new URL(r.url()).searchParams.get('q') === '人员入侵');
+  await page.getByLabel('搜索证据').fill('人员入侵');
+  assert.equal(new URL((await chinese).url()).searchParams.get('category'), 'snapshot');
   await link('统计分析').click();
   await page.getByText('10.0%', {exact:true}).waitFor();
   await page.getByLabel('选择管道').selectOption('');
@@ -212,9 +244,12 @@ try {
   await button('告警中心').click();
   await page.waitForURL(/#\/alerts$/);
   await page.waitForFunction(() => document.querySelector('[aria-label="筛选管道"]')?.value === '');
+  recovery = { status: 'degraded', failed: 1 };
   pipes[0].play_url = '/test.mp4';
   await button('监控大屏').click();
   await see('.wall-cell.recovery');
+  await page.locator('.wall-status').getByText('1 路恢复异常').waitFor();
+  recovery = { status: 'ready', failed: 0 };
   await page.setViewportSize({ width: 1024, height: 720 });
   assert((await page.locator('.wall-grid').boundingBox()).y < 260);
   await snap('smallwall');
@@ -284,6 +319,23 @@ try {
   await visibility(false);
   await waitForCount('metrics', 1);
   await waitForCount('pipeline/list', 1);
+  await button('流程编辑器').click();
+  await page.getByTitle('同步服务器（拉运行态并导入外部新建管道）').click();
+  await page.locator('select.pid option[value="cam08"]').waitFor({ state: 'attached' });
+  await page.locator('select.pid').selectOption('cam01');
+  const save = page.locator('button').filter({ hasText: '保存到服务器' }).first();
+  await save.click();
+  await page.waitForFunction(() => !!JSON.parse(localStorage.getItem('editorSavedSig') || '{}').cam01);
+  assert.equal(draftWrites[0].expected_revision, '2');
+  assert.equal(draftWrites[0].expected_draft_revision, 'draft1');
+  const dialog = page.waitForEvent('dialog', { timeout: 5000 });
+  const clicked = save.click();
+  const conflict = await dialog;
+  assert.match(conflict.message(), /服务器草稿已变更/);
+  await conflict.accept();
+  await clicked;
+  assert.equal(draftWrites[1].expected_draft_revision, 'draft2');
+  assert.equal(await page.locator('select.pid').inputValue(), 'cam01');
   assert.deepEqual(errors, []);
   console.log('Navigation and operations passed');
 } finally {

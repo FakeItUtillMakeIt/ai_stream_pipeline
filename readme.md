@@ -19,7 +19,7 @@ flowchart TB
 
     UI -->|开发模式| Dev
     UI -->|静态部署| API
-    Dev -->|"/api、/health、/agent"| API
+    Dev -->|"/api、/health、/ready、/agent"| API
     API -->|"/agent/*"| Agent
     Agent -->|按登录角色调用 API| API
     Agent -->|对话与工具选择| LLM
@@ -108,10 +108,11 @@ export AGENT_LLM_API_KEY
 
 ### 检查启动结果
 
-在另一个终端执行。第二条检查开发页面的代理，若使用静态页面请将 5173 改为 8080。最后一条只在启用助手时使用。
+在另一个终端执行。第三条检查开发页面的代理，若使用静态页面请将 5173 改为 8080。最后一条只在启用助手时使用。
 
 ```bash
 curl -fsS http://127.0.0.1:8080/health
+curl -sS http://127.0.0.1:8080/ready
 curl -fsS -H 'Authorization: Bearer yanfa' http://127.0.0.1:5173/api/v1/whoami
 curl -fsS http://127.0.0.1:8080/agent/health | python3 -m json.tool
 ```
@@ -129,6 +130,8 @@ curl -fsS http://127.0.0.1:8080/agent/health | python3 -m json.tool
 
 ## 生产运维
 
+- `/health` 检查 API 存活，`/ready` 检查历史管道的启动恢复结果。`starting` 表示仍在恢复，`degraded` 时检查服务器日志中的 `[Recover]` 记录。部署验证以 `ready` 为准。
+- 多人编辑时，版本冲突会保留本地修改并阻止本次写入。外部调用方请按[版本冲突说明](./docs/api_reference.md#多人编辑与版本冲突)传入版本字段。
 - 在 Web 顶栏或大屏点击 **资源趋势**，可查看最近 5、15 或 60 分钟的 CPU、GPU、内存、显存和根分区使用率。服务端独立采样，刷新页面后仍能查看。服务重启后重新积累。预警阈值和 Prometheus 指标见 [API 文档](./docs/api_reference.md#资源历史与预警)。
 - 需要在摄像头离线时保持管道运行，可将 `rtsp_source` 的 **自动恢复间隔** 设为 30 秒。默认值 0 关闭此功能。进入 `recovering` 后先检查网络和账号，收到关键帧后恢复。手动停止会取消等待。
 - 启用 Agent 后可问“最近五分钟哪些资源有预警？”或“检查 cam1 的拉流和推理帧率”。详情卡展示流状态、累计丢包率、推理目标与实测值，并给出排查建议。

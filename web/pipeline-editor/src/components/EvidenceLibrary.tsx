@@ -71,9 +71,11 @@ export default function EvidenceLibrary({ settings, sel }: { settings: ApiSettin
   const [evSelected, setEvSelected] = useState<EvItem | null>(null);
   const [downloading, setDownloading] = useState('');
   const evSeq = useRef(0);
+  const loadingPage = useRef(false);
 
   const loadEvidence = useCallback(async (append = false) => {
     const seq = ++evSeq.current;
+    loadingPage.current = append;
     if (!sel) {
       setFiles([]);
       setFilesTotal(0);
@@ -100,6 +102,7 @@ export default function EvidenceLibrary({ settings, sel }: { settings: ApiSettin
       const r = await api.evidenceList(settings, sel, {
         limit: 60,
         offset: append ? filesRef.current.length : 0,
+        category: evCat !== 'all' ? evCat : undefined,
         kind: evKind !== 'all' ? evKind : undefined,
         q: evQuery.trim() || undefined,
         from: from > 0 ? from : undefined,
@@ -127,21 +130,33 @@ export default function EvidenceLibrary({ settings, sel }: { settings: ApiSettin
     } catch (e: any) {
       if (seq === evSeq.current) setFilesErr('证据加载失败：' + (e?.message || e));
     } finally {
-      if (seq === evSeq.current) setFilesLoading(false);
+      if (seq === evSeq.current) { loadingPage.current = false; setFilesLoading(false); }
     }
-  }, [sel, settings, evKind, evQuery, evRange]);
+  }, [sel, settings, evCat, evKind, evQuery, evRange]);
 
   useEffect(() => {
     setEvChecked({});
-  }, [evQuery, evKind, evRange, evCat]);
-
-  useEffect(() => {
-    let first = true;
-    return startPolling(async () => {
-      if (first || filesRef.current.length <= 60) await loadEvidence(false);
-      first = false;
-    }, 10000);
-  }, [loadEvidence]);
+    setFiles([]);
+    setFilesTotal(0);
+    setFilesHasMore(false);
+    setFilesUpdated(null);
+    setRetentionHours(0);
+    setFilesErr('');
+    setFilesLoading(true);
+    let stop: (() => void) | undefined;
+    const timer = window.setTimeout(() => {
+      let first = true;
+      stop = startPolling(async () => {
+        if (first || (!loadingPage.current && filesRef.current.length <= 60)) await loadEvidence(false);
+        first = false;
+      }, 10000);
+    }, evQuery.trim() ? 250 : 0);
+    return () => {
+      ++evSeq.current;
+      window.clearTimeout(timer);
+      stop?.();
+    };
+  }, [loadEvidence, evQuery]);
 
   useEffect(() => {
     if (!evSelected) return;
@@ -156,17 +171,7 @@ export default function EvidenceLibrary({ settings, sel }: { settings: ApiSettin
   }, [evSelected]);
 
   const evidenceItems = useMemo<EvItem[]>(() => {
-    const query = evQuery.trim().toLowerCase();
-    const now = Date.now();
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const cutoff = evRange === 'today'
-      ? today.getTime()
-      : evRange === '7d'
-        ? now - 7 * 864e5
-        : evRange === '30d'
-          ? now - 30 * 864e5
-          : 0;
+    // 服务端已在分页前完成筛选。重复按当前页过滤会漏掉其他页和中文别名。
     return files.map((file) => {
       const meta = parseEvidenceName(file.name);
       const ts = file.mtime_ms && file.mtime_ms > 0 ? file.mtime_ms : meta.ts;
@@ -175,21 +180,16 @@ export default function EvidenceLibrary({ settings, sel }: { settings: ApiSettin
         ? 'video'
         : 'image';
       return { ...file, ...meta, ts, timeText, mediaKind, key: `${file.dir_index}/${file.name}` };
-    }).filter((item) => {
-      if (evKind !== 'all' && item.mediaKind !== evKind) return false;
-      if (evCat !== 'all' && (item.category || '') !== evCat) return false;
-      if (cutoff > 0 && (!item.ts || item.ts < cutoff)) return false;
-      if (!query) return true;
-      return [item.name, item.typeLabel, item.timeText].some((text) => text.toLowerCase().includes(query));
-    }).sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0) || b.name.localeCompare(a.name));
-  }, [files, evKind, evCat, evQuery, evRange]);
+    });
+  }, [files]);
 
   const evCheckedItems = evidenceItems.filter((item) => evChecked[item.key]);
 
   const evidenceGroups = useMemo(() => {
     const map = new Map<string, { label: string; items: EvItem[] }>();
     for (const item of evidenceItems) {
-      const key = item.ts ? new Date(item.ts).toISOString().slice(0, 10) : 'unknown';
+      const local = item.ts ? new Date(item.ts) : null;
+      const key = local ? String(local.getFullYear() * 10000 + (local.getMonth() + 1) * 100 + local.getDate()) : 'unknown';
       const label = item.ts
         ? new Date(item.ts).toLocaleDateString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit' })
         : '未知时间';
@@ -249,7 +249,7 @@ export default function EvidenceLibrary({ settings, sel }: { settings: ApiSettin
             className="ev-search"
             value={evQuery}
             onChange={(e) => setEvQuery(e.target.value)}
-            placeholder="搜索类型 / 文件名 / 时间"
+            placeholder="搜索告警类型或文件名"
             aria-label="搜索证据"
           />
           <div className="ev-filters" role="group" aria-label="证据来源分类">

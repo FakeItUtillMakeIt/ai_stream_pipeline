@@ -334,13 +334,23 @@ decode → ai_sampler → resize_normalize → detection_infer
 > - 节点收到 STREAM_END（如文件播放完毕）会级联自停，此时 `running` 以节点实际状态为准
 > - 自停后的管道可直接再次调用 start 重启，无需先 stop
 
-## GET /health — 健康检查
+## GET /health 与 GET /ready
 
-返回 `{status, mode, timestamp, checks}`；`checks.mediamtx_hls`/`checks.mediamtx_rtmp` 为 127.0.0.1 上 8888/1935 的 TCP 可达性。
+`/health` 用于确认 API 存活。原有的 `status`、`mode`、`timestamp` 和 `checks` 保持兼容。`checks.mediamtx_hls` 和 `checks.mediamtx_rtmp` 分别检查本机 8888、1935 端口。新增的 `recovery` 与 `/ready` 返回相同的启动恢复摘要。两个接口均可匿名读取，摘要只给计数，不列出设备名称或路径。
+
+| `/ready` 状态 | HTTP | 含义 |
+|---|---|---|
+| `starting` | 503 | 正在读取恢复记录，或异步加载、启动仍有任务待完成 |
+| `degraded` | 503 | 恢复已结束，存在配置缺失、构建失败或启动失败的管道 |
+| `ready` | 200 | 启动恢复完成，包括首次启动没有历史管道的情况 |
+
+例如有一路配置文件缺失时，`/health` 仍可返回 `status=healthy`，`/ready` 返回以下内容。
 
 ```json
-{"status": "healthy", "mode": "sync|async", "timestamp": 1787023825}
+{"status":"degraded","pending":0,"failed":1}
 ```
+
+在服务日志中搜索 `[Recover]` 排查失败项。补齐配置后重启，或重新构建对应管道。成功的人工操作会更新该管道的恢复目标。最后记录是删除操作的管道无需恢复。就绪检查只针对启动恢复，持续运行中的断流、帧率和推理状态请查询 `/api/v1/metrics`。
 
 ## GET /metrics — Prometheus 指标
 
@@ -626,7 +636,19 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 ## POST /api/v1/pipeline/save-config — 保存编辑稿
 
 仅研发角色可用。请求体包含 `id` 和 `graph`。保存不会构建或启停管道，也不改变重启恢复配置。
-同一 ID 的下一次成功构建会清除编辑稿。
+### 多人编辑与版本冲突
+
+在读取配置时加 `with_revision=1`，响应会附带 `config_revision` 和 `draft_revision`。空字符串表示对应版本不存在。版本号只用于相等比较，服务重启或重新构建后请重新读取部署版本。
+
+| 提交来源 | `build` 或 `save-config` 请求字段 | 草稿处理 |
+|---|---|---|
+| 实施台 | 读取 `deployed=1` 后将 `config_revision` 作为 `expected_revision` | 重建时保留研发草稿 |
+| 流程编辑器 | 传入 `expected_revision` 和 `expected_draft_revision` | 保存时更新草稿，构建成功后清除已核对的草稿 |
+| 旧版调用方 | 可省略版本字段 | 省略的字段不参与比较，研发角色旧版构建成功后沿用原有的草稿清除行为 |
+
+版本不符时返回 HTTP 409 和 `code=revision_conflict`，保留当前配置和草稿。客户端应先备份本地编辑，再读取并核对新版本。请勿自动重试覆盖。首次创建可传入空字符串，明确要求尚无对应版本。版本检查与 `replace` 独立，替换已有管道仍需要 `replace=true`。
+
+构建响应中的 `config_revision` 表示本次候选版本。异步模式需等 `status` 确认成功后再采用。仅保存草稿的响应会同时返回两个版本。默认不带 `with_revision` 的配置读取保持原有结构。
 
 ## GET /api/v1/selfcheck?id=<id>
 实施页环境自检：后端真实探测该管道健康度，返回结构化 `checks`（每项 `key/label/level/detail`，`level ∈ ok|warn|err|idle`）。
@@ -737,7 +759,9 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 ]}
 ```
 - `limit=0`/缺省返回全部；前端默认每页 60。
-- `kind ∈ image|video|other`；`q` 匹配文件名；`from/to` 为 mtime epoch 毫秒。
+- `category` 可选 `event`、`snapshot`、`video` 或 `all`，表示目录来源。`kind` 可选 `image`、`video`、`other` 或 `all`，表示文件类型。
+- `q` 支持文件名和中文告警名称，例如“人员入侵”匹配 `person_intrusion_` 开头的文件。`from/to` 为修改时间的毫秒时间戳，包含边界。
+- 所有筛选先于分页执行，`total` 为筛选后的总数。修改时间相同时按目录索引、文件名升序排列。无效的来源、时间区间或分页参数返回 HTTP 400。
 - `retention_hours` 取自 evidence rollover 配置；`0` 表示未配置/不清理。
 - `files` 为空也可能是当前筛选无结果。
 

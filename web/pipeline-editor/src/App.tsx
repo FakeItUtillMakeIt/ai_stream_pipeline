@@ -22,7 +22,7 @@ import { toFlow, fromFlow } from './graph/flow';
 import { layoutDAG } from './graph/layout';
 import { validate, hasErrors, Issue } from './graph/validation';
 import { PipelineDoc, NodeDef, detectOverrides, Overrides, TemplateDef } from './types';
-import { api, ApiSettings, buildPipeline, startPipeline, stopPipeline, listPipelines, resolveWhoami } from './api/client';
+import { api, ApiSettings, ConfigConflict, editVersions, Versions, buildPipeline, startPipeline, stopPipeline, listPipelines, resolveWhoami } from './api/client';
 
 const nodeTypes = { pipelineNode: PipelineNode };
 
@@ -175,6 +175,7 @@ function Editor() {
   const newPipeline = () => {
     commitActive();
     const key = genPipelineId();
+    versions.delete(key);
     const doc: PipelineDoc = { id: key, graph: { nodes: [], edges: [] } };
     setStore((s) => ({ ...s, [key]: doc }));
     loadDoc(doc);
@@ -190,6 +191,8 @@ function Editor() {
     }
     if (!next || next === activeId) { setIdDraft(activeId); return; }
     if (store[next]) { appendLog(`管道 ${next} 已存在，未改名`, 'warn'); setIdDraft(activeId); return; }
+    versions.delete(activeId);
+    versions.delete(next);
     const doc = buildDoc(next);
     setStore((s) => { const n = { ...s }; delete n[activeId]; n[next] = doc; return n; });
     if (savedSig[activeId]) setSavedSig((s) => { const n = { ...s }; n[next] = n[activeId]; delete n[activeId]; return n; });
@@ -314,6 +317,7 @@ function Editor() {
         if (!doc.id) doc.id = file.name.replace(/\.json$/i, '');
         if (store[doc.id] && !window.confirm(`管道 ${doc.id} 已存在，覆盖？`)) return;
         commitActive();
+        versions.delete(doc.id);
         setStore((s) => ({ ...s, [doc.id]: doc }));
         loadDoc(doc, true);
         appendLog(`导入 ${doc.id}：${doc.graph.nodes.length} 节点 / ${doc.graph.edges.length} 边（已自动布局）`);
@@ -324,6 +328,24 @@ function Editor() {
   // ===== 服务器交互 =====
   const guard = (): boolean => { if (!activeId) { appendLog('未选择管道', 'error'); return false; } const iss = validate(currentDoc()); setIssues(iss); return !hasErrors(iss); };
   const markSaved = (id: string) => { const doc = id === activeId ? currentDoc() : store[id]; if (doc) setSavedSig((s) => ({ ...s, [id]: sig(doc) })); };
+
+  // 只记录编辑时实际读取的版本。后台刷新运行状态不能推进这个基线。
+  const versions = useMemo(() => new Map<string, Versions>(), [settings.baseUrl, settings.token]);
+  const versionForWrite = async (id: string) => {
+    const known = versions.get(id);
+    if (known) return known;
+    const r = await api.getConfig(settings, id);
+    if (r.status === 404) return { expected_revision: '', expected_draft_revision: '' };
+    if (!r.ok || !r.json?.graph) throw new Error('无法读取服务器版本，请重试');
+    if (!window.confirm(`服务器已有管道 ${id}，本地编辑没有对应的版本记录。确认用本地内容覆盖服务器上的同名配置？`)) return null;
+    return editVersions(r.json);
+  };
+  const reportConflict = (id: string, error: string) => {
+    versions.delete(id);
+    const message = `${id} · ${error}。本次未写入，本地编辑已保留。可导出备份或另存为新名称，重新提交前请核对服务器配置。`;
+    appendLog(message, 'error');
+    window.alert(message);
+  };
 
   const syncVersion = useRef(0);
   const syncFromServer = async (silent = false, importMissing = true) => {
@@ -343,6 +365,7 @@ function Editor() {
         const c = await api.getConfig(settings, id);
         if (version !== syncVersion.current) return;
         if (c.ok && c.json?.graph) {
+          versions.set(id, editVersions(c.json));
           setStore(s => s[id] ? s : { ...s, [id]: { id, graph: c.json.graph, template_name: c.json.template_name } });
           imported++;
         }
@@ -370,13 +393,17 @@ function Editor() {
     if (!guard()) return;
     commitActive(); setStatus('waiting');
     try {
-      await buildPipeline(settings, currentDoc(), overwrite);
+      const expected = await versionForWrite(activeId);
+      if (!expected) return;
+      const revision = await buildPipeline(settings, currentDoc(), overwrite, expected);
+      versions.set(activeId, { expected_revision: revision, expected_draft_revision: '' });
       markSaved(activeId);
       appendLog(`管道 ${activeId} 构建完成，配置已保存`);
       setStatus('waiting');
     } catch (e: any) {
       setStatus('error');
-      appendLog(`构建失败 ${activeId} · ${e.message}`, 'error');
+      if (e instanceof ConfigConflict) reportConflict(activeId, e.message);
+      else appendLog(`构建失败 ${activeId} · ${e.message}`, 'error');
     }
     refreshStatus();
   };
@@ -417,6 +444,7 @@ function Editor() {
     appendLog(`Delete ${gone} → ${r.status} ${JSON.stringify(r.json)}${r.status === 404 ? '（服务器无此管道，仅清理本地）' : ''}`, serverGone ? 'info' : 'error');
     if (serverGone) {
       setStatus('waiting');
+      versions.delete(gone);
       setStore((s) => { const n = { ...s }; delete n[gone]; return n; });
       setSavedSig((s) => { const n = { ...s }; delete n[gone]; return n; });
       const rest = Object.keys(store).filter((k) => k !== gone);
@@ -427,10 +455,18 @@ function Editor() {
   const doSave = async () => {
     if (!guard()) return;
     commitActive();
-    const r = await api.saveConfig(settings, currentDoc()).catch(() => null);
-    if (!r) { appendLog('保存失败，请检查服务连接', 'error'); return; }
-    appendLog(`保存到服务器 ${activeId} → ${r.status} ${JSON.stringify(r.json)}`, r.ok ? 'info' : 'error');
-    if (r.ok) markSaved(activeId);
+    try {
+      const expected = await versionForWrite(activeId);
+      if (!expected) return;
+      const r = await api.saveConfig(settings, currentDoc(), expected);
+      if (r.json?.code === 'revision_conflict') return reportConflict(activeId, r.json.error);
+      if (!r.ok) throw new Error(r.json?.error || `HTTP ${r.status}`);
+      versions.set(activeId, editVersions(r.json));
+      markSaved(activeId);
+      appendLog(`已保存服务器草稿 ${activeId}`);
+    } catch (error: any) {
+      appendLog(`保存失败 ${activeId} · ${error.message}`, 'error');
+    }
   };
 
   const openPublish = () => {
@@ -575,7 +611,7 @@ function Editor() {
         </div>
 
         <div className="spacer" />
-        <label className={'switch' + (overwrite ? ' on' : '')} onClick={() => setOverwrite(!overwrite)} title="已存在同 id 时先停止销毁再重建"><span className="track" />覆盖重建</label>
+        <label className={'switch' + (overwrite ? ' on' : '')} onClick={() => setOverwrite(!overwrite)} title="版本匹配且新图构建成功后替换同名管道"><span className="track" />覆盖重建</label>
         <button className="btn ghost icon" onClick={() => syncFromServer()} title="同步服务器（拉运行态并导入外部新建管道）">⟳</button>
         {authEnabled && <button className="btn ghost icon" onClick={() => setSettings({ ...settings, token: '' })} title="退出登录">⏻</button>}
       </div>

@@ -1,6 +1,6 @@
 import { forEachLimited, startPolling } from '../api/request';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ApiSettings, api, listPipelines, PipelineInfo, buildPipeline, startPipeline, stopPipeline } from '../api/client';
+import { ConfigConflict, ApiSettings, api, listPipelines, PipelineInfo, buildPipeline, startPipeline, stopPipeline } from '../api/client';
 import { useRuntimeStats } from '../hooks/useRuntimeStats';
 import { PipelineDoc, getPath, setPath, deletePath, Overrides, TemplateDef, detectOverrides } from '../types';
 import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
@@ -42,7 +42,7 @@ interface Inst {
   id: string;
   info: PipelineInfo;
   doc?: PipelineDoc;
-  baseDoc?: PipelineDoc;
+  revision?: string;
   template?: string;
   sourceUrl: string;
   rules: { type: string; params: Record<string, unknown> }[];
@@ -55,6 +55,7 @@ interface Inst {
 
 interface EditState {
   mode: 'edit' | 'new';
+  revision?: string;
   draft: PipelineDoc;        // 工作图（new=模板doc；edit=已载入管道doc）
   origId: string;            // 草稿来源的管道 ID
   ov: Overrides;             // 可改字段契约
@@ -227,8 +228,9 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
           const doc: PipelineDoc = { id: info.id, graph: c.json.graph };
           const template = typeof c.json.template_name === 'string' ? c.json.template_name : undefined;
           if (template) doc.template_name = template;
-          const fields = { template, doc, baseDoc: clone(doc), ...derive(doc), loading: false };
-          if (info.config_revision) sync.revisions.set(info.id, info.config_revision);
+          const revision = c.json.config_revision ?? info.config_revision;
+          const fields = { template, doc, revision, ...derive(doc), loading: false };
+          if (revision) sync.revisions.set(info.id, revision);
           setInsts(prev => prev.map(p => p.id === info.id ? { ...p, ...fields } : p));
         } else {
           sync.revisions.delete(info.id);
@@ -268,7 +270,8 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
       await action();
       return true;
     } catch (e: any) {
-      setOperationError(`${id} · ${e.message}`);
+      const hint = e instanceof ConfigConflict ? '。当前输入已保留，请核对后关闭并重新打开配置。' : '';
+      setOperationError(`${id} · ${e.message}${hint}`);
       return false;
     } finally {
       setB(id, '');
@@ -288,7 +291,7 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
     const doc = i.doc;
     if (!doc) return;
     return runOperation(i.id, 'build', async () => {
-      await buildPipeline(settings, doc, true);
+      await buildPipeline(settings, doc, true, { expected_revision: i.revision });
       if (start) await startPipeline(settings, i.id);
     });
   };
@@ -298,7 +301,7 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
     const doc = i.doc || { id: i.id, graph: { nodes: [], edges: [] } };
     const ov = detectOverrides(doc);
     const allRuleTypes = ov.alerts?.types || i.rules.map((r) => r.type);
-    setEdit({ mode: 'edit', draft: clone(doc), origId: i.id, ov, name: i.id, url: i.sourceUrl, push: i.push, rules: clone(i.rules), allRuleTypes });
+    setEdit({ mode: 'edit', revision: i.revision, draft: clone(doc), origId: i.id, ov, name: i.id, url: i.sourceUrl, push: i.push, rules: clone(i.rules), allRuleTypes });
   };
   const copyDevice = (i: Inst) => {
     if (!i.doc) return;
@@ -357,9 +360,11 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
     }
     const replace = edit.mode === 'edit';
     await runOperation(doc.id, 'build', async () => {
-      await buildPipeline(settings, doc, replace);
+      const revision = await buildPipeline(settings, doc, replace, {
+        expected_revision: replace ? edit.revision : '',
+      });
       // 构建成功后按已有实例重试。等待期间若用户切换或修改了表单，保留新内容。
-      const built: EditState = { ...edit, mode: 'edit', origId: doc.id, draft: doc };
+      const built: EditState = { ...edit, mode: 'edit', revision, origId: doc.id, draft: doc };
       setEdit((current) => current === edit ? built : current);
       await startPipeline(settings, doc.id);
       setEdit((current) => current === built ? null : current);

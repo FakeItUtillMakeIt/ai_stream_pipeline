@@ -26,7 +26,7 @@ flowchart LR
 
 ### 控制请求与 Agent
 
-Web 开发服务器（5173）将 `/api`、`/health` 和 `/agent` 转发给 C++ 服务（8080）。托管静态页面时，浏览器直接访问 8080。编排、启停和指标查询都可以直接使用 C++ API。启用助手时，C++ 只代理 `/agent/health`、`/agent/chat` 和 `/agent/confirm`。
+Web 开发服务器（5173）将 `/api`、`/health`、`/ready` 和 `/agent` 转发给 C++ 服务（8080）。托管静态页面时，浏览器直接访问 8080。编排、启停和指标查询都可以直接使用 C++ API。启用助手时，C++ 只代理 `/agent/health`、`/agent/chat` 和 `/agent/confirm`。
 
 ```mermaid
 sequenceDiagram

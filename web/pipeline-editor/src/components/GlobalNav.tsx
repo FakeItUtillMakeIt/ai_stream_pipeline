@@ -1,12 +1,13 @@
 import { startPolling } from '../api/request';
 import ResourceTrends from './ResourceTrends';
 import { useEffect, useState } from 'react';
-import { api, ApiSettings } from '../api/client';
+import { api, ApiSettings, recoveryNotice } from '../api/client';
 import { gpuMemoryText, processCpuText, useRuntimeStats } from '../hooks/useRuntimeStats';
 
 import type { NavView } from '../api/navigation';
 
 interface HealthState {
+  recovery?: string;
   api: boolean;
   hls: boolean;
   rtmp: boolean;
@@ -29,6 +30,7 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
       const checks = h?.ok ? (h.json?.checks || {}) : {};
       setHealth({
         api: !!h?.ok,
+        recovery: recoveryNotice(h?.json),
         hls: !!checks.mediamtx_hls,
         rtmp: !!checks.mediamtx_rtmp,
       });
@@ -58,6 +60,7 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
       <ResourceTrends settings={settings} summary={resources} />
       <div className="gnav-health">
         {pill('API', health.api, '后端 /health')}
+        {health.recovery && pill(health.recovery, false, '请检查启动日志和管道配置')}
         {pill('HLS', health.hls, 'mediamtx HLS 127.0.0.1:8888')}
         {pill('RTMP', health.rtmp, 'mediamtx RTMP 127.0.0.1:1935')}
         <span className="gnav-metric" title="后端进程 CPU 占用">进程 CPU {error ? '—' : processCpuText(system?.process_cpu_percent)}</span>

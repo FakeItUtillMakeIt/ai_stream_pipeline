@@ -158,8 +158,8 @@ if [[ -n "${DEPLOYMENT_NAME:-}" ]]; then
     : "${AI_STREAM_DATA_DIR:?}" "${CONTAINER_NAME:?}"
     command=(create --label "ai-stream.deployment=$DEPLOYMENT_NAME"
              --label "ai-stream.data=$AI_STREAM_DATA_DIR"
-             --health-interval 5s --health-timeout 4s --health-retries 3 --health-start-period 20s
-             --health-cmd 'python3 -c "import urllib.request as u,json,sys; r=u.build_opener(u.ProxyHandler({})).open(\"http://127.0.0.1:8080/health\",timeout=3); sys.exit(json.load(r).get(\"status\")!=\"healthy\")"')
+             --health-interval 5s --health-timeout 4s --health-retries 3 --health-start-period 90s
+             --health-cmd 'python3 -c "import urllib.request as u,json,sys; r=u.build_opener(u.ProxyHandler({})).open(\"http://127.0.0.1:8080/health\",timeout=3); d=json.load(r); sys.exit(d.get(\"status\")!=\"healthy\" or d.get(\"recovery\",{}).get(\"status\",\"ready\")!=\"ready\")"')
     for dir in api_state logs evidence alerts draw_snapshot; do
         mkdir -p "$AI_STREAM_DATA_DIR/$dir"
         MOUNT_ARGS+=(-v "$AI_STREAM_DATA_DIR/$dir:/opt/ai_stream/$dir")

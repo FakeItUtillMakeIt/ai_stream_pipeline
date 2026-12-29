@@ -41,7 +41,21 @@ def docker(args):
         assert "--health-cmd" in args and "AI_STREAM_API_TOKEN" in args
         probe = shlex.split(args[args.index("--health-cmd") + 1])
         assert probe[:2] == ["python3", "-c"]
-        compile(probe[2], "healthcheck", "exec")
+        from io import BytesIO
+        from unittest.mock import patch
+        check = compile(probe[2], "healthcheck", "exec")
+        for status in [None, "ready", "starting", "degraded"]:
+            data = {"status": "healthy"}
+            if status:
+                data["recovery"] = {"status": status}
+            with patch("urllib.request.build_opener") as opener:
+                opener.return_value.open.return_value = BytesIO(json.dumps(data).encode())
+                try:
+                    exec(check, {})
+                except SystemExit as e:
+                    assert bool(e.code) == (status in ("starting", "degraded"))
+                else:
+                    raise AssertionError("health probe must return an exit code")
         labels = dict(arg.split("=", 1) for arg in args if arg.startswith("ai-stream."))
         data = labels["ai-stream.data"]
         for d in ("api_state", "agent_state", "alerts", "logs", "draw_snapshot", "evidence"):

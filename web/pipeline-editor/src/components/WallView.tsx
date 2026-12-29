@@ -4,7 +4,7 @@ import { deviceState, publicAddress, states } from '../api/deviceHealth';
 import { startPolling } from '../api/request';
 import { useEffect, useMemo, useState } from 'react';
 import ResourceTrends from './ResourceTrends';
-import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
+import { ApiSettings, api, listPipelines, PipelineInfo, recoveryNotice } from '../api/client';
 import { useRuntimeStats, wallEncoderBadge, InferNodeStat, gpuMemoryText, utilizationText, validUtilization } from '../hooks/useRuntimeStats';
 import { LivePlayer, MediaImg } from './Media';
 import './wall.css';
@@ -261,6 +261,7 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
     document.querySelector('.wall-center')?.scrollIntoView({ block: 'nearest' });
   };
 
+  const recovery = recoveryNotice(health);
   const enterFullscreen = () => {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
   };
@@ -269,8 +270,8 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
     <div className={'wall' + (pure ? ' pure' : '')}>
       <header className="wall-top">
         <button className="wall-back" onClick={onBack}>← 实施台</button>
-        <div className={'wall-status ' + (health.status === 'healthy' ? 'ok' : 'bad')}>
-          <i />{health.status === 'healthy' ? '系统运行中' : '系统异常'}
+        <div className={'wall-status ' + (health.status === 'healthy' && !recovery ? 'ok' : 'bad')}>
+          <i />{health.status === 'healthy' ? recovery || '系统运行中' : '系统异常'}
         </div>
         <div className="wall-title">
           <span className="wall-title-line" />
