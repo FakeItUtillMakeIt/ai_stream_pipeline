@@ -1,3 +1,4 @@
+import { fetchText } from './request';
 import { PipelineDoc } from '../types';
 
 export interface ApiSettings {
@@ -11,20 +12,19 @@ function headers(s: ApiSettings): Record<string, string> {
   return h;
 }
 
-async function req(s: ApiSettings, method: string, path: string, body?: unknown) {
+async function req(s: ApiSettings, method: string, path: string, body?: unknown, timeoutMs = method === 'GET' ? 15000 : 90000) {
   const url = s.baseUrl + path;
-  const res = await fetch(url, {
+  const { res, text } = await fetchText(url, {
     method,
     headers: headers(s),
     body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const text = await res.text();
+  }, timeoutMs);
   let json: any = null;
   try { json = text ? JSON.parse(text) : null; } catch { /* 非 JSON */ }
   return { ok: res.ok, status: res.status, json, text };
 }
 
-export interface PipelineInfo { id: string; running: boolean; state: string; play_url: string; evidence_dirs: string[]; evidence_dir_kinds: string[]; last_error?: string; }
+export interface PipelineInfo { config_revision?: string; id: string; running: boolean; state: string; play_url: string; evidence_dirs: string[]; evidence_dir_kinds: string[]; last_error?: string; }
 
 // whoami 结果 → 界面角色。5xx/status 0 说明后端不可达（dev 代理在后端没启动时
 // 就返回 500），此时保留研发界面做离线编辑；只有真实的鉴权响应才判定未授权。
@@ -36,17 +36,28 @@ export function resolveWhoami(r: { ok: boolean; status: number; json: any }): {
   return { role, authEnabled: !!(r.ok && r.json?.auth_enabled) };
 }
 
+// 导航栏、实施台和预览页可能同时请求同一份指标。仅共享在途请求。
+const metricsRequests = new Map<string, ReturnType<typeof req>>();
+function getMetrics(s: ApiSettings) {
+  const key = JSON.stringify([s.baseUrl, s.token]);
+  const pending = metricsRequests.get(key);
+  if (pending) return pending;
+  const request = req(s, 'GET', '/api/v1/metrics').finally(() => metricsRequests.delete(key));
+  metricsRequests.set(key, request);
+  return request;
+}
+
 export const api = {
   build: (s: ApiSettings, doc: PipelineDoc, replace = false) => req(s, 'POST', '/api/v1/pipeline/build', { ...doc, replace }),
   start: (s: ApiSettings, id: string) => req(s, 'POST', '/api/v1/pipeline/start', { id }),
   stop: (s: ApiSettings, id: string) => req(s, 'POST', '/api/v1/pipeline/stop', { id }),
   del: (s: ApiSettings, id: string) => req(s, 'DELETE', '/api/v1/pipeline/delete', { id }),
   list: (s: ApiSettings) => req(s, 'GET', '/api/v1/pipeline/list'),
-  status: (s: ApiSettings, id: string) => req(s, 'POST', '/api/v1/pipeline/status', { id }),
+  status: (s: ApiSettings, id: string, timeoutMs = 15000) => req(s, 'POST', '/api/v1/pipeline/status', { id }, timeoutMs),
   saveConfig: (s: ApiSettings, doc: PipelineDoc) => req(s, 'POST', '/api/v1/pipeline/save-config', doc),
   getConfig: (s: ApiSettings, id: string, deployed = false) =>
     req(s, 'GET', '/api/v1/pipeline/get-config?id=' + encodeURIComponent(id) + (deployed ? '&deployed=1' : '')),
-  metrics: (s: ApiSettings) => req(s, 'GET', '/api/v1/metrics'),
+  metrics: getMetrics,
   health: (s: ApiSettings) => req(s, 'GET', '/health'),
   evidenceList: (s: ApiSettings, pipeline: string, params: {
     limit?: number; offset?: number; kind?: string; q?: string; from?: number; to?: number;
@@ -66,8 +77,8 @@ export const api = {
   templateDelete: (s: ApiSettings, name: string) => req(s, 'POST', '/api/v1/templates/delete', { name }),
   alerts: (s: ApiSettings, params: Record<string, string | number>) =>
     req(s, 'GET', '/api/v1/alerts?' + new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)]))),
-  alertsAck: (s: ApiSettings, uid: string, proc: string, note = '', by = '') =>
-    req(s, 'POST', '/api/v1/alerts/ack', { uid, proc, note, by }),
+  alertsAck: (s: ApiSettings, uid: string, proc: string, note = '', by = '', expected_proc?: string) =>
+    req(s, 'POST', '/api/v1/alerts/ack', { uid, proc, note, by, expected_proc }, 15000),
   alertsStats: (s: ApiSettings, pipeline = '') =>
     req(s, 'GET', '/api/v1/alerts/stats?pipeline=' + encodeURIComponent(pipeline)),
   alertsRecent: (s: ApiSettings) => req(s, 'GET', '/api/v1/alerts/recent'),
@@ -83,8 +94,7 @@ export const api = {
     const url = s.baseUrl + `/api/v1/models/upload?category=${encodeURIComponent(category)}&name=${encodeURIComponent(name)}`;
     const headers: Record<string, string> = { 'Content-Type': 'application/octet-stream' };
     if (s.token) headers['Authorization'] = 'Bearer ' + s.token;
-    const res = await fetch(url, { method: 'POST', headers, body });
-    const text = await res.text();
+    const { res, text } = await fetchText(url, { method: 'POST', headers, body }, 300000);
     let json: any = null;
     try { json = text ? JSON.parse(text) : null; } catch { /* 非 JSON */ }
     return { ok: res.ok, status: res.status, json, text };
@@ -103,6 +113,7 @@ export async function listPipelines(s: ApiSettings): Promise<PipelineInfo[]> {
     id: it.id,
     running: it.running === true || deriveState(it) === 'running',
     state: deriveState(it) || (it.running ? 'running' : 'stopped'),
+    config_revision: typeof it.config_revision === 'string' ? it.config_revision : undefined,
     play_url: it.play_url || '',
     evidence_dirs: Array.isArray(it.evidence_dirs) ? it.evidence_dirs : [],
     evidence_dir_kinds: Array.isArray(it.evidence_dir_kinds) ? it.evidence_dir_kinds : [],
@@ -126,7 +137,8 @@ export async function waitState(
 ): Promise<any> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const r = await api.status(s, id);
+    const r = await api.status(s, id, deadline - Date.now());
+    if (Date.now() >= deadline) break;
     if (!r.ok) throw new Error(r.json?.message || r.json?.error || `查询状态失败 (HTTP ${r.status})`);
     onTick?.(r.json);
     const st = deriveState(r.json);

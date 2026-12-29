@@ -108,3 +108,13 @@ assert.strictEqual(st2.pipelines.p3.aiFps, undefined);     // 无调度节点
 assert.strictEqual(st2.pipelines.p1.ai[0].targetFps, 0);   // 目标保留（0=自动）
 
 console.log('runtimeStats tests passed');
+
+const stream = mapMetrics({ pipelines: { p: [
+  { type: 'rtsp_source', stream_state: 'connected' },
+  { type: 'rtmp_sink', stream_state: 'reconnecting', fps: 0, reconnect_attempts: 3, dropped_packets: 100 },
+] } }).pipelines.p;
+assert.equal(stream.mediaFps, 0);
+assert.equal(stream.stream.label, '推流重连中');
+assert.equal(stream.stream.ok, false);
+assert.match(stream.stream.detail, /重连 3 次/);
+assert.match(stream.stream.detail, /累计丢包 100/);

@@ -225,7 +225,7 @@ export default function AgentPanel({
   };
 
   const pushMessage = (message: Omit<AgentMessage, 'id'>) => {
-    setMessages((prev) => [...prev, { ...message, id: nextId() }]);
+    setMessages((prev) => [...prev, { ...message, id: nextId() }].slice(-CHAT_MAX_MESSAGES));
   };
 
   // 抽屉关闭时组件保持挂载；localStorage 再兜底刷新/关闭浏览器后的恢复。
@@ -281,13 +281,13 @@ export default function AgentPanel({
 
   // 确认卡从 expires_at 起每秒倒计时；到点后本地进入 expired 终态。
   useEffect(() => {
-    if (!pending || confirmState?.status !== 'pending') return;
+    if (!pending || confirmState?.status !== 'pending' || actionBusy || confirmState.busy) return;
     const tick = () => {
       const current = Date.now();
       setNow(current);
       if (current >= pending.expires_at) {
         setConfirmState((state) =>
-          state && state.status === 'pending'
+          state && !state.busy && state.status === 'pending'
             ? confirmTransition(state, 'expire')
             : state,
         );
@@ -296,7 +296,7 @@ export default function AgentPanel({
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [pending, confirmState?.status]);
+  }, [pending, confirmState?.status, confirmState?.busy, actionBusy]);
 
   useEffect(() => {
     const body = bodyRef.current;

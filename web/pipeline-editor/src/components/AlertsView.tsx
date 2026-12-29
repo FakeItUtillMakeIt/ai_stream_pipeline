@@ -231,20 +231,26 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
     setAckBusy(true);
     setAckError('');
     const done = new Set<string>();
+    const expected = new Map(items.map(a => [a.uid, a.proc || 'new']));
+    let conflict = false;
     let reason = '';
     try {
       for (const uid of uids) {
-        const response = await api.alertsAck(settings, uid, status);
+        const previous = expected.get(uid);
+        if (!previous) { conflict = true; continue; }
+        const response = await api.alertsAck(settings, uid, status, '', '', previous);
         if (response.ok) done.add(uid);
+        else if (response.status === 409) conflict = true;
         else reason = response.json?.error || `HTTP ${response.status}`;
       }
     } catch {
       reason = '网络连接失败，请检查连接后重试';
     } finally {
+      if (conflict) reason = '告警状态已变化，已保留现有处理结果，请重新核对';
       if (done.size !== uids.length) setAckError(`${uids.length - done.size} 条告警未确认保存成功，${reason}`);
       setSelected(prev => Object.fromEntries(Object.entries(prev).filter(([uid]) => !done.has(uid))));
       setAckBusy(false);
-      if (done.size) currentRefresh.current();
+      if (done.size || conflict) currentRefresh.current();
     }
   };
   const doBulk = (status: string) => applyStatus(items.filter(a => selected[a.uid]).map(a => a.uid), status);

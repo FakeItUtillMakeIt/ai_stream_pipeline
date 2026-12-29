@@ -77,6 +77,31 @@ await assert.rejects(stopPipeline(settings, doc.id), /stop failed/);
 globalThis.fetch = asyncReply({ state: 'stopped' });
 await stopPipeline(settings, doc.id);
 
+// 单个 HTTP 请求或响应体挂起时，waitState 的总期限仍然有效。
+for (const bodyOnly of [true, false]) {
+  let signal;
+  globalThis.fetch = async (_, init) => {
+    signal = init.signal;
+    const never = new Promise(() => {});
+    return bodyOnly ? { ok: true, text: () => never } : never;
+  };
+  await assert.rejects(waitState(settings, doc.id, ['running'], 20), /超时/);
+  assert(signal.aborted);
+}
+
+let reads = 0;
+globalThis.fetch = async () => { reads++; return reply(200, {})(); };
+await Promise.all([api.metrics(settings), api.metrics({ ...settings }), api.metrics({ ...settings, token: 'other' })]);
+assert.equal(reads, 2);
+await api.metrics(settings);
+assert.equal(reads, 3);
+
+globalThis.fetch = async (url, init) => {
+  assert.equal(JSON.parse(init.body).expected_proc, 'new');
+  return reply(409, { error: 'alert state changed' })();
+};
+assert.equal((await api.alertsAck(settings, 'a', 'ack', '', '', 'new')).status, 409);
+
 // 清除 fetch stub，避免影响同进程后续测试
 delete globalThis.fetch;
 console.log('apiOffline tests passed');

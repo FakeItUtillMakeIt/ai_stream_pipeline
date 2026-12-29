@@ -1,3 +1,4 @@
+import { startPolling } from '../api/request';
 import { useEffect, useMemo, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
 import { useRuntimeStats, wallEncoderBadge, InferNodeStat, gpuMemoryText, utilizationText, validUtilization } from '../hooks/useRuntimeStats';
@@ -138,9 +139,8 @@ export default function WallView({ settings, onBack }: Props) {
         if (alive) setErr(e?.message || '数据加载失败');
       }
     };
-    load();
-    const timer = window.setInterval(load, 8000);
-    return () => { alive = false; window.clearInterval(timer); };
+    const stop = startPolling(load, 8000);
+    return () => { alive = false; stop(); };
   }, [settings.baseUrl, settings.token]);
 
   const daily: DayCount[] = Array.isArray(stats.daily) ? stats.daily : [];
@@ -392,7 +392,7 @@ export default function WallView({ settings, onBack }: Props) {
                 <div className="wall-cell-top">
                   <span className={'wall-dot ' + (p?.running ? 'ok' : 'off')} />
                   <b>{p?.id || `通道 ${i + 1}`}</b>
-                  <em>{p?.running ? 'LIVE' : 'OFF'}</em>
+                  <em>{p?.running ? (runtime.pipelines[p.id]?.stream?.ok === false ? '异常' : 'LIVE') : 'OFF'}</em>
                 </div>
                 {p && (() => {
                   const rt = runtime.pipelines[p.id];
@@ -404,6 +404,7 @@ export default function WallView({ settings, onBack }: Props) {
                   return (
                     <div className="wall-cell-bottom">
                       <div className="wall-cell-enc">
+                        {p.running && rt?.stream && <em className={rt.stream.ok ? 'ok' : 'warn'} title={rt.stream.detail}>{rt.stream.label}</em>}
                         <span>{p.state || (p.running ? 'running' : 'stopped')}</span>
                         {rt?.mediaFps !== undefined && encBadge === 'hw' && <em className="ok">硬编</em>}
                         {rt?.mediaFps !== undefined && encBadge === 'soft-fallback' && <em className="warn">软编·降级</em>}

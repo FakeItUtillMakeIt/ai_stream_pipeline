@@ -1,3 +1,5 @@
+import { startPolling } from '../api/request';
+import { streamHealth } from '../api/streamHealth';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { MediaImg, LivePlayer, StreamVideo } from './Media';
@@ -34,6 +36,7 @@ interface EvItem extends EvFile, EvidenceMeta {
 interface MetricRow {
   pipeline: string;
   node: string;
+  stream?: ReturnType<typeof streamHealth>;
   total: number;
   dropped: number;
   fps: number;
@@ -132,6 +135,7 @@ function normalizeMetrics(data: any): { rows: MetricRow[]; system: any } {
     const latency = n?.latency_ms || {};
     rows.push({
       pipeline: pipeline || n?.pipeline || n?.pipeline_id || '—',
+      stream: streamHealth([n]),
       node: n?.node_name || n?.node || n?.name || '—',
       total: numberValue(n?.total_packets),
       dropped: numberValue(n?.dropped_packets),
@@ -222,8 +226,10 @@ function latencyText(row: MetricRow): string {
 }
 
 function dropText(row: MetricRow): string {
-  if (row.total > 0) {
-    const rate = (row.dropped / row.total) * 100;
+  // total_packets 仅统计已处理的包，丢弃的包单独计数。
+  const attempts = row.total + row.dropped;
+  if (attempts > 0) {
+    const rate = (row.dropped / attempts) * 100;
     return `${row.dropped} (${rate.toFixed(1)}%)`;
   }
   return String(row.dropped);
@@ -292,25 +298,30 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
   const [pipeBusy, setPipeBusy] = useState(false);
   const [copyHint, setCopyHint] = useState('');
 
+  const listSeq = useRef(0);
   const refreshPipelines = useCallback(async (silent = false) => {
+    const seq = ++listSeq.current;
     if (!silent) setPipeLoading(true);
     try {
       const ps = await listPipelines(settings);
+      if (seq !== listSeq.current) return;
       setPipelines(ps);
       setPipeErr('');
       setPipeUpdated(Date.now());
       setSel((prev) => (prev && ps.some((p) => p.id === prev) ? prev : (ps[0]?.id || '')));
     } catch (e: any) {
-      if (!silent) setPipeErr('加载管道列表失败：' + (e?.message || e));
+      if (seq === listSeq.current) setPipeErr('加载管道列表失败：' + (e?.message || e));
     } finally {
-      if (!silent) setPipeLoading(false);
+      if (seq === listSeq.current) setPipeLoading(false);
     }
   }, [settings]);
 
-  useEffect(() => { refreshPipelines(); }, [refreshPipelines]);
   useEffect(() => {
-    const timer = window.setInterval(() => refreshPipelines(true), 5000);
-    return () => window.clearInterval(timer);
+    let silent = false;
+    return startPolling(async () => {
+      await refreshPipelines(silent);
+      silent = true;
+    }, 5000);
   }, [refreshPipelines]);
   useEffect(() => { if (initialId) setSel(initialId); }, [initialId]);
   useEffect(() => { if (initialTab) setTab(initialTab); }, [initialTab]);
@@ -475,18 +486,16 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
 
   useEffect(() => {
     if (tab !== 'evidence') return;
-    loadEvidence(false);
-    const timer = window.setInterval(() => {
-      if (filesRef.current.length <= 60) loadEvidence(false);
+    let first = true;
+    return startPolling(async () => {
+      if (first || filesRef.current.length <= 60) await loadEvidence(false);
+      first = false;
     }, 10000);
-    return () => window.clearInterval(timer);
   }, [tab, loadEvidence]);
 
   useEffect(() => {
     if (tab !== 'metrics') return;
-    loadMetrics();
-    const timer = window.setInterval(loadMetrics, 5000);
-    return () => window.clearInterval(timer);
+    return startPolling(loadMetrics, 5000);
   }, [tab, loadMetrics]);
 
   useEffect(() => {
@@ -514,9 +523,7 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
 
   useEffect(() => {
     if (tab !== 'status') return;
-    loadStatus();
-    const timer = window.setInterval(loadStatus, 5000);
-    return () => window.clearInterval(timer);
+    return startPolling(loadStatus, 5000);
   }, [tab, loadStatus]);
 
   useEffect(() => {
@@ -559,11 +566,10 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
       const r = await api.alerts(settings, { pipeline: sel, limit: 5, offset: 0 }).catch(() => null);
       if (alive && r?.ok) setPreviewAlerts(Array.isArray(r.json?.items) ? r.json.items : []);
     };
-    load();
-    const timer = window.setInterval(load, 10000);
+    const stop = startPolling(load, 10000);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [tab, sel, settings]);
 
@@ -1176,7 +1182,9 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                                       }
                                     }}
                                   >
-                                    <td className="pv-node-name">{row.node}</td>
+                                    <td className="pv-node-name">{row.node}
+                                      {row.stream && <small title={row.stream.detail} style={{ color: row.stream.ok ? 'var(--ok)' : 'var(--warn)' }}> · {row.stream.label}</small>}
+                                    </td>
                                     <td>{row.fps.toFixed(1)}</td>
                                     <td>{row.total}</td>
                                     <td className={row.dropped > 0 ? 'bad' : ''}>{dropText(row)}</td>

@@ -1,3 +1,4 @@
+import { streamHealth } from '../api/streamHealth';
 import { useEffect, useState } from 'react';
 import { ApiSettings, api } from '../api/client';
 
@@ -30,6 +31,7 @@ export interface InferNodeStat {
 export interface PipelineRuntime {
   /** rtmp_sink 节点 FPS；无 sink 节点（纯分析管线）时为 undefined */
   mediaFps?: number;
+  stream?: ReturnType<typeof streamHealth>;
   /** AI 实际推理 FPS：调度器各节点 actual_fps 之和（shouldRun 放行=实际
    *  执行；采样决策透传修复后无双重计数）；无调度节点 undefined */
   aiFps?: number;
@@ -136,6 +138,7 @@ export function mapMetrics(mt: any): RuntimeStats {
   for (const [id, list] of Object.entries(pipes)) {
     const ai = nodes.filter((n) => n.pipeline === id);
     out.pipelines[id] = {
+      stream: streamHealth(list),
       mediaFps: pickSinkFps(list as any[]),
       // AI 实际推理速率 = 调度器各节点 actual_fps 之和（shouldRun 放行即
       // 实际执行；采样决策透传修复后不再双重计数）。无调度节点 → undefined。
@@ -166,7 +169,7 @@ function fetchInto(key: string, settings: ApiSettings) {
       poll.subs.forEach((fn) => fn(stats));
     })
     .catch(() => {
-      poll.last = { ...poll.last, error: 'metrics 请求异常' };
+      poll.last = { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求异常' };
       poll.subs.forEach((fn) => fn(poll.last));
     })
     .finally(() => { poll.pending = false; });
