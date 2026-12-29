@@ -24,6 +24,7 @@ struct ReportConfig {
     long timeout_ms = 3000;
     long connect_timeout_ms = 1500;
     int retries = 1;
+    bool replay = true;                    // 临时失败时延迟补发，最多保留 24 小时
     std::string source = "ai_stream";      // payload 里标识来源
 
     // 报警图 base64 附带
@@ -47,6 +48,7 @@ public:
         c.timeout_ms = params.value("timeout_ms", c.timeout_ms);
         c.connect_timeout_ms = params.value("connect_timeout_ms", c.connect_timeout_ms);
         c.retries = params.value("retries", c.retries);
+        c.replay = params.value("replay", c.replay);
         c.source = params.value("source", c.source);
         c.attach_image = params.value("attach_image", c.attach_image);
         c.image_max_side = params.value("image_max_side", c.image_max_side);
@@ -54,6 +56,10 @@ public:
         if (params.contains("headers") && params["headers"].is_array())
             c.headers = params["headers"].get<std::vector<std::string>>();
 
+        if (c.enabled && (c.timeout_ms <= 0 || c.connect_timeout_ms <= 0 || c.retries < 0)) {
+            LOG_ERROR("[Report] Invalid timeouts or retries");
+            return false;
+        }
         if (c.enabled && c.url.empty()) {
             LOG_ERROR_FMT("[Report] 'url' is required when enabled");
             return false;

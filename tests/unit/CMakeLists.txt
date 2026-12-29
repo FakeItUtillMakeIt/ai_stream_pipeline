@@ -55,6 +55,10 @@ add_executable(test_nodes
     nodes/test_vlm_response.cpp
 )
 
+if(WITH_VLM)
+    target_sources(test_nodes PRIVATE nodes/test_report_outbox.cpp)
+endif()
+
 target_compile_definitions(test_nodes PRIVATE
     TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data"
 )

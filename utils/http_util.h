@@ -34,7 +34,7 @@ struct Response
 inline size_t writeCallback(void* ptr, size_t size, size_t nmemb, void* userdata)
 {
     const size_t bytes = size * nmemb;
-    static_cast<std::string*>(userdata)->append(static_cast<char*>(ptr), bytes);
+    if (userdata) static_cast<std::string*>(userdata)->append(static_cast<char*>(ptr), bytes);
     return bytes;
 }
 
@@ -42,7 +42,8 @@ inline size_t writeCallback(void* ptr, size_t size, size_t nmemb, void* userdata
 // connect_timeout_ms 控制建连，timeout_ms 控制整体。
 inline Response postJson(const std::string& url, const std::string& json_body,
                          const std::vector<std::string>& extra_headers,
-                         long timeout_ms, long connect_timeout_ms = 3000)
+                         long timeout_ms, long connect_timeout_ms = 3000,
+                         bool capture_body = true)
 {
     ensureGlobalInit();
     Response resp;
@@ -63,7 +64,7 @@ inline Response postJson(const std::string& url, const std::string& json_body,
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(json_body.size()));
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, capture_body ? &resp.body : nullptr);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, connect_timeout_ms);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);

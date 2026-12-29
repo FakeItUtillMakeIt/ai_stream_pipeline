@@ -72,6 +72,9 @@ flowchart TB
     Draw -->|编码包| Evidence["取证 · evidence_recorder"]
     Infer -->|告警事件| Evidence
     Evidence --> Gate["复核与上报<br/>vlm_gate → report"]
+    Gate --> History["本地告警历史与滚动统计"]
+    Gate --> Outbox["持久化待发队列"]
+    Outbox -->|独立线程发送与补发| Webhook["平台 Webhook"]
 
     classDef media fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
     classDef ai fill:#ecfdf5,stroke:#047857,color:#064e3b
@@ -213,7 +216,7 @@ flowchart TB
 | EvidenceRecorderNode | `evidence_recorder` | QueuedNode，复用编码包录制告警片段 |
 | RTMPSinkNode / MP4SaveNode | `rtmp_sink` / `mp4_save` | QueuedNode，RTMP 网络发送与重连在独立发布线程执行 |
 | VlmGateNode | `vlm_gate` | QueuedNode（读 evidence 标注快照→base64→OpenAI 兼容 VLM 判真伪，仅判真放行；去重冷却 + 审计 JSONL；见 `docs/vlm_alert_gate.md`） |
-| ReportSinkNode | `report` | QueuedNode（终端：把收到的告警连同 base64 报警图 POST webhook；上游是 evidence 或 vlm_gate 由接线决定） |
+| ReportSinkNode | `report` | QueuedNode 负责本地记录与入队，ReportOutbox 负责异步发送与[故障补发](./vlm_alert_gate.md#投递与补发) |
 
 > 源节点（`rtsp_source` / `file_source`）是生产者、自持读流线程，不使用 QueuedNode。
 > 原生 RKNN 检测节点已并入 `detection_infer`（经 HAL `IDetectionInferenceEngine` 选择 RKNN 后端）。

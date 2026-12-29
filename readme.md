@@ -130,6 +130,7 @@ curl -fsS http://127.0.0.1:8080/agent/health | python3 -m json.tool
 
 ## 生产运维
 
+- `/health` 中的 `alert_storage.ok` 表示本地告警存储状态。异常时检查磁盘、状态目录权限和日志。详见[告警历史](./docs/api_reference.md#告警历史记录--检索--确认)和 [Webhook 投递与补发](./docs/vlm_alert_gate.md#投递与补发)。
 - `/health` 检查 API 存活，`/ready` 检查历史管道的启动恢复结果。`starting` 表示仍在恢复，`degraded` 时检查服务器日志中的 `[Recover]` 记录。部署验证以 `ready` 为准。
 - 多人编辑时，版本冲突会保留本地修改并阻止本次写入。外部调用方请按[版本冲突说明](./docs/api_reference.md#多人编辑与版本冲突)传入版本字段。
 - 在 Web 顶栏或大屏点击 **资源趋势**，可查看最近 5、15 或 60 分钟的 CPU、GPU、内存、显存和根分区使用率。服务端独立采样，刷新页面后仍能查看。服务重启后重新积累。预警阈值和 Prometheus 指标见 [API 文档](./docs/api_reference.md#资源历史与预警)。

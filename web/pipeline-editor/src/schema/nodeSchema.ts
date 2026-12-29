@@ -321,6 +321,8 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       image_field: { type: 'string', label: '图片字段名', default: 'snapshot_base64' },
       image_max_side: { type: 'int', label: '图片下采样(0=原样)', default: 0 },
       timeout_ms: { type: 'int', label: '超时(ms)', default: 3000 },
+      retries: { type: 'int', label: '快速重试次数', default: 1, min: 0, hint: '0 表示只发送一次，同时关闭延迟补发。' },
+      replay: { type: 'bool', label: '失败后延迟补发', default: true, hint: '网络异常、HTTP 408、429 或 5xx 时自动补发，最长保留 24 小时。' },
       source: { type: 'string', label: '来源标识', default: 'ai_stream' },
     },
   },
