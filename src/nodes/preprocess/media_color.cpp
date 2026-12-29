@@ -9,6 +9,7 @@
 
 #ifdef WITH_CUDA
 #include <cuda_runtime.h>
+#include "common/cuda_stream_guard.h"
 #include "ai_stream/hal/gpu_buffer_pool.h"
 #endif
 
@@ -148,6 +149,9 @@ bool MediaColorNode::convertGpuNv12ToBgr(
         return false;
     }
 
+    if (frame->d_pitch < w || frame->d_pitch_uv < w || w % 2 || h % 2) return false;
+    std::shared_ptr<cv::Mat> cpu_bgr;
+    CudaStreamGuard pending(stream);
     if (!accelerator->cvtColorNv12ToBgr(
             frame->d_ptr, frame->d_pitch,
             frame->d_data_uv, frame->d_pitch_uv,
@@ -156,7 +160,15 @@ bool MediaColorNode::convertGpuNv12ToBgr(
         LOG_ERROR("[MediaColor] GPU NV12->BGR failed");
         return false;
     }
-    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+    if (ensure_cpu_bgr_) {
+        cpu_bgr = std::make_shared<cv::Mat>(h, w, CV_8UC3);
+        if (cudaMemcpy2DAsync(cpu_bgr->data, cpu_bgr->step, bgr_buf.get(), bgr_pitch,
+                              bgr_pitch, h, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+            LOG_WARN("[MediaColor] D2H BGR copy failed; media path keeps GPU BGR");
+            cpu_bgr.reset();
+        }
+    }
+    if (pending.finish() != cudaSuccess) {
         LOG_ERROR("[MediaColor] NV12->BGR stream sync failed");
         return false;
     }
@@ -168,20 +180,9 @@ bool MediaColorNode::convertGpuNv12ToBgr(
     out->d_bgr_height = h;
     out->d_bgr_owner = bgr_buf;
 
-    if (ensure_cpu_bgr_) {
-        // 可选：仅在下游必须 CPU BGR（如 CPU OSD/快照）时下载一次。
-        auto cpu_bgr = std::make_shared<cv::Mat>(h, w, CV_8UC3);
-        bool ok = cudaMemcpy2DAsync(cpu_bgr->data, cpu_bgr->step,
-                                    bgr_buf.get(), bgr_pitch,
-                                    bgr_pitch, h, cudaMemcpyDeviceToHost,
-                                    stream) == cudaSuccess &&
-                  cudaStreamSynchronize(stream) == cudaSuccess;
-        if (ok) {
-            out->mat = cpu_bgr;
-            out->source_mat = cpu_bgr;
-        } else {
-            LOG_WARN("[MediaColor] D2H BGR copy failed; media path keeps GPU BGR");
-        }
+    if (cpu_bgr) {
+        out->mat = cpu_bgr;
+        out->source_mat = cpu_bgr;
     }
     return true;
 #else

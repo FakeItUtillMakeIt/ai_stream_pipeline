@@ -10,6 +10,7 @@
 
 #ifdef WITH_CUDA
 #include <cuda_runtime.h>
+#include "common/cuda_stream_guard.h"
 #include "ai_stream/hal/gpu_buffer_pool.h"
 #endif
 
@@ -380,78 +381,59 @@ bool ResizeNormalizeNode::processGpuFrame(const std::shared_ptr<core::VideoFrame
     const uint8_t* src_ptr = nullptr;
     size_t src_pitch = 0;
 
-    // CPU 解码帧先上传到池化的设备 BGR 缓冲区；该缓冲区所有权随 packet
-    // 传递（d_bgr_owner），供下游 GPU 节点（如 pose 的 inferFromDeviceImage、
-    // GPU OSD）零拷贝使用。is_gpu 输入（如 NVDEC）暂无设备端 BGR，保持透传。
-    hal::GpuBufferPool::Buffer bgr_buf;
-    hal::GpuBufferPool::Buffer nv12_dev;  // CPU NV12 上传缓冲（保持到 stream 同步）
+    hal::GpuBufferPool::Buffer bgr_buf, nv12_dev, out_buf;
+    CudaStreamGuard pending(stream);
     bool bgr_uploaded = false;
+    const bool gpu_bgr = frame->d_bgr_ptr && frame->d_bgr_width > 0 && frame->d_bgr_height > 0;
+    const bool gpu_nv12 = frame->is_gpu && frame->d_ptr && frame->d_data_uv;
+    const bool cpu_nv12 = frame->is_nv12 && frame->nv12 && !frame->nv12->empty();
 
-    if (frame->is_nv12 && frame->nv12 && !frame->nv12->empty() &&
-        frame->nv12_width > 0 && frame->nv12_height > 0) {
-        // CPU NV12（GStreamer 解码输出）：只上传 NV12（1.5B/px），
-        // 在 GPU 内做 NV12→BGR，避免 CPU videoconvert 和整帧 BGR 上传。
-        src_width = frame->nv12_width;
-        src_height = frame->nv12_height;
-        const size_t y_bytes = static_cast<size_t>(src_width) * src_height;
-        const size_t uv_bytes = y_bytes / 2;
-        nv12_dev = hal::GpuBufferPool::instance().acquire(y_bytes + uv_bytes);
-        if (!nv12_dev) return false;
-        if (cudaMemcpyAsync(nv12_dev.get(), frame->nv12->data(),
-                            y_bytes + uv_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-            LOG_ERROR("[ResizeNormalize] NV12 H2D failed");
-            return false;
+    if (gpu_bgr) {
+        // media_color 会同时保留原始 NV12，优先复用已转换的 BGR。
+        src_width = frame->d_bgr_width;
+        src_height = frame->d_bgr_height;
+        src_ptr = static_cast<const uint8_t*>(frame->d_bgr_ptr);
+        src_pitch = frame->d_bgr_pitch > 0 ? frame->d_bgr_pitch : static_cast<size_t>(src_width) * kChannels;
+        if (src_pitch < static_cast<size_t>(src_width) * kChannels) return false;
+    } else if (gpu_nv12 || cpu_nv12) {
+        src_width = gpu_nv12 ? frame->d_width : frame->nv12_width;
+        src_height = gpu_nv12 ? frame->d_height : frame->nv12_height;
+        if (src_width <= 0 || src_height <= 0 || src_width % 2 || src_height % 2) return false;
+
+        const void* y = frame->d_ptr;
+        const void* uv = frame->d_data_uv;
+        int y_pitch = frame->d_pitch;
+        int uv_pitch = frame->d_pitch_uv;
+        if (!gpu_nv12) {
+            const size_t y_bytes = static_cast<size_t>(src_width) * src_height;
+            const size_t bytes = y_bytes + y_bytes / 2;
+            if (frame->nv12->size() < bytes) return false;
+            nv12_dev = hal::GpuBufferPool::instance().acquire(bytes);
+            if (!nv12_dev || cudaMemcpyAsync(nv12_dev.get(), frame->nv12->data(), bytes,
+                                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                LOG_ERROR("[ResizeNormalize] NV12 H2D failed");
+                return false;
+            }
+            y = nv12_dev.get();
+            uv = static_cast<uint8_t*>(nv12_dev.get()) + y_bytes;
+            y_pitch = uv_pitch = src_width;
         }
-        const size_t bgr_pitch = static_cast<size_t>(src_width) * kChannels;
-        bgr_buf = hal::GpuBufferPool::instance().acquire(
-            static_cast<size_t>(src_height) * bgr_pitch);
-        if (!bgr_buf) return false;
-        if (!accelerator->cvtColorNv12ToBgr(
-                nv12_dev.get(), src_width,
-                static_cast<uint8_t*>(nv12_dev.get()) + y_bytes, src_width,
-                src_width, src_height,
-                static_cast<uint8_t*>(bgr_buf.get()), static_cast<int>(bgr_pitch), stream)) {
-            LOG_ERROR("[ResizeNormalize] GPU NV12->BGR failed (CPU NV12)");
+        if (y_pitch < src_width || uv_pitch < src_width) return false;
+        src_pitch = static_cast<size_t>(src_width) * kChannels;
+        bgr_buf = hal::GpuBufferPool::instance().acquire(src_height * src_pitch);
+        if (!bgr_buf || !accelerator->cvtColorNv12ToBgr(
+                y, y_pitch, uv, uv_pitch, src_width, src_height,
+                static_cast<uint8_t*>(bgr_buf.get()), static_cast<int>(src_pitch), stream)) {
+            LOG_ERROR("[ResizeNormalize] GPU NV12->BGR failed");
             return false;
         }
         src_ptr = static_cast<const uint8_t*>(bgr_buf.get());
-        src_pitch = bgr_pitch;
         bgr_uploaded = true;
     } else if (frame->is_gpu && frame->d_ptr) {
         src_width = frame->d_width;
         src_height = frame->d_height;
-        if (frame->d_bgr_ptr && frame->d_bgr_width > 0 && frame->d_bgr_height > 0) {
-            // media_color 已在 GPU 内做过一次 NV12→BGR：直接复用设备端
-            // BGR 作为缩放源，全链路只转换一次，不再重复 cvtColor。
-            src_width = frame->d_bgr_width;
-            src_height = frame->d_bgr_height;
-            src_ptr = static_cast<const uint8_t*>(frame->d_bgr_ptr);
-            src_pitch = frame->d_bgr_pitch > 0
-                ? static_cast<size_t>(frame->d_bgr_pitch)
-                : static_cast<size_t>(src_width) * kChannels;
-        } else if (frame->d_data_uv && frame->d_pitch_uv > 0) {
-            // 硬件解码 NV12 帧：显存内 NV12→BGR（NPP kernel），免 H2D 整帧
-            // 上传；转换结果同时作为下游 GPU OSD 的 d_bgr_ptr。
-            const size_t bgr_pitch = static_cast<size_t>(src_width) * kChannels;
-            bgr_buf = hal::GpuBufferPool::instance().acquire(
-                static_cast<size_t>(src_height) * bgr_pitch);
-            if (!bgr_buf) return false;
-            if (!accelerator->cvtColorNv12ToBgr(
-                    frame->d_ptr, frame->d_pitch,
-                    frame->d_data_uv, frame->d_pitch_uv,
-                    src_width, src_height,
-                    static_cast<uint8_t*>(bgr_buf.get()),
-                    static_cast<int>(bgr_pitch), stream)) {
-                LOG_ERROR("[ResizeNormalize] GPU NV12->BGR failed");
-                return false;
-            }
-            src_ptr = static_cast<const uint8_t*>(bgr_buf.get());
-            src_pitch = bgr_pitch;
-            bgr_uploaded = true;
-        } else {
-            src_ptr = static_cast<const uint8_t*>(frame->d_ptr);
-            src_pitch = frame->d_pitch > 0 ? static_cast<size_t>(frame->d_pitch) : static_cast<size_t>(src_width) * kChannels;
-        }
+        src_ptr = static_cast<const uint8_t*>(frame->d_ptr);
+        src_pitch = frame->d_pitch > 0 ? frame->d_pitch : static_cast<size_t>(src_width) * kChannels;
     } else if (frame->mat && !frame->mat->empty()) {
         src_width = frame->mat->cols;
         src_height = frame->mat->rows;
@@ -488,7 +470,7 @@ bool ResizeNormalizeNode::processGpuFrame(const std::shared_ptr<core::VideoFrame
 
     // 输出 NCHW 缓冲区同样按帧从池中分配，随 packet 持有。
     size_t out_bytes = static_cast<size_t>(dst_width) * static_cast<size_t>(dst_height) * kChannels * sizeof(float);
-    auto out_buf = hal::GpuBufferPool::instance().acquire(out_bytes);
+    out_buf = hal::GpuBufferPool::instance().acquire(out_bytes);
     if (!out_buf) {
         return false;
     }
@@ -516,7 +498,7 @@ bool ResizeNormalizeNode::processGpuFrame(const std::shared_ptr<core::VideoFrame
         return false;
     }
 
-    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+    if (pending.finish() != cudaSuccess) {
         LOG_ERROR("[ResizeNormalize] CUDA stream synchronization failed");
         return false;
     }
