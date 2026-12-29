@@ -2,6 +2,7 @@
 #include "shared_batch_worker.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -63,7 +64,7 @@ SharedBatchWorker::SharedBatchWorker(std::string label, int max_batch,
 void SharedBatchWorker::addClient() {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     if (active_clients_.fetch_add(1) == 0) {
-        recent_frames_ = recent_infer_ms_ = 0.0;
+        recent_frames_ = recent_infer_ms_ = recent_batches_ = 0.0;
         active_since_ = std::chrono::steady_clock::now();
         active_start_frames_ = frames_;
     }
@@ -73,7 +74,7 @@ void SharedBatchWorker::removeClient() {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     if (active_clients_.load() == 0) return;
     if (active_clients_.fetch_sub(1) == 1) {
-        recent_frames_ = recent_infer_ms_ = 0.0;
+        recent_frames_ = recent_infer_ms_ = recent_batches_ = 0.0;
         active_since_ = {};
         active_start_frames_ = 0;
     }
@@ -81,10 +82,22 @@ void SharedBatchWorker::removeClient() {
 
 int SharedBatchWorker::effectiveWaitMs() const {
     const int clients = active_clients_.load();
+    // 每个检测节点同步提交，单路时不会有第二个请求可以合并。
+    if (clients == 1 || max_batch_ == 1 || wait_ms_ == 0) return 0;
     int dynamic_wait = 30;
     if (clients <= 2) dynamic_wait = 5;
     else if (clients <= 4) dynamic_wait = 20;
     else if (clients <= 8) dynamic_wait = 25;
+    // 连续未满批时，凑批最多花约两批的推理时间。保留 5ms 的到达抖动余量，
+    // 满载时仍可用完整窗口。衰减权重达到 3 至少需要 4 个成功批次。
+    if (clients > 2) {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        const int target = std::min(max_batch_, clients);
+        if (recent_batches_ >= 3 && recent_frames_ < 0.9 * target * recent_batches_) {
+            const int budget = static_cast<int>(std::ceil(2 * recent_infer_ms_ / recent_batches_));
+            dynamic_wait = std::clamp(budget, 5, dynamic_wait);
+        }
+    }
     return std::min(wait_ms_, dynamic_wait);
 }
 
@@ -265,8 +278,7 @@ void SharedBatchWorker::run() {
         queue_.pop_front();
         size_t batch_frames = batch.front()->frames.size();
 
-        const auto deadline = std::min(batch.front()->enqueued_at + kSubmitTimeout,
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms));
+        const auto deadline = batch.front()->enqueued_at + std::chrono::milliseconds(wait_ms);
         while (batch_frames < max_batch) {
             const bool ready = cv_.wait_until(lock, deadline, [this] {
                 return !running_ || !queue_.empty();
@@ -356,6 +368,7 @@ void SharedBatchWorker::dispatchBatch(
             constexpr double decay = 0.9;
             recent_frames_ = recent_frames_ * decay + frame_count;
             recent_infer_ms_ = recent_infer_ms_ * decay + infer_ms;
+            recent_batches_ = recent_batches_ * decay + 1.0;
         }
     }
 

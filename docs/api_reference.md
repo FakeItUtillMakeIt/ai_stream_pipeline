@@ -356,6 +356,14 @@ decode → ai_sampler → resize_normalize → detection_infer
 为每批平均帧数，`avg_wait_ms` 为请求平均排队等待（按请求统计），`avg_infer_ms`
 为每批平均推理耗时，`queue_depth` 为当前排队请求数。
 
+`wait_ms` 是配置上限，`effective_wait_ms` 是当前凑批窗口。从首个请求入队开始计时，
+前一批推理占用的时间也计入窗口。若前一批推理时间已经超过窗口，线程处理完前一批后
+直接合并队列中已有的请求。此时 `avg_wait_ms` 可能高于窗口。
+
+单路无需等待。三路及以上时，至少积累四个成功批次后，如果近期平均批量低于
+`effective_max_batch` 的 90%，线程会把窗口缩短到约两次平均推理的耗时。
+动态调整保留 5 ms 的余量，用户配置的更短上限仍然生效。负载回升后可恢复完整窗口。
+
 合批 worker 提供三种速率，单位均为帧/秒。
 
 | 指标 | 含义 |
@@ -464,8 +472,8 @@ video_target = min_fps
 | `AI_STREAM_MIN_FREE_GPU_MB` | `0` | 启动新管道要求的最小 GPU 空闲显存；`0` 默认关闭，GPU 部署建议设为 `512` |
 | `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，覆盖 detection_infer）；会串行推理并关闭 CUDA Graph。relation 模型不依赖该开关，始终按模型配置进程内共享 |
 | `AI_STREAM_BATCH_INFERENCE` | `0` | 设为 `1` 时所有检测节点默认开启跨路合批推理；节点 `detector_config.batch_inference` 配置优先 |
-| `AI_STREAM_BATCH_MAX` | `8` | 合批最大帧数，限制在 `1..32`；节点默认 `max_batch=8` |
-| `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批等待的上限；实际值按活跃路数动态收敛（≤2 路 5ms、3~4 路 20ms、5~8 路 25ms），限制在 `0..200` |
+| `AI_STREAM_BATCH_MAX` | `8` | 合批最大帧数，限制在 `1..32`。TensorRT 还受当前优化配置（profile）的批量上限约束。 |
+| `AI_STREAM_BATCH_WAIT_MS` | `25` | 凑批等待上限（毫秒），限制在 `0..200`。单路直接派发，2 路最多等 5 ms，3～4 路 20 ms，5～8 路 25 ms，更多路 30 ms。 |
 | `AI_STREAM_BATCH_WARMUP_MS` | `10000` | 同一 worker 超过 4 路时，预热期内每路最多 2 FPS，之后按容量和节点配置分配。设为 `0` 可关闭预热 |
 | `AI_STREAM_GPU_LOAD_PATH` | 空 | 覆盖 Jetson GPU 负载 sysfs 路径 |
 
@@ -474,7 +482,7 @@ video_target = min_fps
 表示单路低负载不限制、多路/高负载时按 15 FPS 自动上限。`detector_config.share_model`
 可对单个节点开启共享模型池。`detector_config.batch_inference`（默认 `false`）
 开启跨路合批：同模型多路共享一个引擎并按 batch 推理，默认最大 batch 为 `8`、
-凑批等待 `25ms`，可通过上述环境变量覆盖。
+凑批等待上限为 `25ms`，可通过上述环境变量覆盖。
 
 `detector_config.class_thresholds` 可按类别覆盖全局 `conf_threshold`，如
 `{"person":0.4,"helmet":0.6}`。共享合批时，每组不同的阈值配置会分别创建
