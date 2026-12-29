@@ -670,3 +670,23 @@ async def test_diagnostics_use_only_requested_pipeline_and_valid_samples() -> No
         {"node": "det", "actual_fps": 3, "target_fps": 10, "infer_count": 100}
     ]
     assert len(result.data["diagnostics"]) == 4
+
+
+async def test_inference_headroom_is_not_a_shortfall_when_source_is_slower() -> None:
+    result = await tool("get_pipeline_detail").handler(
+        {"pipeline_id": "p1"},
+        make_ctx(route_handler({
+            STATUS_PATH: {"id": "p1", "running": True},
+            CONFIG_PATH: detail_config(),
+            METRICS_PATH: {
+                "pipelines": {"p1": []},
+                "inference": {"nodes": [
+                    {"node": "det", "pipeline": "p1", "actual_fps": 25, "target_fps": 95,
+                     "admitted_fps": 25, "skip_fps": 0, "infer_count": 100,
+                     "ingress_samples": 100, "ingress_p95_ms": 19.4},
+                ]},
+            },
+        }), role="impl"),
+    )
+    assert result.data["inference"][0]["ingress_p95_ms"] == 19.4
+    assert not any("80%" in hint for hint in result.data.get("diagnostics", []))

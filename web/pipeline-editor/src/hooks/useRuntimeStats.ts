@@ -27,7 +27,17 @@ export interface InferNodeStat {
   role: string;
   targetFps: number;
   actualFps: number;
+  admittedFps?: number;
+  failedCount?: number;
+  ingressP95?: number;
   skipFps: number;
+}
+
+/** 可达目标同时受输入量与调度预算限制。旧服务只提供预算。 */
+export function attainableFps(node: InferNodeStat): number {
+  if (node.admittedFps == null) return node.targetFps;
+  const input = node.admittedFps + node.skipFps;
+  return Math.min(node.targetFps || input, input);
 }
 
 export interface PipelineRuntime {
@@ -39,8 +49,7 @@ export interface PipelineRuntime {
   retries?: number;
   loss?: number;
   latency?: number;
-  /** AI 实际推理 FPS：调度器各节点 actual_fps 之和（shouldRun 放行=实际
-   *  执行；采样决策透传修复后无双重计数）；无调度节点 undefined */
+  /** 各调度节点成功完成的推理帧率之和。 */
   aiFps?: number;
   /** 该管线全部受调度节点（检测/姿态/行为…）的调度状态 */
   ai: InferNodeStat[];
@@ -138,6 +147,9 @@ export function mapMetrics(mt: any): RuntimeStats {
     role: String(n.role ?? 'stream'),
     targetFps: num(n.target_fps),
     actualFps: num(n.actual_fps),
+    admittedFps: validMetric(n.admitted_fps) ? n.admitted_fps : undefined,
+    failedCount: validMetric(n.failed_count) ? n.failed_count : undefined,
+    ingressP95: n.ingress_samples > 0 && validMetric(n.ingress_p95_ms) ? n.ingress_p95_ms : undefined,
     skipFps: num(n.skip_fps),
   }));
   out.inferNodes = nodes;
@@ -162,8 +174,6 @@ export function mapMetrics(mt: any): RuntimeStats {
       sourceOnline: Array.isArray(list)
         ? streamHealth(list.filter(n => n?.type === 'rtsp_source'))?.ok : undefined,
       mediaFps: pickSinkFps(list as any[]),
-      // AI 实际推理速率 = 调度器各节点 actual_fps 之和（shouldRun 放行即
-      // 实际执行；采样决策透传修复后不再双重计数）。无调度节点 → undefined。
       aiFps: ai.length ? ai.reduce((s, n) => s + n.actualFps, 0) : undefined,
       ai,
       encoder: deriveEncoderBadge(id, true, out.encoder),

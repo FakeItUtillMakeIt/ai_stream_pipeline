@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiSettings, api, PipelineInfo } from '../api/client';
 import { StateBlock, fmtTime } from './DetailShared';
 import { streamHealth } from '../api/streamHealth';
-import { gpuMemoryText, processCpuText, utilizationText, validMetric, validUtilization } from '../hooks/useRuntimeStats';
+import { type InferNodeStat, mapMetrics, gpuMemoryText, processCpuText, utilizationText, validMetric, validUtilization } from '../hooks/useRuntimeStats';
 interface MetricRow {
   pipeline: string;
   node: string;
@@ -171,7 +171,8 @@ export default function PipelineMetrics({ settings, cur }: { settings: ApiSettin
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const now = Date.now();
       const list = r.json?.pipelines?.[sel];
-      const scoped = { system: r.json?.system, pipelines: Array.isArray(list) ? { [sel]: list } : {} };
+      const ai = mapMetrics(r.json).inferNodes.filter(n => n.pipeline === sel);
+      const scoped = { ai, system: r.json?.system, pipelines: Array.isArray(list) ? { [sel]: list } : {} };
       setMetrics(scoped);
       setMetricsUpdated(now);
       setMetricHistory((prev) => [...prev, buildMetricSample(scoped, now)].slice(-720));
@@ -277,6 +278,17 @@ export default function PipelineMetrics({ settings, cur }: { settings: ApiSettin
               <Kpi label="内存占用" value={system.memory_mb != null ? mbText(system.memory_mb) : '—'} sub="system.memory_mb · 进程 RSS" />
             </div>
 
+            {metrics?.ai?.map((n: InferNodeStat) => (
+              <section key={n.node} className="pv-inference">
+                <h3>推理性能 · {n.node}</h3>
+                <div className="pv-kpis">
+                  <Kpi label="调度预算" value={n.targetFps > 0 ? n.targetFps.toFixed(1) + ' FPS' : '不限速'} sub="实际速率受输入帧率限制" />
+                  <Kpi label="已完成" value={n.actualFps.toFixed(1) + ' FPS'} sub={n.admittedFps == null ? '调度节点' : `放行 ${n.admittedFps.toFixed(1)} FPS`} />
+                  <Kpi label="入流至检测 P95" value={n.ingressP95 != null ? n.ingressP95.toFixed(1) + ' ms' : '—'} sub="最近最多 128 帧，含排队" />
+                  <Kpi label="推理失败" value={String(n.failedCount ?? '—')} sub={`调度跳过 ${n.skipFps.toFixed(1)} FPS`} tone={n.failedCount ? 'warn' : undefined} />
+                </div>
+              </section>
+            ))}
             <div className="pv-trend-head">
               <div>
                 <h3>趋势</h3>

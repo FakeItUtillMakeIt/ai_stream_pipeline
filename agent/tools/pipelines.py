@@ -285,13 +285,20 @@ def _diagnose_pipeline(item: dict, metrics: dict | None) -> None:
         if not isinstance(node, dict) or node.get("pipeline") != item["id"]:
             continue
         row = {"node": redact_text(node["node"])[:128] if isinstance(node.get("node"), str) else ""}
-        for key in ("target_fps", "actual_fps", "skip_fps", "latency_ms", "infer_count"):
+        for key in ("target_fps", "actual_fps", "admitted_fps", "skip_fps", "latency_ms",
+                    "infer_count", "completed_count", "failed_count", "ingress_samples", "ingress_p95_ms"):
             v = node.get(key)
             if type(v) in (int, float) and 0 <= v < 1e18:
                 row[key] = round(v, 2)
+        if not row.get("ingress_samples"):
+            row.pop("ingress_p95_ms", None)
+        target = row.get("target_fps", 0)
+        if "admitted_fps" in row and "skip_fps" in row:
+            available = row["admitted_fps"] + row["skip_fps"]
+            target = min(target or available, available)
         if (item.get("running") and row.get("infer_count", 0) >= 10 and "actual_fps" in row
-                and row["actual_fps"] < 0.8 * row.get("target_fps", 0)):
-            checks.append("推理帧率低于目标的 80%，请结合输入帧率、采样设置、推理耗时和资源预警检查。")
+                and row["actual_fps"] < 0.8 * target):
+            checks.append("推理帧率低于可用输入与调度预算较小值的 80%，请结合采样设置、推理耗时和资源预警检查。")
         perf.append(row)
         if len(perf) >= 32:
             break

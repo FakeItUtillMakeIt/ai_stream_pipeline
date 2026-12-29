@@ -5,7 +5,7 @@ import { startPolling } from '../api/request';
 import { useEffect, useMemo, useState } from 'react';
 import ResourceTrends from './ResourceTrends';
 import { ApiSettings, api, listPipelines, PipelineInfo, recoveryNotice } from '../api/client';
-import { useRuntimeStats, wallEncoderBadge, InferNodeStat, gpuMemoryText, utilizationText, validUtilization } from '../hooks/useRuntimeStats';
+import { attainableFps, useRuntimeStats, wallEncoderBadge, gpuMemoryText, utilizationText, validUtilization } from '../hooks/useRuntimeStats';
 import { LivePlayer, MediaImg } from './Media';
 import './wall.css';
 
@@ -204,17 +204,6 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
   const inferNodes = runtime.inferNodes;
   const batchWorkers = runtime.batchWorkers;
   const encoder = runtime.encoder;
-  const inferByPipeline = useMemo(() => {
-    const map: Record<string, InferNodeStat> = {};
-    for (const n of inferNodes) {
-      if (!n.pipeline) continue;
-      if (!map[n.pipeline] || n.targetFps > map[n.pipeline].targetFps) {
-        map[n.pipeline] = n;
-      }
-    }
-    return map;
-  }, [inferNodes]);
-
   // 先排能播放的管道，避免纯分析或离线实例占满小网格。
   const ordered = useMemo(() => {
     const rank = (p: PipelineInfo) => p.running ? (p.play_url ? 0 : 1) : 2;
@@ -402,7 +391,7 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
             </div>
             <div className="wall-infer-list">
               {inferNodes.map((n) => {
-                const target = n.targetFps;
+                const target = attainableFps(n);
                 const actual = n.actualFps;
                 const ratio = target > 0 ? Math.min(100, (actual / target) * 100) : 0;
                 return (
@@ -410,8 +399,8 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
                     <span title={`${n.pipeline || 'default'} / ${n.node || ''}`}>
                       {n.pipeline || 'default'} · {n.node || 'infer'}
                     </span>
-                    <b>{target > 0 ? `${target.toFixed(1)} 目标` : '不限速'}</b>
-                    <i>{n.role || 'stream'} · {actual.toFixed(1)} fps · 跳过 {n.skipFps.toFixed(1)}/s</i>
+                    <b title="调度预算，进度按可用输入帧率封顶">{n.targetFps > 0 ? `${n.targetFps.toFixed(1)} 预算` : '不限速'}</b>
+                    <i>{actual.toFixed(1)} FPS · 跳过 {n.skipFps.toFixed(1)}/s{n.ingressP95 != null ? ` · 入流至检测 P95 ${n.ingressP95.toFixed(1)} ms` : ''}</i>
                     <div className="wall-progress"><i style={{ width: `${ratio}%` }} /></div>
                   </div>
                 );
@@ -420,16 +409,17 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
               <div className="wall-infer-sub">跨路合批</div>
               {batchWorkers.map((w, i) => {
                 const depth = Number(w.queue_depth || 0);
-                const maxBatch = Number(w.max_batch || 0);
-                const queueRatio = maxBatch > 0 ? Math.min(100, (depth / maxBatch) * 100) : 0;
-                const clients = Number(w.active_clients || 0);
-                const wait = Number(w.effective_wait_ms || 0);
+                const maxBatch = Number(w.effective_max_batch || w.max_batch || 0);
+                const size = Number(w.recent_avg_batch ?? w.avg_batch ?? 0);
+                const wait = Number(w.recent_avg_wait_ms ?? w.avg_wait_ms ?? 0);
+                const infer = Number(w.recent_avg_infer_ms ?? w.avg_infer_ms ?? 0);
                 return (
                   <div className="wall-batch-row" key={w.label || w.model_path || i} title={w.model_path || ''}>
                     <span>{modelBasename(w.model_path)}</span>
-                    <b>batch {Number(w.avg_batch || 0).toFixed(2)}</b>
-                    <i>{clients} 路 · wait {wait}ms · 推理 {Number(w.avg_infer_ms || 0).toFixed(1)} ms/批{Number(w.avg_batch || 0) > 0 ? ` (${(Number(w.avg_infer_ms || 0) / Number(w.avg_batch)).toFixed(1)} ms/帧)` : ''} · 队列 {depth}</i>
-                    <div className="wall-progress"><i style={{ width: `${queueRatio}%` }} /></div>
+                    <b>平均批量 {size.toFixed(2)} / {maxBatch}</b>
+                    <i>{Number(w.active_clients || 0)} 路 · 队列 {depth} · 每批推理 {infer.toFixed(1)} ms</i>
+                    <i>等待均值 {wait.toFixed(1)} ms{w.recent_p95_wait_ms != null ? ` · P95 ${Number(w.recent_p95_wait_ms).toFixed(1)} ms` : ''} · 凑批上限 {Number(w.effective_wait_ms || 0)} ms</i>
+                    <div className="wall-progress"><i style={{ width: `${maxBatch ? Math.min(100, size / maxBatch * 100) : 0}%` }} /></div>
                   </div>
                 );
               })}
@@ -494,9 +484,10 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
                 {p && (() => {
                   const rt = runtime.pipelines[p.id];
                   const media = rt?.mediaFps ?? rt?.sourceFps;
-                  const n = inferByPipeline[p.id];
-                  const aiTarget = n ? n.targetFps : 0;
-                  const aiActual = rt?.aiFps ?? 0;   // 节点实际处理速率（调度器 actual 是合批吞吐，虚高）
+                  const ai = rt?.ai || [];
+                  const aiTarget = ai.every(n => n.admittedFps != null || n.targetFps > 0)
+                    ? ai.reduce((sum, n) => sum + attainableFps(n), 0) : 0;
+                  const aiActual = rt?.aiFps ?? 0;
                   const encBadge = wallEncoderBadge(p.running, rt);
                   return (
                     <div className="wall-cell-bottom">
@@ -506,7 +497,7 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
                         {rt?.mediaFps !== undefined && encBadge === 'hw' && <em className="ok">硬编</em>}
                         {rt?.mediaFps !== undefined && encBadge === 'soft-fallback' && <em className="warn">软编·降级</em>}
                         {rt?.mediaFps !== undefined && encBadge === 'soft' && <em>软编</em>}
-                        {n && <span className="dim"> · AI {aiActual.toFixed(1)} fps{aiTarget > 0 ? ` / 目标${aiTarget.toFixed(1)}` : ''}</span>}
+                        {ai.length > 0 && <span className="dim"> · AI {aiActual.toFixed(1)} fps{aiTarget > 0 ? ` / 目标${aiTarget.toFixed(1)}` : ''}</span>}
                       </div>
                       {p.running && (
                         <div className="wall-cell-fps">
@@ -515,10 +506,10 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
                             <div className="bar thin"><i className="blue" style={{ width: `${Math.min(100, (media ?? 0) / 30 * 100)}%` }} /></div>
                             <span>{media !== undefined ? media.toFixed(1) : '—'}</span>
                           </div>
-                          <div className="wall-fps-row" title="AI 面：实际推理 FPS（节点处理速率）/ 调度目标">
+                          <div className="wall-fps-row" title="AI 推理完成帧率 / 受输入与调度预算限制的目标帧率">
                             <b>AI</b>
                             <div className="bar thin"><i style={{ width: `${aiTarget > 0 ? Math.min(100, aiActual / aiTarget * 100) : (aiActual > 0 ? 100 : 0)}%` }} /></div>
-                            <span>{n ? `${aiActual.toFixed(1)}${aiTarget > 0 ? '/' + aiTarget.toFixed(1) : ''}` : '—'}</span>
+                            <span>{ai.length ? `${aiActual.toFixed(1)}${aiTarget > 0 ? '/' + aiTarget.toFixed(1) : ''}` : '—'}</span>
                           </div>
                         </div>
                       )}

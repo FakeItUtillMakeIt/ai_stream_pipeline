@@ -376,10 +376,11 @@ function PipelineDetailCard({ data }: { data: unknown }) {
         <Section title="推理性能">
           <DataTable rows={records(d.inference)} columns={[
             { key: 'node', label: '节点' },
-            { key: 'target_fps', label: '目标 FPS' },
+            { key: 'target_fps', label: '预算 FPS' },
             { key: 'actual_fps', label: '实际 FPS' },
             { key: 'skip_fps', label: '跳过 FPS' },
             { key: 'latency_ms', label: '耗时 (ms)' },
+            { key: 'ingress_p95_ms', label: '入流至检测 P95 (ms)' },
           ]} />
         </Section>
       )}

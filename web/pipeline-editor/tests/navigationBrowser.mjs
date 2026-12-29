@@ -70,7 +70,10 @@ try {
     if (p.endsWith('/metrics')) return metricsDown ? route.fulfill({ status: 503, json: {} }) : send({
       pipelines: metrics, inference: { nodes: pipes.slice(0, 7).map(({ id }, i) => ({
         node: 'infer', role: 'detect', pipeline: id, target_fps: 12, actual_fps: i === 1 ? 0 : 11.9,
-      })) }, system: { cpu_percent: 25, gpu_util_percent: 56, process_cpu_percent: 105 },
+        admitted_fps: 12, ingress_samples: 100, ingress_p95_ms: 19.4, failed_count: 1,
+      })), batch_workers: [{ label: 'det', model_path: 'test.engine', max_batch: 8, active_clients: 7,
+        recent_avg_batch: 6.5, recent_avg_infer_ms: 9.5, effective_wait_ms: 25,
+        recent_avg_wait_ms: 1.2, recent_p95_wait_ms: 3.4 }] }, system: { cpu_percent: 25, gpu_util_percent: 56, process_cpu_percent: 105 },
     });
     if (p.endsWith('/alerts/recent')) return send({ cam06: { type: '人员入侵', ts: Date.now(), count24h: 3, countToday: 3 } });
     if (p.endsWith('/alerts/stats')) return send({
@@ -159,6 +162,8 @@ try {
   await snap('overview');
   await link('性能指标').click();
   await see('.pv-metric-group');
+  await page.locator('.pv-inference').getByText('19.4 ms', { exact: true }).waitFor();
+  assert.equal(await page.locator('.pv-inference').count(), 1);
   assert.deepEqual(await page.locator('.pv-metric-title strong').allTextContents(), ['cam02']);
   await snap('metrics');
   await link('运行日志').click();
@@ -252,6 +257,8 @@ try {
   pipes[0].play_url = '/test.mp4';
   await button('监控大屏').click();
   await see('.wall-cell.recovery');
+  await page.locator('.wall-batch-row').getByText('平均批量 6.50 / 8').waitFor({state:'attached'});
+  assert.match(await page.locator('.wall-batch-row').textContent(), /等待均值 1.2 ms · P95 3.4 ms · 凑批上限 25 ms/);
   assert.equal(await page.locator('.wall-stat.main b').innerText(), '3');
   await page.locator('.wall-status').getByText('1 路恢复异常').waitFor();
   recovery = { status: 'ready', failed: 0 };
