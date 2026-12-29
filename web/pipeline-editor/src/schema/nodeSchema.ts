@@ -67,7 +67,9 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       output_bgr: { type: 'bool', label: '输出BGR', default: true,
         hint: 'CPU BGR；与“输出NV12”二选一。pose/VLM 等节点仍依赖 BGR' },
       output_nv12: { type: 'bool', label: '输出NV12(GPU预处理直通)', default: false,
-        hint: 'NV12 直通到 NPP 预处理，最省 CPU；需关闭“输出BGR”。双平面媒体链路在 frame_tee 前加 media_color 做唯一一次 NV12→BGR' },
+        hint: '仅输出 NV12 时请关闭“输出BGR”。媒体与 AI 分路时，在 frame_tee 前加 media_color 复用颜色转换结果。' },
+      gpu_nv12_only: { type: 'bool', label: '仅保留 GPU NV12', default: false,
+        hint: '在 NVDEC 硬解码、开启输出 NV12 且关闭输出 BGR 时生效。下游需要主存 NV12 时请关闭。' },
       hw_decoder_type: { type: 'enum', label: '硬解类型', values: ['', 'h264_cuvid', 'hevc_cuvid'] },
     },
   },
@@ -256,7 +258,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     label: '画面绘制(OSD)', category: 'draw', color: '#69c',
     fields: {
       snapshot: { type: 'object', label: 'snapshot', fields: { enabled: { type: 'bool', label: '启用' }, interval: { type: 'int', label: '间隔帧', min: 1 }, dir: { type: 'path', label: '目录' } }, default: { enabled: false, interval: 100, dir: './draw_snapshot/' } },
-      panel: { type: 'object', label: 'panel', fields: { enabled: { type: 'bool', label: '启用' } }, default: { enabled: true } },
+      panel: { type: 'object', label: '告警面板', fields: { enabled: { type: 'bool', label: '启用' } }, default: { enabled: true } },
     },
   },
 

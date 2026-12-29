@@ -14,6 +14,11 @@ await build({
 const require = createRequire(import.meta.url);
 const { SCHEMA } = require('/tmp/opencode/nodeSchema.test.cjs');
 
+const gpuNv12 = SCHEMA.ffmpeg_decode.fields.gpu_nv12_only;
+assert.strictEqual(gpuNv12.type, 'bool');
+assert.strictEqual(gpuNv12.default, false);
+assert.match(gpuNv12.hint, /主存 NV12/);
+
 // vlm_gate 的全局透传必须能从属性面板配置，而不是只能手改 JSON。
 const gate = SCHEMA.vlm_gate;
 assert.ok(gate, '缺少 vlm_gate 节点定义');

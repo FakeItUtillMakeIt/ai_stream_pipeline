@@ -58,6 +58,7 @@
 | `rtsp_source` | RTSPSourceNode | RTSP 拉流 |
 | `file_source` | FileSourceNode | 文件源（loop/realtime 可选） |
 | `ffmpeg_decode` | FFmpegDecodeNode | FFmpeg 解码 |
+| `media_color` | MediaColorNode | 在分路前将 GPU NV12 转为共享的 GPU BGR |
 | `resize_normalize` | 预处理 | 通过 HAL 图像加速器选择 CPU/RGA/DVPP/NPP 路径 |
 | `ai_sampler` | AI 采样器 | 在 preprocess 之前标记本帧是否推理；不丢视频帧 |
 | `detection_infer` | DetectionInferNode | 目标检测（HAL：TensorRT/RKNN/BPU；动态 batch） |
@@ -81,6 +82,27 @@
 
 > 具体节点参数请参考各节点的 `configure()` 实现及
 > `config/pipelines/` 下的示例管道 JSON。
+
+### NVDEC 解码和画面叠加
+
+如果所有下游都能消费 GPU 帧，可在 `ffmpeg_decode` 的 `params` 中启用纯 GPU NV12 输出。
+
+```json
+{
+  "hw_decoder": true,
+  "output_bgr": false,
+  "output_nv12": true,
+  "gpu_nv12_only": true
+}
+```
+
+`gpu_nv12_only` 默认关闭。开启后，仅在 NVDEC 能够保留设备上的 NV12 帧且无需输出 CPU BGR 时跳过下载。
+其他情况沿用原来的主存输出路径。需要紧凑主存 NV12 的节点应保留默认设置。
+
+媒体和 AI 分路时，建议把 `media_color` 放在 `frame_tee` 之前，让预处理和绘制共用转换结果。
+若下游还需要 CPU BGR，可在 `media_color` 设置 `ensure_cpu_bgr=true`。
+`osd_draw` 默认开启告警面板，设为 `{"panel":{"enabled":false}}` 可隐藏面板，保留检测框和标签。
+绘制后的图像仍会传回主存，供编码器或快照使用。
 
 ### AI 采样前移（`ai_sampler`）
 
