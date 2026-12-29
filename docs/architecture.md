@@ -2,20 +2,68 @@
 
 ## 1. 总体架构
 
-ai_stream_pipeline 是一个模块化的视频流 AI 处理框架：以 **节点图（DAG）** 组织处理逻辑，
-数据以 **Packet** 形式在节点间流动，通过 HTTP API 动态构建/启停管道。
+[总体架构图](../readme.md#总体架构图)展示浏览器、C++ 服务、Agent 和媒体服务器的连接方式。[启动指南](./startup.md)给出端口、环境变量和检查步骤。下面分别说明控制请求和视频数据如何流转。
 
-```
-[HTTP Server] ---(POST JSON)---> [Pipeline / AsyncPipelineManager]
-                                        |
-                                        v
-[Source Node] --(RawVideoPacket)--> [Decode] --(VideoFramePacket)--> [Preprocess]
-                                                                          |
-                                                                          v
-[Sink/Encode] <--(VideoFramePacket)-- [Draw] <--(InferenceResultPacket)-- [Infer] <-- [Tracker/Alert/...]
+### 控制请求与 Agent
+
+Web 开发服务器（5173）将 `/api`、`/health` 和 `/agent` 转发给 C++ 服务（8080）。托管静态页面时，浏览器直接访问 8080。编排、启停和指标查询都可以直接使用 C++ API。启用助手时，C++ 只代理 `/agent/health`、`/agent/chat` 和 `/agent/confirm`。
+
+```mermaid
+sequenceDiagram
+    actor User as Web 用户
+    participant API as C++ 服务 8080
+    participant Bot as Agent 8090
+    participant Model as 模型网关
+    User->>API: POST /agent/chat
+    API->>Bot: 转发请求和用户令牌
+    Bot->>API: 查询用户角色
+    Bot->>Model: 发送对话上下文和可用工具
+    Model-->>Bot: 请求调用工具
+    Bot->>API: 按权限查询管道、指标或告警
+    API-->>Bot: 当前状态
+    Bot-->>API: 查询结果或待确认操作
+    API-->>User: 展示结果和操作目标
+    opt 用户确认写操作
+        User->>API: POST /agent/confirm
+        API->>Bot: 转发确认请求
+        Bot->>API: 复核目标状态后提交操作
+        API-->>Bot: 成功、无需重复或冲突
+        Bot-->>API: 返回操作结果
+        API-->>User: 显示执行结果
+    end
 ```
 
-核心库划分：
+- C++ 通过 `AI_STREAM_AGENT_URL` 找到 Agent。Agent 通过 `AGENT_BACKEND_URL` 调用 C++ 业务接口，沿用当前登录令牌。模型网关密钥仅由 Python 服务读取。
+- 查询管线详情时，Agent 使用已部署的配置和运行指标。启动管道、停止管道、确认告警需要用户确认。若告警在确认期间被他人处理，后端在写入时检查 `expected_proc`，状态冲突返回 HTTP 409。
+- 会话和待确认操作保存在 Agent 进程内。审计记录写入 `AGENT_AUDIT_DIR`。具体工具权限见 [Agent 文档](../agent/README.md)。
+
+### 视频数据流
+
+下图对应 [media_ai_plane_demo.json](../config/pipelines/media_ai_plane_demo.json)。媒体分支负责画面输出，分析分支可以按目标帧率采样。实际节点和连线由部署的管道图决定。
+
+```mermaid
+flowchart TB
+    Tee["文件解码与色彩转换<br/>frame_tee 分流"]
+    Tee -->|媒体帧| Merge["latest_overlay_merge<br/>合并有效的分析结果"]
+    Tee -->|分析帧| Infer["采样 · 预处理 · 检测<br/>融合 · 跟踪 · 告警"]
+    Infer -->|overlay_publish| Merge
+    Merge --> Draw["绘制与编码<br/>osd_draw → rtmp_sink"]
+    Draw -->|RTMP| Live["媒体服务器"]
+    Draw -->|编码包| Evidence["取证 · evidence_recorder"]
+    Infer -->|告警事件| Evidence
+    Evidence --> Gate["复核与上报<br/>vlm_gate → report"]
+
+    classDef media fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
+    classDef ai fill:#ecfdf5,stroke:#047857,color:#064e3b
+    class Tee,Merge,Draw,Live media
+    class Infer ai
+```
+
+1. **实时画面**。媒体帧到达 `latest_overlay_merge` 时，节点取各分析分支已到达且未过期的结果。分析较慢时，推流仍能继续。
+2. **跨路检测**。`ai_sampler` 先选帧，`resize_normalize` 只预处理选中的帧。开启合批后，配置兼容的检测节点可以共享推理 worker。批量上限、等待时间和模型能力共同决定每批帧数。[API 参考](./api_reference.md)列出了合批参数和指标。
+3. **告警取证**。`evidence_recorder` 同时接收告警与编码包，复用已编码的视频。示例在取证后接入 [VLM 复核与上报](./vlm_alert_gate.md)。这里的 `VLM_API_KEY` 与聊天助手的 `AGENT_LLM_API_KEY` 分开配置。
+
+### 核心库与服务
 
 | 库 | 内容 |
 |---|---|
@@ -24,7 +72,8 @@ ai_stream_pipeline 是一个模块化的视频流 AI 处理框架：以 **节点
 | `ai_stream_nodes` | 全部具体节点实现 + 节点工厂注册 |
 | `alert_rules` / `alert_node` | 告警规则与告警节点（对象库，并入 ai_stream_nodes） |
 | `gate_node` / `report_node` | VLM 告警闸门 / 上报节点（对象库，并入 ai_stream_nodes，需 libcurl） |
-| `http_server` | REST API 服务可执行文件 |
+| `ai_stream_server` / `http_server` | 共用 `ApiServer`，提供 REST API、静态页面和代理 |
+| `agent.main:app` | 独立的 FastAPI 服务，负责对话、工具调用、确认和审计 |
 
 依赖方向：`ai_stream_nodes → ai_stream_core / ai_stream_hal`，
 节点只面向 HAL 接口编程，不直接耦合具体平台 SDK。
@@ -126,8 +175,12 @@ ai_stream_pipeline 是一个模块化的视频流 AI 处理框架：以 **节点
 | RTSPSourceNode | `rtsp_source` | 自持拉流线程 |
 | FileSourceNode | `file_source` | 自持读文件线程（loop/realtime 可选） |
 | FFmpegDecodeNode | `ffmpeg_decode` | QueuedNode |
+| MediaColorNode / FrameTeeNode | `media_color` / `frame_tee` | QueuedNode，准备画面并分流 |
+| AiSamplerNode | `ai_sampler` | QueuedNode，在预处理前执行采样 |
+| OverlayPublishNode | `overlay_publish` | QueuedNode，发布带分支标识的分析结果 |
+| LatestOverlayMergeNode | `latest_overlay_merge` | MultiInputQueuedNode，接收 `frame` 和 `overlay` 两类输入 |
 | ResizeNormalizeNode | `resize_normalize` | QueuedNode，通过 HAL 图像加速器选择 CPU/RGA/DVPP/NPP 路径 |
-| DetectionInferNode | `detection_infer` | QueuedNode（worker 内批次收集，`onIdle` 超时 flush；动态 batch + CUDA Graph） |
+| DetectionInferNode | `detection_infer` | QueuedNode，可使用共享 worker 跨路合批 |
 | PoseInferNode | `pose_infer` | QueuedNode（推理走 HAL `IPoseEstimationEngine`，TensorRT/RKNN/Ascend 后端） |
 | RelationRecognitionNode | `relation_recognition` | QueuedNode（推理走 HAL `IRelationEngine`，TensorRT/Ascend `.om`） |
 | ActionRecognitionVideoMAENode | `action_recognition_videomae` | QueuedNode |
@@ -137,7 +190,8 @@ ai_stream_pipeline 是一个模块化的视频流 AI 处理框架：以 **节点
 | FusionNodeImpl | `fusion` | QueuedNode（双模式见下） |
 | OSDDrawNode | `osd_draw` | QueuedNode（矩形框经 HAL drawBoxes 路由，GPU 数据自动走 NPP；文字/关键点/面板 CPU 绘制，中文需 OpenCV freetype，缺失时英文回退 `cv::putText`） |
 | EvidenceNode | `evidence` | QueuedNode（双输入：告警触发 + 画框帧；内部 FrameBuffer/VideoRecorder/FtpUploader 各自带队列；落告警快照后把事件回挂 `snapshot_path` 并转发下游 gate/report，但不透传实时帧） |
-| RTMPSinkNode / MP4SaveNode | `rtmp_sink` / `mp4_save` | QueuedNode（编码在 worker 线程串行执行；队列满默认丢最旧） |
+| EvidenceRecorderNode | `evidence_recorder` | QueuedNode，复用编码包录制告警片段 |
+| RTMPSinkNode / MP4SaveNode | `rtmp_sink` / `mp4_save` | QueuedNode，RTMP 网络发送与重连在独立发布线程执行 |
 | VlmGateNode | `vlm_gate` | QueuedNode（读 evidence 标注快照→base64→OpenAI 兼容 VLM 判真伪，仅判真放行；去重冷却 + 审计 JSONL；见 `docs/vlm_alert_gate.md`） |
 | ReportSinkNode | `report` | QueuedNode（终端：把收到的告警连同 base64 报警图 POST webhook；上游是 evidence 或 vlm_gate 由接线决定） |
 
@@ -230,6 +284,8 @@ tracker 重建轨迹导致 ID 跳变）。配置示例：
 
 ## 6. 证据链（Evidence）
 
+使用上图中的 `evidence_recorder` 时，告警事件决定取证时间，视频来自编码包。另一种配置是把画框帧交给 `evidence` 节点录制。
+
 `EvidenceNode` 接收告警结果与画框帧：
 - `FrameBuffer`：前 N 帧环形缓冲（pre_frames）
 - `VideoRecorder`：告警触发录制 pre+post 帧证据视频（BoundedQueue，停止时排空残留帧）
@@ -242,6 +298,8 @@ tracker 重建轨迹导致 ID 跳变）。配置示例：
 - 每节点 total/dropped/latency(min/max/avg/last)/fps 窗口统计
 - 系统级 GPU 显存/CPU/管道数（由 AsyncPipelineManager 监控线程喂入）
 - 输出：`/metrics`（Prometheus）、`/api/v1/metrics`（JSON）、`/api/v1/metrics`（POST 按管道查询）
+
+RTSP 拉流和 RTMP 网络推流分别上报连接状态、距上次成功收发的时间、重连次数和连续失败次数。重连时 FPS 立即归零。已连接的节点连续 3 秒无数据时显示 `stalled`。低帧率输入也可能触发这个状态，诊断时需结合采样间隔和重连次数。Web 和 Agent 读取同一份指标，管道处于 `running` 时仍可能出现流异常。
 
 ## 8. HTTP 服务（双模式）
 
