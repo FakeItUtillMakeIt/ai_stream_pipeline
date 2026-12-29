@@ -3,6 +3,8 @@
 
 #include "ai_stream/nodes/i_source_node.h"
 #include <condition_variable>
+#include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <atomic>
@@ -13,6 +15,19 @@ struct AVPacket;
 
 namespace ai_stream {
 namespace nodes {
+
+namespace detail {
+// Distribute streams across a retry window without sharing RNG state. Stream
+// IDs are assigned consecutively, so spread their high bits before scaling.
+inline std::chrono::milliseconds reconnectDelay(uint32_t stream, uint64_t retry, int recovery_s) {
+    const int base = recovery_s ? recovery_s * 1000
+                                : std::min(5000, 500 << std::min<uint64_t>(retry, 4));
+    const int spread = std::min(base / 5, 1000);
+    const uint32_t phase = stream * 2654435761u + static_cast<uint32_t>(retry) * 2246822519u;
+    const int offset = static_cast<int>((uint64_t{phase} * (spread + 1)) >> 32);
+    return std::chrono::milliseconds(recovery_s ? base + offset : base - offset);
+}
+} // namespace detail
 
 class RTSPSourceNode : public ISourceNode {
 public:

@@ -427,6 +427,7 @@ TEST_F(DetectionSchedulerTest, SharedBatchProcessFailurePropagatesThroughWorker)
 
     // 共享路径内部显式失败必须抛给 worker，而不是返回空 detections 冒充成功。
     EXPECT_THROW(worker.submit({makeFrame(1, 1000)}), std::runtime_error);
+    EXPECT_EQ(worker.snapshot().at("failed_batches"), 1);
 }
 
 TEST_F(DetectionSchedulerTest, LocalBatchProcessFailureStillReturnsEmptyResults) {
@@ -448,6 +449,7 @@ TEST_F(DetectionSchedulerTest, LocalBatchProcessFailureStillReturnsEmptyResults)
     auto result = std::dynamic_pointer_cast<core::InferenceResultPacket>(collect->at(0));
     ASSERT_TRUE(result);
     EXPECT_TRUE(result->detections.empty());
+    EXPECT_TRUE(result->inference_failed);
     EXPECT_FALSE(result->inference_skipped);
 
     infer->stop();

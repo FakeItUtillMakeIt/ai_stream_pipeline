@@ -291,3 +291,19 @@ TEST(RTSPSourceLifecycleTest, OfflineStartAndExhaustedRetriesRecoverUntilManualS
     EXPECT_EQ(sink->ends, 0);
     EXPECT_FALSE(src.isRunning());
 }
+
+TEST(RTSPSourceLifecycleTest, EightStreamsHaveDifferentBoundedReconnectDelays) {
+    using ai_stream::nodes::detail::reconnectDelay;
+    for (unsigned retry : {0u, 1u, 4u, 9999u}) {
+        const auto base = retry == 0 ? 500 : retry == 1 ? 1000 : 5000;
+        for (unsigned stream = 1; stream <= 8; ++stream) {
+            const auto delay = reconnectDelay(stream, retry, 0);
+            EXPECT_GE(delay.count(), base * 8 / 10);
+            EXPECT_LE(delay.count(), base);
+            for (unsigned other = 1; other < stream; ++other)
+                EXPECT_NE(delay, reconnectDelay(other, retry, 0));
+            EXPECT_GE(reconnectDelay(stream, retry, 30).count(), 30000);
+            EXPECT_LE(reconnectDelay(stream, retry, 30).count(), 31000);
+        }
+    }
+}

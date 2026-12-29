@@ -181,6 +181,10 @@ void FFmpegDecodeNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
 
     // 每个节点只有一个 worker。结束时先取完解码器中的延迟帧，再转发结束包。
     if (ctx) {
+        if (raw) {
+            ctx->arrivals[static_cast<size_t>(raw->frame_id) % ctx->arrivals.size()] =
+                {raw->frame_id, raw->ingress_time};
+        }
         do {
             in_time_ms_ = utils::TimeUtil::currentTimeMs();
             hal::DecodedFrame decoded;
@@ -371,6 +375,8 @@ std::shared_ptr<core::VideoFramePacket> FFmpegDecodeNode::makeFrame(
     new_frame->stream_id = packet.stream_id;
     new_frame->source_id = packet.source_id;
     new_frame->timestamp_ms = decoded.timestamp_ms;
+    const auto& stamp = ctx.arrivals[static_cast<size_t>(decoded.frame_id) % ctx.arrivals.size()];
+    if (stamp.frame_id == decoded.frame_id) new_frame->ingress_time = stamp.time;
     new_frame->mat = std::make_shared<cv::Mat>(std::move(mat));
     // NV12-only 模式没有 CPU BGR，下游必须使用 d_bgr_ptr 或 NV12 字段
     new_frame->source_mat = nv12_only ? nullptr : new_frame->mat;

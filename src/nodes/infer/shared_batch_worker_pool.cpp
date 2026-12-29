@@ -55,7 +55,13 @@ const char* kPrometheusMetadata =
     "# TYPE ai_stream_batch_worker_avg_wait_ms gauge\n"
     "# HELP ai_stream_batch_worker_avg_infer_ms Average inference time per "
     "batch in milliseconds.\n"
-    "# TYPE ai_stream_batch_worker_avg_infer_ms gauge\n";
+    "# TYPE ai_stream_batch_worker_avg_infer_ms gauge\n"
+    "# HELP ai_stream_batch_worker_recent_p95_wait_ms Recent request queue latency P95 in milliseconds.\n"
+    "# TYPE ai_stream_batch_worker_recent_p95_wait_ms gauge\n"
+    "# HELP ai_stream_batch_worker_recent_p95_infer_ms Recent batch processing latency P95 in milliseconds.\n"
+    "# TYPE ai_stream_batch_worker_recent_p95_infer_ms gauge\n"
+    "# HELP ai_stream_batch_worker_failed_batches_total Failed or incomplete batches.\n"
+    "# TYPE ai_stream_batch_worker_failed_batches_total counter\n";
 
 } // namespace
 
@@ -226,7 +232,7 @@ std::string SharedBatchWorkerPool::formatPrometheus() const {
                 it = workers_.erase(it);
                 continue;
             }
-            live.emplace_back(worker->snapshot().value("label", std::string()),
+            live.emplace_back(worker->label(),
                               std::move(worker));
             ++it;
         }

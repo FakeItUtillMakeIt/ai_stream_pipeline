@@ -316,15 +316,15 @@ void RTSPSourceNode::workerFunc() {
                 LOG_WARN_FMT("[RTSPSource] Retry budget exhausted, recovery every {} seconds",
                              recovery_interval_s_);
             }
-            const auto delay = std::chrono::milliseconds(recovering
-                ? recovery_interval_s_ * 1000 : std::min(5000, 500 << std::min<uint64_t>(retries, 4)));
+            const auto delay = detail::reconnectDelay(my_stream_id_, retries,
+                                                       recovering ? recovery_interval_s_ : 0);
             {
                 std::unique_lock<std::mutex> lock(retry_mutex_);
                 if (retry_cv_.wait_for(lock, delay, [this] { return !running_; })) break;
             }
             ++retries;
             metrics.recordReconnect(pid, name_);
-            LOG_INFO_FMT("[RTSPSource] Reconnecting (attempt {})", retries);
+            LOG_INFO_FMT("[RTSPSource] Reconnecting (attempt {}, delay {} ms)", retries, delay.count());
             if (!openInput()) {
                 metrics.setStreamState(pid, name_, recovering ? "recovering" : "reconnecting");
                 continue;
@@ -373,6 +373,7 @@ void RTSPSourceNode::workerFunc() {
         retries = 0;
 
         auto raw = std::make_shared<core::RawVideoPacket>();
+        raw->ingress_time = std::chrono::steady_clock::now();
         raw->stream_id = my_stream_id_;
         raw->source_id = source_id_;
         raw->connection_id = connection_id;

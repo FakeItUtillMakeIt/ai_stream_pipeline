@@ -153,13 +153,19 @@ bool InferenceScheduler::shouldRun(const std::string& pipeline_id,
 
 void InferenceScheduler::reportInference(const std::string& pipeline_id,
                                          const std::string& node_id,
-                                         double latency_ms) {
-    if (latency_ms < 0.0) return;
+                                         double latency_ms, double ingress_ms, bool success) {
+    if (!std::isfinite(latency_ms) || latency_ms < 0.0) return;
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = nodes_.find(NodeKey{pipeline_id, node_id});
     if (it == nodes_.end()) return;
 
     auto& st = it->second;
+    if (!success) {
+        ++st.failed_count;
+        return;
+    }
+    ++st.completed_count;
+    if (ingress_ms >= 0 && std::isfinite(ingress_ms)) st.ingress_latency.add(ingress_ms);
     if (!st.has_reported_latency) {
         st.ewma_latency_ms = latency_ms;
         st.has_reported_latency = true;
@@ -223,9 +229,11 @@ void InferenceScheduler::tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
 
         if (st.last_tick_ms > 0 && now_ms > st.last_tick_ms) {
             const double seconds = (now_ms - st.last_tick_ms) / 1000.0;
-            st.measured_fps = (st.infer_count - st.tick_infer_count) / seconds;
+            st.admitted_fps = (st.infer_count - st.tick_infer_count) / seconds;
+            st.measured_fps = (st.completed_count - st.tick_completed) / seconds;
             st.measured_skip_fps = (st.skip_count - st.tick_skip_count) / seconds;
         }
+        st.tick_completed = st.completed_count;
         st.tick_infer_count = st.infer_count;
         st.tick_skip_count = st.skip_count;
         st.last_tick_ms = now_ms;
@@ -403,6 +411,12 @@ nlohmann::json InferenceScheduler::snapshot() const {
             {"batched", st.batched},
             {"target_fps", st.target_fps},
             {"actual_fps", st.measured_fps},
+            {"admitted_fps", st.admitted_fps},
+            {"completed_count", st.completed_count},
+            {"failed_count", st.failed_count},
+            {"ingress_samples", st.ingress_latency.size()},
+            {"ingress_avg_ms", st.ingress_latency.mean()},
+            {"ingress_p95_ms", st.ingress_latency.p95()},
             {"skip_fps", st.measured_skip_fps},
             {"latency_ms", st.ewma_latency_ms},
             {"last_run_ms", st.last_run_ms},

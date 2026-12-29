@@ -94,7 +94,7 @@
 | `recovery_interval_s` | 0 | 0 关闭自动恢复。设为 1 至 3600 的整数，首次打开失败或常规重试耗尽后每隔指定秒数重新拉流。 |
 | `skip_frames` | 1 | 配合 `ffmpeg_decode` 每解码 N 帧输出一帧。仍拉取并解码完整参考帧，降低下游推理和绘制负载。 |
 
-断流后依次等待 0.5、1、2、4 秒，之后每次等待 5 秒。收到新连接的有效关键帧后重置次数。
+断流后的常规重试按 0.5、1、2、4、5 秒退避，之后保持 5 秒上限。每路根据流编号和重试轮次提前 0～20% 发起连接，分散同时掉线后的请求。低频自动恢复在配置间隔上增加 0～20% 的错峰时间，最多增加 1 秒。收到新连接的有效关键帧后重置次数。
 重连保留原有的 `stream_id`，帧号继续递增，时间戳保留断流间隔。解码器丢弃旧连接的延迟帧，使用新连接的编码参数重新初始化。
 默认情况下，首次打开失败会导致启动失败，断流后用尽重试次数会发送 `STREAM_END`。
 启用自动恢复时，上述两种情况会进入 `recovering`，管道的 `running` 可以为真，表示后台仍在等待。每次尝试结束后重新计时。手动停止可中断等待。
@@ -424,7 +424,9 @@ decode → ai_sampler → resize_normalize → detection_infer
       {
         "pipeline": "my_pipeline", "node": "infer_yolov8",
         "min_fps": 2, "max_fps": 0, "priority": 1,
-        "target_fps": 0, "actual_fps": 24.8, "skip_fps": 0,
+        "target_fps": 0, "admitted_fps": 24.8, "actual_fps": 24.8, "skip_fps": 0,
+        "completed_count": 100, "failed_count": 0,
+        "ingress_samples": 100, "ingress_avg_ms": 16.1, "ingress_p95_ms": 19.2,
         "latency_ms": 12.4, "infer_count": 100, "skip_count": 0
       }
     ],
@@ -436,7 +438,10 @@ decode → ai_sampler → resize_normalize → detection_infer
         "active_clients": 4, "effective_wait_ms": 20,
         "effective_max_batch": 4, "capacity_fps": 83.7,
         "scheduling_capacity_fps": 227.5, "max_throughput_fps": 242.2,
-        "batches": 12, "frames": 34,
+        "batches": 12, "frames": 34, "failed_batches": 0,
+        "recent_batches": 12, "recent_avg_batch": 2.83,
+        "recent_avg_wait_ms": 3.2, "recent_p95_wait_ms": 5.6,
+        "recent_avg_infer_ms": 11.7, "recent_p95_infer_ms": 14.6,
         "avg_batch": 2.83, "avg_wait_ms": 3.2, "avg_infer_ms": 11.7
       }
     ]
@@ -444,15 +449,30 @@ decode → ai_sampler → resize_normalize → detection_infer
 }
 ```
 
-`target_fps=0` 表示不限速。检测节点根据帧到达时刻决定是否执行推理。
+`target_fps` 是调度预算，0 表示不限速。预算可能高于输入帧率。例如 25 FPS 视频分到 95 FPS 预算时，持续完成 25 FPS 说明已处理全部输入。
+检测节点默认按帧到达时刻采样。启用 `ai_sampler` 时，按媒体时间和单调到达时间推进采样时钟。遇到 B 帧导致的短暂 PTS 回退时，只累计超出此前最大 PTS 的增量。
 当采样时刻落在两帧之间时，调度器会在下一个周期补偿最多半个周期的误差。
 例如，25 FPS 输入采样到 2 FPS 时可以交替间隔 13 帧和 12 帧。
 跳过推理的帧仍会送往绘制和输出节点，调度跳帧与队列丢包分开统计。
+
+每个 `inference.nodes` 条目按管道和检测节点分开计数。
+
+| 字段 | 含义 |
+|---|---|
+| `admitted_fps`、`infer_count` | 当前采样周期的调度放行速率、累计放行帧数 |
+| `actual_fps`、`completed_count` | 成功完成推理的速率和累计帧数。空检测结果计入，失败与跳帧复用的结果不计入。旧版 `actual_fps` 的放行语义移至 `admitted_fps` |
+| `failed_count` | 已提交检测但推理失败或未取到结果的累计帧数 |
+| `skip_fps`、`skip_count` | 调度器主动跳过的速率和累计帧数 |
+| `ingress_avg_ms`、`ingress_p95_ms` | 最近最多 128 个有效样本的平均耗时和第 95 百分位耗时，单位为毫秒。计时从源节点读出并交付编码包到检测结果返回，包含解码、预处理和排队。按解码器返回的帧号匹配，不含摄像头采集、上游网络和浏览器播放 |
+| `ingress_samples` | 以上计时样本数。0 表示无有效样本。延迟样本会保留到被新样本替换或节点停止 |
 
 `inference.batch_workers` 为共享批量推理 worker 快照，未启用合批时为空数组。
 `label` 由模型路径和配置哈希组成，用于 Prometheus series 区分；`avg_batch`
 为每批平均帧数，`avg_wait_ms` 为请求平均排队等待（按请求统计），`avg_infer_ms`
 为每批平均推理耗时，`queue_depth` 为当前排队请求数。
+`recent_avg_batch`、`recent_avg_infer_ms` 和 `recent_p95_infer_ms` 统计最近最多 128 个已返回的批次，`recent_batches` 为样本数。`recent_avg_wait_ms` 与 `recent_p95_wait_ms` 按最近最多 128 个请求计算。全部客户端退出后再次启动会清空这些短期样本。`failed_batches` 累计失败或结果不完整的批次。
+
+Prometheus 可采集 `ai_stream_inference_ingress_p95_ms`、`ai_stream_batch_worker_recent_p95_wait_ms`、`ai_stream_batch_worker_recent_p95_infer_ms` 和 `ai_stream_batch_worker_failed_batches_total`。
 
 `wait_ms` 是配置上限，`effective_wait_ms` 是当前凑批窗口。从首个请求入队开始计时，
 前一批推理占用的时间也计入窗口。若前一批推理时间已经超过窗口，线程处理完前一批后

@@ -1,6 +1,7 @@
 // include/ai_stream/core/packet.h
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -306,6 +307,8 @@ enum class PacketType : uint8_t {
 struct BasePacket {
     PacketType type = PacketType::UNKNOWN;
     int64_t timestamp_ms = 0;          // 毫秒时间戳
+    // 进程内单调时钟，独立于可回退/重置的媒体 PTS。
+    std::chrono::steady_clock::time_point ingress_time{};
     uint32_t stream_id = 0;            // 多流并行的关键：用于区分不同的源流
     std::string source_id;             // 可选的源标识符
     std::string producer_id;           // 最近一次 broadcast 该包的节点名（用于下游区分数据来源）
@@ -493,6 +496,7 @@ struct InferenceResultPacket : public BasePacket {
     // 本帧未执行推理，detections 复用上一轮结果。下游可据此避免把
     // 重复框当作新的观测（例如不做轨迹状态推进），同时继续输出当前帧。
     bool inference_skipped = false;
+    bool inference_failed = false;
     // 多模型分支标识：overlay_publish 写入，latest_overlay_merge 按
     // (stream_id, branch_id) 保存各自最新结果。
     std::string branch_id;

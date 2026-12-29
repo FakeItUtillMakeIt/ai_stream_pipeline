@@ -66,6 +66,9 @@ void SharedBatchWorker::addClient() {
     if (active_clients_.fetch_add(1) == 0) {
         recent_frames_ = recent_infer_ms_ = recent_batches_ = 0.0;
         active_since_ = std::chrono::steady_clock::now();
+        batch_sizes_.clear();
+        wait_times_.clear();
+        infer_times_.clear();
         active_start_frames_ = frames_;
     }
 }
@@ -192,6 +195,7 @@ nlohmann::json SharedBatchWorker::snapshot() const {
     const int effective_max_batch = effectiveMaxBatch();
     const double capacity_fps = capacityFps();
     const double max_throughput_fps = maxThroughputFps();
+    nlohmann::json out;
     uint64_t queue_depth = 0;
     uint64_t batches = 0;
     uint64_t frames = 0;
@@ -210,9 +214,15 @@ nlohmann::json SharedBatchWorker::snapshot() const {
         requests = requests_;
         total_wait_ms = total_wait_ms_;
         total_infer_ms = total_infer_ms_;
+        out["failed_batches"] = failed_batches_;
+        out["recent_batches"] = batch_sizes_.size();
+        out["recent_avg_batch"] = batch_sizes_.mean();
+        out["recent_avg_wait_ms"] = wait_times_.mean();
+        out["recent_p95_wait_ms"] = wait_times_.p95();
+        out["recent_avg_infer_ms"] = infer_times_.mean();
+        out["recent_p95_infer_ms"] = infer_times_.p95();
     }
 
-    nlohmann::json out;
     out["label"] = label_;
     out["max_batch"] = max_batch_;
     out["wait_ms"] = wait_ms_;
@@ -256,6 +266,12 @@ std::string SharedBatchWorker::formatPrometheus() const {
     oss << "ai_stream_batch_worker_avg_infer_ms" << labels << " "
         << snap.value("avg_infer_ms", 0.0) << "\n";
 
+    oss << "ai_stream_batch_worker_recent_p95_wait_ms" << labels << " "
+        << snap.value("recent_p95_wait_ms", 0.0) << "\n";
+    oss << "ai_stream_batch_worker_recent_p95_infer_ms" << labels << " "
+        << snap.value("recent_p95_infer_ms", 0.0) << "\n";
+    oss << "ai_stream_batch_worker_failed_batches_total" << labels << " "
+        << snap.value("failed_batches", 0ULL) << "\n";
     return oss.str();
 }
 
@@ -322,7 +338,9 @@ void SharedBatchWorker::run() {
             frames_ += batch_frames;
             requests_ += batch.size();
             for (const auto& request : batch) {
-                total_wait_ms_ += elapsedMs(request->enqueued_at, dispatched_at);
+                const auto wait = elapsedMs(request->enqueued_at, dispatched_at);
+                total_wait_ms_ += wait;
+                wait_times_.add(wait);
             }
         }
 
@@ -363,8 +381,15 @@ void SharedBatchWorker::dispatchBatch(
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
         total_infer_ms_ += infer_ms;
+        batch_sizes_.add(static_cast<double>(frame_count));
+        infer_times_.add(infer_ms);
+        const bool complete = !failed && outputs.size() == frame_count &&
+            std::all_of(outputs.begin(), outputs.end(), [](const auto& result) {
+                return result && !result->inference_failed && !result->inference_skipped;
+            });
+        if (!complete) ++failed_batches_;
         // 分别平滑帧数和用时，防止短小批次的瞬时 FPS 主导预算。
-        if (!failed && outputs.size() == frame_count && infer_ms > 0.0 && active_clients_ > 0) {
+        if (complete && infer_ms > 0.0 && active_clients_ > 0) {
             constexpr double decay = 0.9;
             recent_frames_ = recent_frames_ * decay + frame_count;
             recent_infer_ms_ = recent_infer_ms_ * decay + infer_ms;

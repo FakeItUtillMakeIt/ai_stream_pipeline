@@ -695,6 +695,14 @@ std::string MetricsCollector::formatPrometheus() const {
                 << "\",node=\"" << enode << "\"} "
                 << n.value("actual_fps", 0.0) << "\n";
         }
+        oss << "\n# HELP ai_stream_inference_ingress_p95_ms Recent source to inference completion P95 (ms)\n"
+            << "# TYPE ai_stream_inference_ingress_p95_ms gauge\n";
+        for (const auto& n : sched.at("nodes")) {
+            if (!n.value("ingress_samples", 0ULL)) continue;
+            oss << "ai_stream_inference_ingress_p95_ms{pipeline=\"" << escapePromLabel(n.value("pipeline", ""))
+                << "\",node=\"" << escapePromLabel(n.value("node", "")) << "\"} "
+                << n.value("ingress_p95_ms", 0.0) << "\n";
+        }
         oss << "\n# HELP ai_stream_inference_skipped_total Total frames skipped by inference scheduler\n";
         oss << "# TYPE ai_stream_inference_skipped_total counter\n";
         for (const auto& n : sched.at("nodes")) {

@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include "ai_stream/core/packet.h"
+#include "ai_stream/core/recent_samples.h"
 
 namespace ai_stream {
 namespace nodes {
@@ -87,6 +88,8 @@ private:
 
     // 统计使用独立 mutex，避免合批线程与 snapshot 相互阻塞请求队列。
     mutable std::mutex stats_mutex_;
+    core::RecentSamples batch_sizes_, wait_times_, infer_times_;
+    uint64_t failed_batches_ = 0;
     uint64_t batches_ = 0;
     uint64_t frames_ = 0;
     uint64_t requests_ = 0;

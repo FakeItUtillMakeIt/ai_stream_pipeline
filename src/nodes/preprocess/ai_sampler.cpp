@@ -32,6 +32,8 @@ bool AiSamplerNode::configureImpl(const std::string& node_id,
 
 bool AiSamplerNode::onStartup() {
     last_arrival_ms_ = -1;
+    peak_pts_ms_ = -1;
+    media_time_ms_ = 0;
     sample_time_ms_ = 0;
     LOG_INFO_FMT("[AiSampler] Started (enabled={}, detector={})",
                  enabled_, detector_node_);
@@ -61,12 +63,23 @@ void AiSamplerNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         const auto arrival_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         const int64_t pts_ms = std::max<int64_t>(0, frame->timestamp_ms);
-        if (last_arrival_ms_ >= 0) {
-            sample_time_ms_ += last_pts_ms_ >= 0 && pts_ms > last_pts_ms_
-                ? pts_ms - last_pts_ms_ : arrival_ms - last_arrival_ms_;
+        // B 帧按解码顺序到达时 PTS 会反复回退。只累计越过高水位的增量，
+        // 回退期间采用到达时间，恢复时取两者较大值，避免重复计时。
+        if (last_arrival_ms_ < 0) {
+            peak_pts_ms_ = pts_ms;
+        } else if (!pts_ms || peak_pts_ms_ < 0 || peak_pts_ms_ - pts_ms > 1000) {
+            sample_time_ms_ += arrival_ms - last_arrival_ms_;
+            peak_pts_ms_ = pts_ms ? pts_ms : -1;
+            media_time_ms_ = sample_time_ms_;
+        } else if (pts_ms > peak_pts_ms_) {
+            media_time_ms_ += pts_ms - peak_pts_ms_;
+            peak_pts_ms_ = pts_ms;
+            // 媒体时钟追赶回退期间的到达时间时，采样时钟也要继续前进。
+            sample_time_ms_ = std::max(sample_time_ms_ + (arrival_ms - last_arrival_ms_),
+                                       media_time_ms_);
+        } else {
+            sample_time_ms_ += arrival_ms - last_arrival_ms_;
         }
-        // 首帧可以从 0 开始。中途缺失时间戳时，恢复后的首帧重新建立基准。
-        last_pts_ms_ = (pts_ms > 0 || last_arrival_ms_ < 0) ? pts_ms : -1;
         last_arrival_ms_ = arrival_ms;
         frame->ai_sample = core::InferenceScheduler::instance().shouldRun(
             pipelineId(), detector_node_, sample_time_ms_);
