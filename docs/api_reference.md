@@ -490,6 +490,7 @@ video_target = min_fps
 |---|---|---|
 | `AI_STREAM_MAX_PIPELINES` | `16` | 容量准入的最大并行路数；`<=0` 关闭路数限制 |
 | `AI_STREAM_MALLOC_TRIM_INTERVAL_S` | `300` | glibc 定期归还空闲内存页的间隔（秒）。监控线程观测到运行中的管线数降至零时额外回收一次。`<=0` 同时关闭两种回收。 |
+| `MALLOC_ARENA_MAX` | 由 glibc 决定 | glibc 启动时读取的进程级分配区数量上限。若频繁启停多路视频后 RSS 持续升高，可试用 `4`，同时观察吞吐量和队列丢包。 |
 | `AI_STREAM_MAX_NVENC_SESSIONS` | `12` | sink 硬件编码会话预算；`<=0` 不限制。超出后 sink 自动降级 libx264，不抢占已启动路 |
 | `AI_STREAM_MIN_FREE_GPU_MB` | `0` | 启动新管道要求的最小 GPU 空闲显存；`0` 默认关闭，GPU 部署建议设为 `512` |
 | `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，覆盖 detection_infer）；会串行推理并关闭 CUDA Graph。relation 模型不依赖该开关，始终按模型配置进程内共享 |

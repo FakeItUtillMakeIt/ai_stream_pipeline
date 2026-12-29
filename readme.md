@@ -80,3 +80,10 @@ cmake --build build -j$(nproc)
 ## 启动方式 
 [export VLM_API_KEY=xxx]
 [AI_STREAM_API_TOKEN=yanfa] [AI_STREAM_IMPL_TOKEN=shishi] [AI_STREAM_BATCH_INFERENCE=1] [AI_STREAM_BATCH_MAX=8] [AI_STREAM_BATCH_WAIT_MS=25] ai_stream_server [ip] [port]
+
+### 多路视频的内存设置
+
+在使用 glibc 的 Linux 环境中，若反复启停管线后进程内存持续升高，可以在原后端启动命令前加上 `MALLOC_ARENA_MAX=4`。
+该变量限制 glibc 的内存分配区数量，影响整个后端进程。较小的上限可能增加线程竞争，建议对照相同路数的 FPS、丢包数和停流后的 RSS。去掉变量并重启即可恢复系统默认值。
+
+使用 NVDEC 且下游不需要主存 NV12 时，可在 FFmpeg 解码节点打开“输出NV12”和“仅保留 GPU NV12”，关闭“输出BGR”。已有管线默认保留主存输出。详见[解码与画面叠加配置](docs/api_reference.md#nvdec-解码和画面叠加)。
