@@ -54,6 +54,28 @@ const num = (v: unknown): number => {
   return Number.isFinite(n) ? n : 0;
 };
 
+// 系统 CPU 是整机百分比，进程 CPU 每 100% 才代表一核。缺测和真实的 0 分开显示。
+export function validMetric(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+export function processCpuText(percent: unknown): string {
+  return validMetric(percent) ? `${(percent / 100).toFixed(1)} 核` : '—';
+}
+
+export function validUtilization(percent: unknown): percent is number {
+  return validMetric(percent) && percent <= 100;
+}
+
+export function utilizationText(percent: unknown): string {
+  return validUtilization(percent) ? `${percent}%` : '—';
+}
+
+export function gpuMemoryText(mb: unknown): string {
+  if (!validMetric(mb)) return '—';
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GiB` : `${mb} MiB`;
+}
+
 /** 节点数组里取媒体面 sink 的 FPS；没有 sink 节点返回 undefined（显示“—”而非 0） */
 export function pickSinkFps(nodes: any[] | undefined): number | undefined {
   if (!Array.isArray(nodes)) return undefined;

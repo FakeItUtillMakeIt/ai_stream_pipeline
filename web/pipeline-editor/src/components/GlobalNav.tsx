@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, ApiSettings } from '../api/client';
-import { useRuntimeStats } from '../hooks/useRuntimeStats';
+import { gpuMemoryText, processCpuText, useRuntimeStats } from '../hooks/useRuntimeStats';
 
 export type NavView = 'editor' | 'impl' | 'wall' | 'preview' | 'alerts';
 
@@ -8,10 +8,6 @@ interface HealthState {
   api: boolean;
   hls: boolean;
   rtmp: boolean;
-}
-
-function gpuText(mb: number): string {
-  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`;
 }
 
 export default function GlobalNav({ settings, view, role, onNavigate }: {
@@ -22,8 +18,6 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
 }) {
   const [health, setHealth] = useState<HealthState>({ api: false, hls: false, rtmp: false });
   const { system, error } = useRuntimeStats(settings, view === 'impl' ? 2000 : 5000);
-  const cpu = Number(system?.process_cpu_percent ?? system?.cpu_percent);
-  const gpu = Number(system?.gpu_memory_mb);
 
   useEffect(() => {
     let alive = true;
@@ -69,8 +63,8 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
         {pill('API', health.api, '后端 /health')}
         {pill('HLS', health.hls, 'mediamtx HLS 127.0.0.1:8888')}
         {pill('RTMP', health.rtmp, 'mediamtx RTMP 127.0.0.1:1935')}
-        <span className="gnav-metric">CPU {!error && Number.isFinite(cpu) ? (cpu / 100).toFixed(1) + ' 核' : '—'}</span>
-        <span className="gnav-metric">GPU {!error && gpu >= 0 ? gpuText(gpu) : '—'}</span>
+        <span className="gnav-metric" title="后端进程 CPU 占用">进程 CPU {error ? '—' : processCpuText(system?.process_cpu_percent)}</span>
+        <span className="gnav-metric" title="优先使用进程 NvMap 数据，缺失时使用 CUDA 设备总占用">显存 {error ? '—' : gpuMemoryText(system?.gpu_memory_mb)}</span>
       </div>
       <span className="gnav-role">{role === 'dev' ? '研发' : role === 'impl' ? '实施' : role === 'anon' ? '未授权' : '连接中…'}</span>
     </div>

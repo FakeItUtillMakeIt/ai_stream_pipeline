@@ -405,7 +405,16 @@ relation 节点额外做了两项保护：
 部署 16 路时还应结合 `AI_STREAM_MAX_PIPELINES`、`AI_STREAM_MIN_FREE_GPU_MB`
 做准入。
 
-`gpu_util_percent=-1` 表示当前平台不可读。Jetson 走 sysfs，x86 优先动态加载 NVML，不依赖硬链接。
+资源指标位于 `system` 对象中。
+
+| 字段 | 统计范围和单位 |
+|---|---|
+| `cpu_percent` | 系统所有逻辑核的平均使用率，取值 0 到 100。 |
+| `process_cpu_percent` | 后端进程占用的 CPU 时间，100 对应 1 个逻辑核。例如 196 表示约 1.96 核。 |
+| `gpu_util_percent` | 设备利用率，取值 0 到 100，-1 表示不可读。Jetson 使用 sysfs，x86 优先动态加载 NVML。 |
+| `gpu_memory_mb` | 显存占用，单位 MiB。优先读取本进程的 NvMap 数据。在无 NvMap 的 CUDA 设备上使用设备总显存减去可用显存，包含其他进程占用。-1 表示不可读。 |
+
+调度器、监控大屏和实施台分别使用这些字段。缺少进程数据时，无法从系统平均使用率推算出后端进程的占用核数。
 
 ### 角色化推理调度
 

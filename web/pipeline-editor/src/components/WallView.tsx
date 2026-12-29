@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
-import { useRuntimeStats, wallEncoderBadge, InferNodeStat } from '../hooks/useRuntimeStats';
+import { useRuntimeStats, wallEncoderBadge, InferNodeStat, gpuMemoryText, utilizationText, validUtilization } from '../hooks/useRuntimeStats';
 import { LivePlayer, MediaImg } from './Media';
 import './wall.css';
 
@@ -161,14 +161,14 @@ export default function WallView({ settings, onBack }: Props) {
   const maxDay = Math.max(1, ...daily.map((d) => d.count));
 
   const system = runtime.system || {};
-  const cpu = Number(system.cpu_percent || 0);
+  const cpu = runtime.error ? undefined : system.cpu_percent;
   const memUsed = Number(system.memory_used_mb || 0);
   const memTotal = Number(system.memory_total_mb || 0);
   const diskUsed = Number(system.disk_used_gb || 0);
   const diskTotal = Number(system.disk_total_gb || 0);
-  const gpu = Number(system.gpu_memory_mb || 0);
+  const gpu = runtime.error ? undefined : system.gpu_memory_mb;
   const gpuTotal = Number(system.gpu_memory_total_mb || 0);
-  const gpuUtil = Number(system.gpu_util_percent ?? -1);
+  const gpuUtil = runtime.error ? undefined : system.gpu_util_percent;
   const deviceModel = system.device_model || '—';
   const inferNodes = runtime.inferNodes;
   const batchWorkers = runtime.batchWorkers;
@@ -260,8 +260,8 @@ export default function WallView({ settings, onBack }: Props) {
           <section className="wall-panel wall-res">
             <div className="wall-panel-head"><span>系统资源</span><em>{deviceModel}</em></div>
             <div className="wall-res-row">
-              <div><span>CPU</span><b>{cpu}% · {Number(system.cpu_cores || 0)} 核</b></div>
-              <div className="wall-progress"><i style={{ width: `${cpu}%` }} /></div>
+              <div><span>系统 CPU</span><b>{utilizationText(cpu)} · {system.cpu_cores || '—'} 核</b></div>
+              <div className="wall-progress"><i style={{ width: `${validUtilization(cpu) ? cpu : 0}%` }} /></div>
             </div>
             <div className="wall-res-row">
               <div><span>内存</span><b>{mbText(memUsed)} / {mbText(memTotal)}</b></div>
@@ -275,13 +275,12 @@ export default function WallView({ settings, onBack }: Props) {
               <div>
                 <span>GPU</span>
                 <b>
-                  {gpuUtil >= 0 ? `${gpuUtil}% · ` : ''}
-                  {gpu >= 0 ? gbText(gpu / 1024) : '—'}
-                  {gpuTotal > 0 ? ` / ${gbText(gpuTotal / 1024)}` : ''}
+                  {utilizationText(gpuUtil)} · {gpuMemoryText(gpu)}
+                  {gpuTotal > 0 ? ` / ${gpuMemoryText(gpuTotal)}` : ''}
                 </b>
               </div>
               <div className="wall-progress">
-                <i style={{ width: `${gpuUtil >= 0 ? Math.min(100, gpuUtil) : pct(gpu, gpuTotal || 1)}%` }} />
+                <i style={{ width: `${validUtilization(gpuUtil) ? gpuUtil : 0}%` }} />
               </div>
             </div>
           </section>

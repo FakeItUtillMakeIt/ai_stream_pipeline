@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { MediaImg, LivePlayer, StreamVideo } from './Media';
 import type { LivePlayerStatus, LivePlayerMeta } from './Media';
 import { ApiSettings, api, listPipelines, PipelineInfo, startPipeline, stopPipeline } from '../api/client';
+import { gpuMemoryText, processCpuText, utilizationText, validMetric, validUtilization } from '../hooks/useRuntimeStats';
 
 export type PreviewTab = 'preview' | 'evidence' | 'metrics' | 'status';
 type Tab = PreviewTab;
@@ -43,8 +44,9 @@ interface MetricRow {
 
 interface MetricSample {
   ts: number;
-  cpu: number;
-  gpu: number;
+  processCpu?: number;  // 旧样本的 cpu 混用了系统与进程数据，不混入新趋势
+  gpu?: number;
+  gpuUtil?: number;
   mem?: number;   // 旧版本 localStorage 样本没有该字段
   active: number;
   fps: number | null;
@@ -165,8 +167,9 @@ function buildMetricSample(data: any, ts: number): MetricSample {
   const latency = rows.reduce((max, row) => Math.max(max, row.latencyMax ?? 0), 0) || null;
   return {
     ts,
-    cpu: numberValue(system.process_cpu_percent ?? system.cpu_percent),
-    gpu: numberValue(system.gpu_memory_mb),
+    processCpu: system.process_cpu_percent,
+    gpu: system.gpu_memory_mb,
+    gpuUtil: system.gpu_util_percent,
     mem: numberValue(system.memory_mb),
     active: numberValue(system.active_pipelines),
     fps,
@@ -1051,8 +1054,9 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                   <Kpi label="节点数" value={String(metricRows.length)} sub="有指标上报的节点" />
                   <Kpi label="总丢帧" value={String(totalDrops)} sub="累计 dropped_packets" tone={totalDrops > 0 ? 'warn' : 'ok'} />
                   <Kpi label="平均 FPS" value={avgFps != null ? avgFps.toFixed(1) : '—'} sub="仅统计 FPS > 0 的节点" />
-                  <Kpi label="CPU（进程）" value={system.process_cpu_percent != null ? `${(system.process_cpu_percent / 100).toFixed(1)} 核` : (system.cpu_percent != null ? `${system.cpu_percent}%` : '—')} sub="process_cpu_percent · 100=1核" />
-                  <Kpi label="GPU 专用内存" value={system.gpu_memory_mb != null && system.gpu_memory_mb >= 0 ? mbText(system.gpu_memory_mb) : '—'} sub="process NvMap · system.gpu_memory_mb" />
+                  <Kpi label="进程 CPU" value={processCpuText(system.process_cpu_percent)} sub={`系统 CPU ${utilizationText(system.cpu_percent)}`} />
+                  <Kpi label="GPU 利用率" value={utilizationText(system.gpu_util_percent)} sub="设备利用率" />
+                  <Kpi label="显存占用" value={gpuMemoryText(system.gpu_memory_mb)} sub="进程 NvMap 或 CUDA 设备总占用" />
                   <Kpi label="内存占用" value={system.memory_mb != null ? mbText(system.memory_mb) : '—'} sub="system.memory_mb · 进程 RSS" />
                 </div>
 
@@ -1075,15 +1079,21 @@ export default function PreviewView({ settings, initialId, initialTab, onBack, b
                 </div>
                 <div className="pv-trends">
                   <TrendCard
-                    title="CPU"
-                    value={lastTrend ? `${lastTrend.cpu}%` : '—'}
-                    values={trendSamples.map((sample) => sample.cpu)}
+                    title="进程 CPU"
+                    value={processCpuText(lastTrend?.processCpu)}
+                    values={trendSamples.map((sample) => sample.processCpu).filter(validMetric)}
                     color="var(--warn)"
                   />
                   <TrendCard
-                    title="GPU 显存"
-                    value={lastTrend ? mbText(lastTrend.gpu) : '—'}
-                    values={trendSamples.map((sample) => sample.gpu)}
+                    title="GPU 利用率"
+                    value={utilizationText(lastTrend?.gpuUtil)}
+                    values={trendSamples.map((sample) => sample.gpuUtil).filter(validUtilization)}
+                    color="var(--ok)"
+                  />
+                  <TrendCard
+                    title="显存占用"
+                    value={gpuMemoryText(lastTrend?.gpu)}
+                    values={trendSamples.map((sample) => sample.gpu).filter(validMetric)}
                     color="var(--primary)"
                   />
                   <TrendCard

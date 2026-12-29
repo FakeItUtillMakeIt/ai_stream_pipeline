@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo, buildPipeline, startPipeline, stopPipeline } from '../api/client';
-import { useRuntimeStats, EncoderBadge } from '../hooks/useRuntimeStats';
+import { useRuntimeStats, utilizationText, EncoderBadge } from '../hooks/useRuntimeStats';
 import { PipelineDoc, getPath, setPath, deletePath, Overrides, TemplateDef, detectOverrides } from '../types';
 import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
 import { RULE_SCHEMA, defaultAlarmCode } from '../schema/ruleSchema';
@@ -163,11 +163,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   const [tpls, setTpls] = useState<{ name: string; version: string; description: string }[]>([]);
   const [pickTpl, setPickTpl] = useState<{ name: string; version: string; description: string }[] | null>(null);
   const [viewMode, setViewMode] = useState<'card' | 'list'>(() => (localStorage.getItem('implViewMode') === 'list' ? 'list' : 'card'));
-  const sys = {
-    ok: !!runtime.system && !runtime.error,
-    cpu: Number(runtime.system?.cpu_percent) || 0,
-    gpu: Number(runtime.system?.gpu_memory_mb ?? -1),
-  };
+  const system = runtime.error ? undefined : runtime.system;
   const [fStatus, setFStatus] = useState('all');   // all|running|load_failed|pending
   const [fPush, setFPush] = useState('all');        // all|on|off
   const [fQ, setFQ] = useState('');
@@ -506,9 +502,9 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
         运行中 <b style={{ color: 'var(--ok)' }}>{insts.filter((i) => i.info.state === 'running').length}</b> ·
         异常 <b style={{ color: 'var(--err)' }}>{insts.filter((i) => i.info.state === 'load_failed').length}</b> ·
         待部署 <b style={{ color: 'var(--muted)' }}>{insts.filter((i) => i.info.state !== 'running' && i.info.state !== 'load_failed').length}</b>
-        · API <b style={{ color: sys.ok ? 'var(--ok)' : 'var(--err)' }}>{sys.ok ? '正常' : '异常'}</b>
-        · CPU <b>{(sys.cpu / 100).toFixed(1)} 核</b>
-        · GPU <b>{sys.gpu >= 0 ? (sys.gpu >= 1024 ? `${(sys.gpu / 1024).toFixed(1)} GB` : `${sys.gpu} MB`) : '—'}</b>
+        · API <b style={{ color: system ? 'var(--ok)' : 'var(--err)' }}>{system ? '正常' : '异常'}</b>
+        · 系统 CPU <b>{utilizationText(system?.cpu_percent)}</b>
+        · GPU 利用率 <b>{utilizationText(system?.gpu_util_percent)}</b>
       </div>
 
       <div className="impl-filter">
