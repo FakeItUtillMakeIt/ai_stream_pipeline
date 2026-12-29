@@ -7,6 +7,7 @@
 #include <map>
 #include <vector>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <atomic>
 #include <httplib.h>
@@ -105,7 +106,10 @@ private:
     // 当前运行时已知管线（sync: pipelines_ / async: manager）
     bool isKnownPipeline(const std::string& pipeline_id);
     // 从 build 请求体抽取 play_url / evidence 目录，登记到 meta_
-    void extractMeta(const std::string& pipeline_id, const nlohmann::json& body);
+    void extractMeta(const std::string& pipeline_id, const nlohmann::json& body,
+                     const std::string& revision = {});
+    std::string configRevision(const std::string& id);
+    bool checkRevision(const std::string& id, nlohmann::json& body, httplib::Response& res);
 
     // 同步模式实现
     void handlePipelineBuildSync(const httplib::Request& req, httplib::Response& res);
@@ -124,6 +128,7 @@ private:
     void handlePipelineStatusAsync(const httplib::Request& req, httplib::Response& res);
 
     // 健康检查
+    nlohmann::json readiness();
     void handleHealth(const httplib::Request& req, httplib::Response& res);
 
     // Agent 反向代理：仅 /agent/chat、/agent/confirm、/agent/health 白名单
@@ -133,7 +138,7 @@ private:
     // ===== 请求持久化 / 掉线重启恢复 =====
     // 记录一次平台请求。build 会把请求体存成配置文件，其余动作复用同一路径。
     bool recordRequest(const std::string& action, const std::string& pipeline_id,
-                       const nlohmann::json* build_body = nullptr);
+                       const nlohmann::json* build_body = nullptr, bool clear_draft = true);
     std::string syncAdmissionError();
     // 按每个 ID 的最后一次成功操作恢复。
     void recoverFromState();
@@ -165,6 +170,12 @@ private:
     // 每管道运行时元数据（play_url / evidence 目录），供预览页
     std::map<std::string, PipelineMeta> meta_;
     std::mutex meta_mutex_;
+    // 同时发布配置与版本，读请求不必等待模型加载。
+    std::shared_mutex config_mutex_;
+    std::mutex recovery_mutex_;
+    enum class Recovery { Failed, Loading, Starting };
+    std::map<std::string, Recovery> recovery_;
+    bool restoring_ = true;
 
     std::thread server_thread_;
     std::atomic<bool> running_{false};

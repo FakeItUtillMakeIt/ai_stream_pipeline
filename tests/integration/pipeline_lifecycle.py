@@ -79,6 +79,123 @@ class PipelineLifecycle(unittest.TestCase):
             self.assertEqual(response.code, expected, data)
             return data
 
+    def test_guarded_configuration_and_draft_conflicts(self):
+        for asynchronous in (False, True):
+            name = "edit-" + str(asynchronous)
+            with self.subTest(asynchronous=asynchronous), self.server(asynchronous):
+                code = 202 if asynchronous else 200
+                built = self.request("build", dict(config(name), expected_revision=""), code)
+                if asynchronous:
+                    self.wait_for(name, state="stopped")
+                revision = self.revision(name)
+                self.assertEqual(built["config_revision"], revision)
+                opts = dict(expected_revision=revision, expected_draft_revision="")
+                draft = dict(config(name), template_name="editor")
+                saved = self.request("save-config", dict(draft, **opts))
+                self.assertTrue(saved["draft_revision"])
+                self.request("save-config", dict(config(name), **opts), 409)
+                self.request("build", dict(config(name), replace=True, **opts), 409)
+                replacement = dict(config(name), replace=True, expected_revision=revision)
+                newer = self.request("build", replacement, code)
+                if asynchronous:
+                    self.wait_for(name, state="stopped")
+                stale = self.request("build", replacement, 409)
+                self.assertEqual(stale["code"], "revision_conflict")
+                self.assertEqual(self.request("get-config?id=" + name), draft)
+                details = self.request("get-config?with_revision=1&id=" + name)
+                self.assertEqual(details["config_revision"], newer["config_revision"])
+                self.assertEqual(details["draft_revision"], saved["draft_revision"])
+                final = dict(draft, replace=True, expected_revision=details["config_revision"],
+                             expected_draft_revision=details["draft_revision"])
+                self.request("build", final, code)
+                if asynchronous:
+                    self.wait_for(name, state="stopped")
+                result = self.request("get-config?with_revision=1&id=" + name)
+                self.assertEqual(result["draft_revision"], "")
+                self.assertNotIn("expected_revision", result)
+                self.assertNotIn("expected_draft_revision", result)
+
+    def test_simultaneous_replacements_have_one_winner(self):
+        with self.server():
+            self.request("build", config("race"))
+            rev = self.revision("race")
+
+            def replace(label):
+                body = dict(config("race"), replace=True, template_name=label, expected_revision=rev)
+                req = urllib.request.Request(self.base + "build", data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer test"})
+                try:
+                    with self.client.open(req, timeout=5) as response:
+                        return response.code
+                except urllib.error.HTTPError as error:
+                    error.close()
+                    return error.code
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                codes = list(pool.map(replace, ["a", "b"]))
+            self.assertEqual(sorted(codes), [200, 409])
+            self.assertEqual(self.request("get-config?id=race")["template_name"], "ab"[codes.index(200)])
+
+    def wait_ready_state(self, expected):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            result = self.request("/health")["recovery"]
+            if result["status"] == expected:
+                return self.request("/ready", expected=200 if expected == "ready" else 503)
+            time.sleep(0.025)
+        self.fail(f"expected {expected}, got {result}")
+
+    def test_readiness_after_missing_config_and_repair(self):
+        with self.server():
+            self.assertEqual(self.wait_ready_state("ready")["status"], "ready")
+            self.request("build", config("missing"))
+        next((self.state / "pipelines").glob("*.json")).unlink()
+        for asynchronous in [False, True]:
+            with self.subTest(asynchronous=asynchronous), self.server(asynchronous):
+                self.assertEqual(self.request("/health")["status"], "healthy")
+                self.assertEqual(self.wait_ready_state("degraded"),
+                                 {"status": "degraded", "pending": 0, "failed": 1})
+                self.assertEqual(self.request("/health")["recovery"]["failed"], 1)
+        with self.server():
+            self.request("build", config("missing"))
+            self.assertEqual(self.wait_ready_state("ready")["status"], "ready")
+
+    def test_evidence_filter_precedes_pagination(self):
+        doc = config("camera")
+        doc["graph"]["nodes"].append({"id": "ev", "type": "evidence", "params": {
+            "video": {"output_dir": "video"}, "snapshot": {"enabled": True, "output_dir": "snap"},
+            "rollover": {"retention_hours": 0},
+        }})
+        doc["graph"]["edges"].append({"from": "tee", "to": "ev"})
+        with self.server():
+            self.request("build", doc)
+            for folder in ["video", "snap"]:
+                (self.root / folder / "camera").mkdir(parents=True, exist_ok=True)
+            old = self.root / "snap/camera/person_intrusion_20261228_230000.jpg"
+            old.touch()
+            os.utime(old, (1000, 1000))
+            for i in range(60):
+                file = self.root / f"video/camera/fighting_20261229_100000_{i:03}.mp4"
+                file.touch()
+                os.utime(file, (2000, 2000))
+            path = "../evidence/list?pipeline=camera&limit=60"
+            first = self.request(path)
+            self.assertEqual(first["total"], 61)
+            self.assertTrue(first["has_more"])
+            self.assertEqual(len(first["files"]), 60)
+            self.assertEqual(first["files"], self.request(path)["files"])
+            for query in ("&category=snapshot", "&offset=60",
+                          "&q=" + urllib.parse.quote("人员入侵"), "&kind=image&to=1000000"):
+                result = self.request(path + query)
+                self.assertEqual([item["name"] for item in result["files"]], [old.name])
+                self.assertFalse(result["has_more"])
+            self.assertEqual(self.request(path + "&category=video&kind=image")["total"], 0)
+            self.request(path + "&category=invalid", expected=400)
+            self.request(path + "&offset=-1", expected=400)
+            (self.root / "snap/camera/helmet_20261228_200000.jpg").touch()
+            legacy = self.request(path + "&q=" + urllib.parse.quote("未戴安全帽"))
+            self.assertEqual(legacy["total"], 1)
+
     def test_crash_recover_and_concurrent_readers(self):
         name = "restart-test"
         with self.server() as proc:
@@ -229,6 +346,7 @@ class PipelineLifecycle(unittest.TestCase):
         with self.server(limit=1):
             self.wait_for("camera A", running=True)
             self.wait_for("camera_A", running=False)
+            self.assertEqual(self.wait_ready_state("degraded")["failed"], 1)
             self.request("start", {"id": "camera_A"}, 503)
 
     def test_failed_journal_write_keeps_old_deployment(self):
@@ -288,6 +406,7 @@ class PipelineLifecycle(unittest.TestCase):
             self.assertEqual(self.request("get-config?id=flat"), config("flat"))
         with self.server(asynchronous=True, limit=1):
             self.wait_for("flat", state="running")
+            self.wait_ready_state("ready")
         # 旧版保存的扁平文件也必须可恢复，内容 ID 不匹配的配置不得串用。
         path = self.state / "pipelines" / "old.json"
         path.write_text(json.dumps(dict(config("old")["graph"], id="old")))

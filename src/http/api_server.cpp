@@ -18,6 +18,9 @@
 #include <filesystem>
 #include <cctype>
 #include <fstream>
+#include <sys/stat.h>
+#include <limits>
+#include <charconv>
 #include <sstream>
 #include <deque>
 #include <iterator>
@@ -152,8 +155,20 @@ ApiServer::~ApiServer() {
 }
 
 bool ApiServer::recordRequest(const std::string& action, const std::string& id,
-                              const json* body) {
-    if (reqlog_ && reqlog_->record(action, id, body)) return true;
+                              const json* body, bool clear_draft) {
+    std::unique_lock<std::shared_mutex> deleting(config_mutex_, std::defer_lock);
+    if (action == "delete") deleting.lock();
+    if (reqlog_ && reqlog_->record(action, id, body, clear_draft)) {
+        {
+            std::lock_guard<std::mutex> recovery(recovery_mutex_);
+            recovery_.erase(id); // 人工操作已成功，启动时的目标已被替代。
+        }
+        if (action == "delete") {
+            std::lock_guard<std::mutex> lock(meta_mutex_);
+            meta_.erase(id);
+        }
+        return true;
+    }
     LOG_ERROR_FMT("[RequestLog] Failed to persist {} for '{}'", action, id);
     return false;
 }
@@ -188,6 +203,15 @@ void ApiServer::recoverFromState() {
     }
 
     int rebuilt = 0, started = 0, skipped = 0;
+    const auto track = [this](const std::string& id, Recovery state) {
+        std::lock_guard<std::mutex> lock(recovery_mutex_);
+        recovery_[id] = state;
+    };
+    const auto completed = [this](const std::string& id) {
+        std::lock_guard<std::mutex> lock(recovery_mutex_);
+        recovery_.erase(id);
+        return true;
+    };
     for (const auto& st : states) {
         // 已销毁的管道不复活
         if (st.action == "delete") {
@@ -195,6 +219,7 @@ void ApiServer::recoverFromState() {
             skipped++;
             continue;
         }
+        track(st.id, Recovery::Failed);
         json cfg = reqlog_->configFor(st.id);
         if (cfg.is_null() || !cfg.is_object() || !cfg.contains("graph")) {
             LOG_WARN_FMT("[Recover] '{}' 配置文件无效，跳过：{}", st.id, st.config);
@@ -206,10 +231,19 @@ void ApiServer::recoverFromState() {
 
         try {
             if (async_mode_ && manager_) {
-                if (!manager_->hasPipeline(st.id))
-                    manager_->loadPipelineFromJsonAsync(cfg);
-                if (should_start)
-                    manager_->startPipelineAsync(st.id);
+                if (!manager_->hasPipeline(st.id) && manager_->loadPipelineFromJsonAsync(cfg).empty()) {
+                    ++skipped;
+                    continue;
+                }
+                track(st.id, should_start ? Recovery::Starting : Recovery::Loading);
+                // 启动任务成功时直接确认，即使短视频在第一次探测前已播放完毕。
+                if (should_start && !manager_->startPipelineAsync(st.id, [completed, id = st.id] {
+                        return completed(id);
+                    })) {
+                    track(st.id, Recovery::Failed);
+                    ++skipped;
+                    continue;
+                }
             } else {
                 std::shared_ptr<core::Pipeline> pipeline;
                 {
@@ -230,7 +264,9 @@ void ApiServer::recoverFromState() {
                 const auto error = should_start ? syncAdmissionError() : std::string();
                 if (should_start && (!error.empty() || !pipeline->start())) {
                     LOG_WARN_FMT("[Recover] '{}' 启动失败 {}", st.id, error);
-                    should_start = false;   // 启动没成功，不计入 started
+                    should_start = false;
+                } else {
+                    completed(st.id);
                 }
             }
             rebuilt++;
@@ -244,6 +280,39 @@ void ApiServer::recoverFromState() {
         }
     }
     LOG_INFO_FMT("[Recover] 完成：重建 {}（含启动 {}），跳过 {}", rebuilt, started, skipped);
+}
+
+static std::string nextRevision() {
+    static std::atomic<uint64_t> sequence{0};
+    return std::to_string(std::chrono::system_clock::now().time_since_epoch().count())
+         + "-" + std::to_string(++sequence);
+}
+
+std::string ApiServer::configRevision(const std::string& id) {
+    std::lock_guard<std::mutex> lock(meta_mutex_);
+    auto it = meta_.find(id);
+    return it == meta_.end() ? "" : it->second.config_revision;
+}
+
+bool ApiServer::checkRevision(const std::string& id, json& body, httplib::Response& res) {
+    for (const auto* key : {"expected_revision", "expected_draft_revision"}) {
+        if (!body.contains(key)) continue;
+        if (!body[key].is_string()) {
+            res.status = 400;
+            res.set_content(json{{"error", std::string(key) + " must be a string"}}.dump(), "application/json");
+            return false;
+        }
+        const bool draft = std::string(key) == "expected_draft_revision";
+        const auto current = draft ? reqlog_->draftRevision(id) : configRevision(id);
+        if (body[key] != current) {
+            res.status = 409;
+            res.set_content(json{{"error", draft ? "服务器草稿已变更" : "部署配置已变更"},
+                                 {"code", "revision_conflict"}}.dump(), "application/json");
+            return false;
+        }
+        body.erase(key);
+    }
+    return true;
 }
 
 void ApiServer::handleSaveConfig(const httplib::Request& req, httplib::Response& res) {
@@ -262,13 +331,23 @@ void ApiServer::handleSaveConfig(const httplib::Request& req, httplib::Response&
             res.set_content(R"({"error":"RequestLog unavailable"})", "application/json");
             return;
         }
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        std::unique_lock<std::shared_mutex> guard(config_mutex_);
+        if (manager_ && manager_->status(pipeline_id).state == core::AsyncPipelineManager::PipelineState::LOADING) {
+            res.status = 409;
+            res.set_content(R"({"error":"管道正在构建，请稍后重试"})", "application/json");
+            return;
+        }
+        if (!checkRevision(pipeline_id, body, res)) return;
         std::string path = reqlog_->saveDraft(pipeline_id, body);
         if (path.empty()) {
             res.status = 500;
             res.set_content(R"({"error":"Failed to write config"})", "application/json");
             return;
         }
-        json response = {{"status", "ok"}, {"id", pipeline_id}, {"config", path}};
+        json response = {{"status", "ok"}, {"id", pipeline_id}, {"config", path},
+                         {"config_revision", configRevision(pipeline_id)},
+                         {"draft_revision", reqlog_->draftRevision(pipeline_id)}};
         res.set_content(response.dump(), "application/json");
         LOG_INFO_FMT("Pipeline '{}' config saved to {}", pipeline_id, path);
     } catch (const std::exception& e) {
@@ -285,10 +364,15 @@ void ApiServer::handleGetConfig(const httplib::Request& req, httplib::Response& 
     if (!reqlog_) {
         res.status = 500; res.set_content(R"({"error":"RequestLog unavailable"})", "application/json"); return;
     }
+    std::shared_lock<std::shared_mutex> guard(config_mutex_);
     json cfg = reqlog_->configFor(id, req.get_param_value("deployed") != "1");
     if (cfg.is_null() || !cfg.is_object() || !cfg.contains("graph")) {
         res.status = 404; res.set_content(json{{"error", "config not found"}, {"id", id}}.dump(), "application/json");
         return;
+    }
+    if (req.get_param_value("with_revision") == "1") {
+        cfg["config_revision"] = configRevision(id);
+        cfg["draft_revision"] = reqlog_->draftRevision(id);
     }
     res.set_content(cfg.dump(), "application/json");
 }
@@ -558,7 +642,7 @@ void ApiServer::handleTemplatesDelete(const httplib::Request& req, httplib::Resp
     res.set_content(json{{"status", "ok"}, {"name", name}}.dump(), "application/json");
 }
 
-void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
+void ApiServer::extractMeta(const std::string& pipeline_id, const json& body, const std::string& revision) {
     PipelineMeta m;
     try {
         if (body.contains("graph") && body["graph"].contains("nodes") && body["graph"]["nodes"].is_array()) {
@@ -623,9 +707,7 @@ void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
     }
     std::lock_guard<std::mutex> lk(meta_mutex_);
     // 部署或服务恢复时换版本。单独保存草稿不影响运行中的实例。
-    static std::atomic<uint64_t> revision{0};
-    m.config_revision = std::to_string(std::chrono::system_clock::now().time_since_epoch().count())
-                      + "-" + std::to_string(++revision);
+    m.config_revision = revision.empty() ? nextRevision() : revision;
     meta_[pipeline_id] = std::move(m);
 }
 
@@ -794,74 +876,100 @@ void ApiServer::handleEvidenceList(const httplib::Request& req, httplib::Respons
         auto it = meta_.find(id);
         if (it != meta_.end()) m = it->second;
     }
-    json files = json::array();
-    std::error_code ec;
+    const auto category = req.get_param_value("category");
+    const auto kind = req.get_param_value("kind");
+    const auto lower = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return text;
+    };
+    const auto query = lower(req.get_param_value("q"));
+    std::vector<std::string> prefixes;
+    if (!query.empty()) {
+        for (const auto& rule : core::alertRules())
+            if (lower(rule.label).find(query) != std::string::npos) prefixes.push_back(rule.type + "_");
+        // 与旧版证据文件的标签兼容，保留新目录中相同中文名称的所有规则。
+        static const std::pair<const char*, const char*> aliases[] = {
+            {"child_near_wall_", "儿童靠近边界"}, {"loitering_", "人员徘徊"},
+            {"climb_", "攀爬"}, {"helmet_", "未戴安全帽"}, {"work_clothes_", "未穿工作服"},
+            {"phone_", "玩手机"}, {"safety_belt_", "未系安全带"}, {"sleeping_", "睡岗"},
+        };
+        for (const auto& [prefix, label] : aliases)
+            if (std::string(label).find(query) != std::string::npos) prefixes.emplace_back(prefix);
+    }
+    const auto number = [&](const char* key, int64_t& out) {
+        const auto text = req.get_param_value(key);
+        if (text.empty()) return true;
+        const auto p = std::from_chars(text.data(), text.data() + text.size(), out);
+        return p.ec == std::errc{} && p.ptr == text.data() + text.size() && out >= 0;
+    };
+    int64_t limit = 0, offset = 0, from = 0, to = 0;
+    if (!number("limit", limit) || !number("offset", offset) || !number("from", from) ||
+        !number("to", to) || (to && to < from) ||
+        (category != "" && category != "all" && category != "snapshot" &&
+         category != "video" && category != "event")) {
+        res.status = 400;
+        res.set_content(R"({"error":"Invalid evidence filter or pagination"})", "application/json");
+        return;
+    }
+
+    // 先筛选，再用堆保留当前页所需的最新记录。未指定 limit 时兼容全量查询。
+    struct File {
+        size_t dir;
+        std::string name;
+        int64_t mtime;
+        int64_t size;
+    };
+    const auto newer = [](const File& a, const File& b) {
+        if (a.mtime != b.mtime) return a.mtime > b.mtime;
+        if (a.dir != b.dir) return a.dir < b.dir;
+        return a.name < b.name;
+    };
+    const uint64_t capacity = limit ? uint64_t(offset) + uint64_t(limit)
+                                    : std::numeric_limits<uint64_t>::max();
+    std::vector<File> matches;
+    size_t total = 0;
     for (size_t i = 0; i < m.evidence_dirs.size(); ++i) {
-        fs::path dir = fs::absolute(m.evidence_dirs[i], ec);  // 相对程序运行目录解析
-        if (!fs::is_directory(dir, ec)) continue;
-        for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            if (!entry.is_regular_file()) continue;
-            const std::string name = entry.path().filename().string();
-            json f;
-            f["dir_index"] = static_cast<int>(i);
-            f["name"] = name;
-            f["kind"] = evidenceKind(name);
-            // 目录用途分类（服务端登记，前端分组不依赖目录名）；缺登记时为空串。
-            f["category"] = i < m.evidence_dir_kinds.size()
-                ? m.evidence_dir_kinds[i] : std::string();
-            f["size"] = static_cast<long long>(entry.file_size(ec));
-            const auto ft = entry.last_write_time(ec);
-            if (!ec) {
-                const auto sctp = std::chrono::time_point_cast<std::chrono::milliseconds>(
-                    ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
-                f["mtime_ms"] = sctp.time_since_epoch().count();
-            } else {
-                f["mtime_ms"] = 0;
+        if (!category.empty() && category != "all" &&
+            (i >= m.evidence_dir_kinds.size() || m.evidence_dir_kinds[i] != category)) continue;
+        std::error_code ec;
+        const auto& dir = m.evidence_dirs[i];
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            auto name = it->path().filename().string();
+            if (!kind.empty() && kind != "all" && evidenceKind(name) != kind) continue;
+            if (!query.empty() && lower(name).find(query) == std::string::npos &&
+                std::none_of(prefixes.begin(), prefixes.end(), [&](const auto& prefix) {
+                    return name.rfind(prefix, 0) == 0;
+                })) continue;
+            struct stat st {};
+            if (::lstat(it->path().c_str(), &st) || !S_ISREG(st.st_mode)) continue;
+            const int64_t mtime = st.st_mtim.tv_sec * int64_t{1000} + st.st_mtim.tv_nsec / 1000000;
+            if ((from && mtime < from) || (to && mtime > to)) continue;
+            ++total;
+            File file{i, std::move(name), mtime, st.st_size};
+            if (matches.size() == capacity) {
+                if (!newer(file, matches.front())) continue;
+                std::pop_heap(matches.begin(), matches.end(), newer);
+                matches.pop_back();
             }
-            files.push_back(std::move(f));
+            matches.push_back(std::move(file));
+            std::push_heap(matches.begin(), matches.end(), newer);
         }
     }
-    std::sort(files.begin(), files.end(), [](const json& a, const json& b) {
-        return a.value("mtime_ms", (int64_t)0) > b.value("mtime_ms", (int64_t)0);
-    });
-
-    std::string kind = req.get_param_value("kind");
-    if (kind == "all") kind.clear();
-    std::string query = req.get_param_value("q");
-    std::transform(query.begin(), query.end(), query.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const int64_t from_ms = std::atoll(req.get_param_value("from").c_str());
-    const int64_t to_ms = std::atoll(req.get_param_value("to").c_str());
-    const int limit = req.get_param_value("limit").empty()
-        ? 0 : std::max(0, std::atoi(req.get_param_value("limit").c_str()));
-    const int offset = std::max(0, std::atoi(req.get_param_value("offset").c_str()));
-
-    json filtered = json::array();
-    for (const auto& f : files) {
-        if (!kind.empty() && f.value("kind", "") != kind) continue;
-        const int64_t mtime = f.value("mtime_ms", (int64_t)0);
-        if (from_ms > 0 && mtime < from_ms) continue;
-        if (to_ms > 0 && mtime > to_ms) continue;
-        if (!query.empty()) {
-            std::string name = f.value("name", "");
-            std::transform(name.begin(), name.end(), name.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (name.find(query) == std::string::npos) continue;
-        }
-        filtered.push_back(f);
-    }
-
-    const int total = static_cast<int>(filtered.size());
+    std::sort_heap(matches.begin(), matches.end(), newer);
     json page = json::array();
-    for (int i = offset; i < total && (limit <= 0 || static_cast<int>(page.size()) < limit); ++i) {
-        page.push_back(filtered[i]);
+    for (size_t i = static_cast<size_t>(offset); i < matches.size(); ++i) {
+        const auto& f = matches[i];
+        page.push_back({{"dir_index", f.dir}, {"name", f.name}, {"kind", evidenceKind(f.name)},
+                        {"category", f.dir < m.evidence_dir_kinds.size() ? m.evidence_dir_kinds[f.dir] : ""},
+                        {"size", f.size}, {"mtime_ms", f.mtime}});
     }
-    const bool has_more = offset + static_cast<int>(page.size()) < total;
+    const bool has_more = matches.size() < total;
 
     json resp = {
         {"pipeline", id},
         {"play_url", m.play_url},
-        {"files", page},
+        {"files", std::move(page)},
         {"total", total},
         {"has_more", has_more},
         {"retention_hours", m.retention_hours},
@@ -1247,6 +1355,11 @@ void ApiServer::setupRoutes() {
     });
 
     // 健康检查
+    server_.Get("/ready", [this](const auto&, auto& res) {
+        const auto result = readiness();
+        res.status = result["status"] == "ready" ? 200 : 503;
+        res.set_content(result.dump(), "application/json");
+    });
     server_.Get("/health", [this](const auto& req, auto& res) {
         handleHealth(req, res);
     });
@@ -1451,6 +1564,11 @@ void ApiServer::monitorSystemResources() {
 
 bool ApiServer::start(const std::string& host, int port) {
     if (running_.exchange(true)) return true;
+    {
+        std::lock_guard<std::mutex> lock(recovery_mutex_);
+        recovery_.clear();
+        restoring_ = true;
+    }
 
     // 同步和异步模式都只读已有传感器快照，不重复触发 GPU 采样或调度。
     history_thread_ = std::thread([this] {
@@ -1487,8 +1605,11 @@ bool ApiServer::start(const std::string& host, int port) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     // 服务就绪后，尝试按历史最后一条请求自动恢复（仅 start 才恢复）
-    if (server_.is_running())
+    if (server_.is_running()) {
         recoverFromState();
+        std::lock_guard<std::mutex> lock(recovery_mutex_);
+        restoring_ = false;
+    }
     return server_.is_running();
 }
 
@@ -1580,6 +1701,12 @@ void ApiServer::handlePipelineBuildSync(const httplib::Request& req, httplib::Re
             return;
         }
 
+        const bool clearDraft = roleOf(req) == "dev" &&
+            (body.contains("expected_draft_revision") || !body.contains("expected_revision"));
+        {
+            std::shared_lock<std::shared_mutex> guard(config_mutex_);
+            if (!checkRevision(pipeline_id, body, res)) return;
+        }
         std::shared_ptr<core::Pipeline> old;
         {
             std::lock_guard<std::mutex> lock(pipelines_mutex_);
@@ -1603,11 +1730,15 @@ void ApiServer::handlePipelineBuildSync(const httplib::Request& req, httplib::Re
             return;
         }
 
-        if (!recordRequest("build", pipeline_id, &body)) {
+        std::unique_lock<std::shared_mutex> guard(config_mutex_);
+        if (!recordRequest("build", pipeline_id, &body, clearDraft)) {
             res.status = 500;
             res.set_content(R"({"error":"Failed to persist pipeline configuration"})", "application/json");
             return;
         }
+        const auto revision = nextRevision();
+        extractMeta(pipeline_id, body, revision);
+        guard.unlock();
         if (old) old->stop();
         core::MetricsCollector::instance().reset(pipeline_id);
         pipeline->publishMetrics();
@@ -1619,11 +1750,11 @@ void ApiServer::handlePipelineBuildSync(const httplib::Request& req, httplib::Re
         json response = {
             {"status", "ok"},
             {"id", pipeline_id},
+            {"config_revision", revision},
             {"message", "Pipeline built successfully"}
         };
         res.set_content(response.dump(), "application/json");
         LOG_INFO_FMT("Pipeline '{}' built via API", pipeline_id);
-        extractMeta(pipeline_id, body);
     } catch (const std::exception& e) {
         res.status = 500;
         json err = {{"error", e.what()}};
@@ -1829,10 +1960,16 @@ void ApiServer::handlePipelineBuildAsync(const httplib::Request& req, httplib::R
             res.set_content(R"({"error":"Missing pipeline id or graph"})", "application/json");
             return;
         }
+        std::shared_lock<std::shared_mutex> guard(config_mutex_);
+        const bool clearDraft = roleOf(req) == "dev" &&
+            (body.contains("expected_draft_revision") || !body.contains("expected_revision"));
+        if (!checkRevision(id, body, res)) return;
+        const auto revision = nextRevision();
         const auto pipeline_id = manager_->loadPipelineFromJsonAsync(
-            body, body.value("replace", false), [this, id, body] {
-                if (!recordRequest("build", id, &body)) return false;
-                extractMeta(id, body);
+            body, body.value("replace", false), [this, id, body, revision, clearDraft] {
+                std::unique_lock<std::shared_mutex> guard(config_mutex_);
+                if (!recordRequest("build", id, &body, clearDraft)) return false;
+                extractMeta(id, body, revision);
                 return true;
             });
         if (pipeline_id.empty()) {
@@ -1846,6 +1983,7 @@ void ApiServer::handlePipelineBuildAsync(const httplib::Request& req, httplib::R
             {"status", "accepted"},
             {"id", pipeline_id},
             {"state", "loading"},
+            {"config_revision", revision},
             {"message", "Pipeline build submitted, poll /api/v1/pipeline/status for progress"}
         };
         res.set_content(response.dump(), "application/json");
@@ -2192,10 +2330,36 @@ void ApiServer::handleLogs(const httplib::Request& req, httplib::Response& res) 
 // 健康检查与指标
 // ==============================================================================
 
+json ApiServer::readiness() {
+    using State = core::AsyncPipelineManager::PipelineState;
+    std::lock_guard<std::mutex> lock(recovery_mutex_);
+    if (restoring_) return {{"status", "starting"}, {"pending", recovery_.size()}, {"failed", 0}};
+    size_t pending = 0, failed = 0;
+    for (auto it = recovery_.begin(); it != recovery_.end();) {
+        if (it->second != Recovery::Failed && manager_) {
+            const auto status = manager_->status(it->first);
+            if (status.state == State::LOAD_FAILED || status.state == State::UNKNOWN ||
+                !status.last_error.empty()) {
+                it->second = Recovery::Failed;
+            } else if (status.state != State::LOADING &&
+                       (it->second == Recovery::Loading || status.running)) {
+                it = recovery_.erase(it);
+                continue;
+            }
+        }
+        if (it->second == Recovery::Failed) ++failed;
+        else ++pending;
+        ++it;
+    }
+    const char* status = pending ? "starting" : failed ? "degraded" : "ready";
+    return {{"status", status}, {"pending", pending}, {"failed", failed}};
+}
+
 void ApiServer::handleHealth(const httplib::Request& /*req*/, httplib::Response& res) {
     try {
         json health = {
             {"status", "healthy"},
+            {"recovery", readiness()},
             {"mode", async_mode_ ? "async" : "sync"},
             {"timestamp", std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count()},

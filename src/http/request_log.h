@@ -30,9 +30,10 @@ class RequestLog {
 public:
     explicit RequestLog(std::string state_dir);
 
+    std::string draftRevision(const std::string& id) const;
     std::string saveDraft(const std::string& id, const nlohmann::json& body);
     bool record(const std::string& action, const std::string& id,
-                const nlohmann::json* build_body = nullptr);
+                const nlohmann::json* build_body = nullptr, bool clear_draft = true);
     nlohmann::json configFor(const std::string& id, bool prefer_draft = false) const;
 
     struct LastRecord {
