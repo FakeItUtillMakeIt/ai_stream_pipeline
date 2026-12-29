@@ -81,8 +81,8 @@ assert.ok(ball.includes("role === 'anon'"), '匿名角色不得渲染悬浮球')
 assert.ok(app.includes('const agentBall'), 'App 必须共享一个 agentBall');
 assert.equal(
   (app.match(/\{agentBall\}/g) || []).length,
-  5,
-  '悬浮球必须挂载到 wall/impl/alerts/preview/editor 五个业务视图',
+  3,
+  '悬浮球必须挂载到 大屏、实施台与告警中心共用外壳、编辑器三个挂载点',
 );
 const loginReturn = app.slice(app.indexOf('authEnabled && role'));
 assert.ok(
@@ -124,7 +124,7 @@ assert.ok(cards.includes('evidence_expired'), '报告卡必须展示证据过期
 assert.ok(cards.includes('evidence_expired_reason'), '报告卡必须展示证据过期原因');
 assert.ok(cards.includes('evidence'), '报告卡必须展示证据摘要');
 assert.ok(cards.includes('models_endpoint_unavailable'), '算法卡必须展示模型目录降级');
-assert.ok(cards.includes('tab=evidence'), '证据行必须链接到预览证据页');
+assert.ok(cards.includes('tab=evidence'), '证据行必须链接到告警中心证据库');
 assert.ok(!cards.includes('dangerouslySetInnerHTML'));
 
 // 未知类型必须有安全兜底
@@ -446,8 +446,8 @@ assert.ok(rendered.includes('证据已过期：查询范围超出证据保留期
 assert.ok(rendered.includes('证据摘要'), '报告卡必须渲染证据摘要');
 assert.ok(rendered.includes('模型目录接口不可用'), '算法卡必须渲染模型目录降级提示');
 assert.ok(
-  rendered.includes('href="#/preview?id=p%201&amp;tab=evidence"'),
-  '证据行必须链接到编码后的预览证据页',
+  rendered.includes('href="#/alerts?pipeline=p%201&amp;tab=evidence"'),
+  '证据行必须链接到编码后的告警中心证据库',
 );
 assert.ok(
   !rendered.includes('href="javascript:'),

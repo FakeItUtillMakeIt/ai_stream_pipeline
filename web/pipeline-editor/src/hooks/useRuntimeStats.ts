@@ -34,6 +34,10 @@ export interface PipelineRuntime {
   mediaFps?: number;
   stream?: ReturnType<typeof streamHealth>;
   sourceOnline?: boolean;
+  sourceFps?: number;
+  retries?: number;
+  loss?: number;
+  latency?: number;
   /** AI 实际推理 FPS：调度器各节点 actual_fps 之和（shouldRun 放行=实际
    *  执行；采样决策透传修复后无双重计数）；无调度节点 undefined */
   aiFps?: number;
@@ -141,7 +145,18 @@ export function mapMetrics(mt: any): RuntimeStats {
   const pipes = mt.pipelines && typeof mt.pipelines === 'object' ? mt.pipelines : {};
   for (const [id, list] of Object.entries(pipes)) {
     const ai = nodes.filter((n) => n.pipeline === id);
+    const rows = Array.isArray(list) ? list.filter(Boolean) : [];
+    const streams = rows.filter(n => n.type === 'rtsp_source' || n.type === 'rtmp_sink');
+    const source = streams.find(n => n.type === 'rtsp_source');
+    const total = streams.reduce((s, n) => s + num(n.total_packets), 0);
+    const drops = streams.reduce((s, n) => s + num(n.dropped_packets), 0);
+    const latencies = rows.map(n => n.avg_latency_ms ?? n.latency_ms?.avg).filter(validMetric);
     out.pipelines[id] = {
+      sourceFps: validMetric(source?.fps) ? source.fps : undefined,
+      retries: streams.some(n => validMetric(n.reconnect_attempts))
+        ? streams.reduce((s, n) => s + num(n.reconnect_attempts), 0) : undefined,
+      loss: total + drops > 0 ? 100 * drops / (total + drops) : undefined,
+      latency: latencies.length ? Math.max(...latencies) : undefined,
       stream: streamHealth(list),
       sourceOnline: Array.isArray(list)
         ? streamHealth(list.filter(n => n?.type === 'rtsp_source'))?.ok : undefined,

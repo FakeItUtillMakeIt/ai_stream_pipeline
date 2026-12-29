@@ -1,7 +1,7 @@
 import { forEachLimited } from '../api/request';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo, buildPipeline, startPipeline, stopPipeline } from '../api/client';
-import { useRuntimeStats, utilizationText, EncoderBadge } from '../hooks/useRuntimeStats';
+import { useRuntimeStats } from '../hooks/useRuntimeStats';
 import { PipelineDoc, getPath, setPath, deletePath, Overrides, TemplateDef, detectOverrides } from '../types';
 import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
 import { RULE_SCHEMA, defaultAlarmCode } from '../schema/ruleSchema';
@@ -10,7 +10,9 @@ import {
   collectModelCapabilities, ruleUnavailableReason, severityTone,
 } from '../schema/alertCatalog';
 import { LivePlayer } from './Media';
-import LogViewer from './LogViewer';
+import PipelineDetails from './PipelineDetails';
+import { alertsLink, detailsLink, parseRoute } from '../api/navigation';
+import { deviceState, publicAddress, states } from '../api/deviceHealth';
 import EditableCombo from './EditableCombo';
 
 const SOURCE_TYPES = ['file_source', 'rtsp_source'];
@@ -41,6 +43,7 @@ interface Inst {
   info: PipelineInfo;
   doc?: PipelineDoc;
   baseDoc?: PipelineDoc;
+  template?: string;
   sourceUrl: string;
   rules: { type: string; params: Record<string, unknown> }[];
   push: boolean;
@@ -53,7 +56,7 @@ interface Inst {
 interface EditState {
   mode: 'edit' | 'new';
   draft: PipelineDoc;        // 工作图（new=模板doc；edit=已载入管道doc）
-  origId: string;            // draft 原 id（new 时用于替换 url 里的实例名）
+  origId: string;            // 草稿来源的管道 ID
   ov: Overrides;             // 可改字段契约
   name: string;
   url: string;
@@ -103,22 +106,6 @@ function applyOverrides(base: PipelineDoc, ov: Overrides, e: { url: string; push
   return d;
 }
 
-// 用新 id 克隆：替换 id + 各 URL 里出现的旧 id
-function reId(doc: PipelineDoc, newId: string, oldId: string): PipelineDoc {
-  const d = clone(doc); d.id = newId;
-  if (oldId) {
-    const rep = (s: string) => s.split(oldId).join(newId);
-    for (const n of d.graph.nodes) {
-      for (const k of ['url', 'output_url', 'play_url']) {
-        if (typeof (n.params as any)[k] === 'string') (n.params as any)[k] = rep((n.params as any)[k]);
-      }
-    }
-  }
-  // 模板里的推流地址不一定含旧 id；必须按新实例名生成独立 stream key，
-  // 否则所有实例都会推到同一个 RTMP/HLS 地址，预览只剩最后一路。
-  return ensureInstanceSinkUrls(d, newId);
-}
-
 // 相对时间
 function relTime(ts: number): string {
   if (!ts) return '';
@@ -150,9 +137,11 @@ function CardPreview({ url }: { url: string }) {
   );
 }
 
-export default function ImplConsole({ settings, setSettings, role, onOpenPreview, onOpenAlerts, onBackToDev }: {
+export default function ImplConsole({ settings, setSettings, role, route, onDiagnose, onSelectionChange }: {
   settings: ApiSettings; setSettings: (s: ApiSettings) => void; role: 'dev' | 'impl' | 'anon' | 'unknown';
-  onOpenPreview: (id: string, tab?: 'preview' | 'evidence' | 'metrics') => void; onOpenAlerts: (id?: string) => void; onBackToDev: () => void;
+  route: ReturnType<typeof parseRoute>;
+  onDiagnose: (() => void) | null;
+  onSelectionChange: (id: string, uid?: string) => void;
 }) {
   const [insts, setInsts] = useState<Inst[]>([]);
   const runtime = useRuntimeStats(settings);
@@ -160,17 +149,20 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   const [operationError, setOperationError] = useState('');
   const [busy, setBusy] = useState<Record<string, string>>({});
   const [edit, setEdit] = useState<null | EditState>(null);
-  const [openDiag, setOpenDiag] = useState<Record<string, boolean>>({});
-  const [tpls, setTpls] = useState<{ name: string; version: string; description: string }[]>([]);
+  const [today, setToday] = useState<number>();
+  const [priority, setPriority] = useState(false);
+  const [compact, setCompact] = useState(() => localStorage.getItem('compactCards') === 'true');
+  const [menu, setMenu] = useState('');
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [showAddress, setShowAddress] = useState(false);
+  useEffect(() => { setShowAddress(false); }, [edit?.origId]);
   const [pickTpl, setPickTpl] = useState<{ name: string; version: string; description: string }[] | null>(null);
   const [viewMode, setViewMode] = useState<'card' | 'list'>(() => (localStorage.getItem('implViewMode') === 'list' ? 'list' : 'card'));
-  const system = runtime.error ? undefined : runtime.system;
-  const [fStatus, setFStatus] = useState('all');   // all|running|load_failed|pending
+  const [templateFilter, setTemplateFilter] = useState('');
+  const [fStatus, setFStatus] = useState('all');
   const [fPush, setFPush] = useState('all');        // all|on|off
   const [fQ, setFQ] = useState('');
   const [sel, setSel] = useState<Record<string, boolean>>({});
-  const [logsFor, setLogsFor] = useState<string | null>(null);   // 研发模式日志弹窗
-
   useEffect(() => { localStorage.setItem('implViewMode', viewMode); }, [viewMode]);
   const sync = useMemo(() => ({
     active: false, pending: false, queued: false, revisions: new Map<string, string>(),
@@ -181,10 +173,8 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
     if (!sync.active) return null;
     if (!r?.ok) { setErr('模板列表加载失败，请检查服务连接'); return null; }
     const t = Array.isArray(r.json?.templates) ? r.json.templates : [];
-    setTpls(t); return t;
+    return t;
   };
-  useEffect(() => { loadTpls(); /* eslint-disable-next-line */ }, [settings.baseUrl, settings.token]);
-
   const fetchSc = async (id: string) => {
     setInsts((prev) => prev.map((p) => (p.id === id ? { ...p, scBusy: true } : p)));
     const r = await api.selfcheck(settings, id).catch(() => null);
@@ -220,6 +210,9 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
         });
       });
 
+      const summary = api.alertsStats(settings).then(r => {
+        if (sync.active) setToday(r.ok ? r.json?.daily?.slice(-1)[0]?.count : undefined);
+      }).catch(() => { if (sync.active) setToday(undefined); });
       const recent = api.alertsRecent(settings).then(r => {
         if (sync.active && r.ok && r.json) {
           setInsts(prev => prev.map(p => ({ ...p, last: r.json[p.id] })));
@@ -231,7 +224,9 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
         if (!sync.active) return;
         if (c?.ok && Array.isArray(c.json?.graph?.nodes)) {
           const doc: PipelineDoc = { id: info.id, graph: c.json.graph };
-          const fields = { doc, baseDoc: clone(doc), ...derive(doc), loading: false };
+          const template = typeof c.json.template_name === 'string' ? c.json.template_name : undefined;
+          if (template) doc.template_name = template;
+          const fields = { template, doc, baseDoc: clone(doc), ...derive(doc), loading: false };
           if (info.config_revision) sync.revisions.set(info.id, info.config_revision);
           setInsts(prev => prev.map(p => p.id === info.id ? { ...p, ...fields } : p));
         } else {
@@ -239,7 +234,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
           setInsts(prev => prev.map(p => p.id === info.id ? { ...p, loading: false } : p));
         }
       });
-      await Promise.all([recent, configs]);
+      await Promise.all([recent, configs, summary]);
       if (probe && sync.active) {
         void forEachLimited(ps, 4, async info => { if (sync.active) await fetchSc(info.id); });
       }
@@ -270,8 +265,10 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
     setOperationError('');
     try {
       await action();
+      return true;
     } catch (e: any) {
       setOperationError(`${id} · ${e.message}`);
+      return false;
     } finally {
       setB(id, '');
       void applyList(true);
@@ -279,8 +276,8 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   };
   const doStart = (id: string) => runOperation(id, 'start', () => startPipeline(settings, id));
   const doStop = (id: string) => runOperation(id, 'stop', () => stopPipeline(settings, id));
-  const doDel = (id: string) => {
-    if (!window.confirm(`删除 ${id}？`)) return;
+  const doDel = (id: string, confirmed = false) => {
+    if (!confirmed && !window.confirm(`删除 ${id}？`)) return;
     return runOperation(id, 'del', async () => {
       const r = await api.del(settings, id);
       if (!r.ok) throw new Error(r.json?.error || `删除失败 (HTTP ${r.status})`);
@@ -289,7 +286,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   const doBuild = async (i: Inst, start = true) => {
     const doc = i.doc;
     if (!doc) return;
-    await runOperation(i.id, 'build', async () => {
+    return runOperation(i.id, 'build', async () => {
       await buildPipeline(settings, doc, true);
       if (start) await startPipeline(settings, i.id);
     });
@@ -302,9 +299,20 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
     const allRuleTypes = ov.alerts?.types || i.rules.map((r) => r.type);
     setEdit({ mode: 'edit', draft: clone(doc), origId: i.id, ov, name: i.id, url: i.sourceUrl, push: i.push, rules: clone(i.rules), allRuleTypes });
   };
+  const copyDevice = (i: Inst) => {
+    if (!i.doc) return;
+    const draft = clone(i.doc);
+    const ov = detectOverrides(draft);
+    let name = i.id + '_copy';
+    for (let n = 2; insts.some(row => row.id === name); n++) name = i.id + '_copy' + n;
+    setMenu('');
+    setOperationError('');
+    setEdit({ mode: 'new', draft, origId: i.id, ov, name, url: i.sourceUrl, push: i.push,
+      rules: clone(i.rules), allRuleTypes: ov.alerts?.types || i.rules.map(r => r.type) });
+  };
   const startNewFromTemplate = (tpl: TemplateDef) => {
     setOperationError('');
-    const doc = tpl.doc; const dv = derive(doc); const ov = tpl.overrides || {};
+    const doc = { ...tpl.doc, template_name: tpl.name }; const dv = derive(doc); const ov = tpl.overrides || {};
     const allRuleTypes = ov.alerts?.types || dv.rules.map((r) => r.type);
     let name = tpl.name; let n = 1; while (insts.some((i) => i.id === name)) { n++; name = tpl.name + '_' + n; }
     setEdit({ mode: 'new', draft: clone(doc), origId: doc.id, ov, name, url: dv.sourceUrl, push: dv.push, rules: clone(dv.rules), allRuleTypes });
@@ -329,22 +337,22 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
       .map((r) => ({ type: r.type, reason: ruleUnavailableReason(r.type, caps) }))
       .filter((x) => !!x.reason);
     if (blocked.length) {
-      setErr('存在未绑定模型的告警项，不能保存：' +
+      setOperationError('存在未绑定模型的告警项，不能保存：' +
         blocked.map((x) => `${ruleLabel(x.type)}（${x.reason}）`).join('；'));
       return;
     }
     const finalUrl = edit.url.trim();
     if (edit.ov.source_url && !finalUrl) {
-      setErr('拉流地址不能为空');
+      setOperationError('拉流地址不能为空');
       return;
     }
     let doc = applyOverrides(edit.draft, edit.ov, { ...edit, url: finalUrl });
-    if (edit.mode === 'new') {
-      doc = reId(doc, edit.name.trim(), edit.origId);
-    } else {
-      // 已有多路实例可能是旧版本创建的，共用同一 stream key；
-      // 重新保存时按当前实例名修正，保存一次即可迁移。
-      doc = ensureInstanceSinkUrls(doc, edit.name.trim());
+    // 只替换推流和播放地址的流名，保留拉流地址、主机名和鉴权参数。
+    if (edit.mode === 'new') doc.id = edit.name.trim();
+    ensureInstanceSinkUrls(doc, doc.id);
+    if (edit.mode === 'new' && insts.some(i => i.id === doc.id)) {
+      setOperationError('该设备名称已存在，请换一个名称');
+      return;
     }
     const replace = edit.mode === 'edit';
     await runOperation(doc.id, 'build', async () => {
@@ -413,27 +421,97 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   };
 
 
-  const shown = insts.filter((i) => {
-    if (fStatus === 'running' && i.info.state !== 'running') return false;
-    if (fStatus === 'load_failed' && i.info.state !== 'load_failed') return false;
-    if (fStatus === 'pending' && (i.info.state === 'running' || i.info.state === 'load_failed')) return false;
-    if (fPush === 'on' && !i.push) return false;
-    if (fPush === 'off' && i.push) return false;
-    if (fQ) { const q = fQ.toLowerCase(); if (!(i.id.toLowerCase().includes(q) || (i.sourceUrl || '').toLowerCase().includes(q))) return false; }
-    return true;
+  const current = insts.find(i => i.id === route.id);
+  const health = (i: Inst) => deviceState(i.info, runtime.pipelines[i.id]);
+  const count = (state: string) => insts.filter(i => health(i) === state).length;
+  const issue = (i: Inst) => ['failed', 'recovery', 'unknown'].includes(health(i));
+  const query = fQ.trim().toLowerCase();
+  const templates = Array.from(new Set(insts.map(i => i.template).filter((v): v is string => !!v)));
+  const shown = insts.filter(i => {
+    if (templateFilter && i.template !== templateFilter) return false;
+    if (fStatus === 'issues' ? !issue(i) : fStatus !== 'all' && health(i) !== fStatus) return false;
+    if (fPush !== 'all' && (fPush === 'on') !== i.push) return false;
+    return [i.id, publicAddress(i.sourceUrl), i.template].some(v => v?.toLowerCase().includes(query));
   });
-  const selIds = Object.keys(sel).filter((k) => sel[k]);
-  const allSel = shown.length > 0 && shown.every((i) => sel[i.id]);
+  if (priority) shown.sort((a, b) => Number(issue(b)) - Number(issue(a)));
+  // 即使自动刷新改变了筛选结果，也只允许操作屏幕上仍然选中的设备。
+  const selected = shown.filter(i => Object.hasOwnProperty.call(sel, i.id) && sel[i.id]);
+  const allSel = shown.length > 0 && selected.length === shown.length;
+  useEffect(() => { setSel({}); }, [fStatus, fPush, fQ, templateFilter, sync]);
+  useEffect(() => {
+    if (route.selectFirst && insts.length) location.replace(detailsLink(insts[0].id, route.detail));
+  }, [route, insts]);
+
   const bulk = async (kind: 'build' | 'start' | 'stop' | 'del') => {
-    for (const id of selIds) {
-      const it = insts.find((x) => x.id === id); if (!it) continue;
-      if (kind === 'start') await doStart(id);
-      else if (kind === 'stop') await doStop(id);
-      else if (kind === 'del') await doDel(id);
-      else if (kind === 'build') await doBuild(it);
-    }
-    setSel({});
+    const jobs = selected.filter(i => !busy[i.id] && (kind === 'stop' ? i.info.running
+      : kind === 'build' ? !!i.doc : !i.info.running));
+    if (batchBusy || !jobs.length) return;
+    const label = { build: '重建并启动', start: '启动', stop: '停止', del: '删除' }[kind];
+    if (!window.confirm(`确认${label}以下 ${jobs.length} 路设备？\n${jobs.map(i => i.id).join('、')}`)) return;
+    setBatchBusy(true);
+    const failures: string[] = [];
+    try {
+      for (const i of jobs) {
+        if (!sync.active) break;
+        const done = kind === 'stop' ? await doStop(i.id) : kind === 'start' ? await doStart(i.id)
+          : kind === 'build' ? await doBuild(i) : await doDel(i.id, true);
+        if (!done) failures.push(i.id);
+      }
+      if (failures.length) setOperationError('以下设备操作失败，请查看日志 · ' + failures.join('、'));
+    } finally { setSel({}); setBatchBusy(false); }
   };
+
+  const badge = (i: Inst) => <span className={'device-badge ' + health(i)}
+    title={publicAddress(i.info.last_error || runtime.pipelines[i.id]?.stream?.detail || '')}>
+    {busy[i.id] ? '处理中' : states[health(i)]}
+  </span>;
+  const checkbox = (i: Inst) => <input type="checkbox" checked={sel[i.id] === true} aria-label={`选择 ${i.id}`}
+    onChange={e => { const checked = e.currentTarget.checked; setSel(s => ({ ...s, [i.id]: checked })); }} />;
+  const actions = (i: Inst) => <div className="device-actions">
+    <a className="btn sm primary" href={detailsLink(i.id)}>详情</a>
+    <button className="btn sm" onClick={() => openEdit(i)} disabled={!i.doc || !!busy[i.id] || batchBusy}>配置</button>
+    <button className="btn sm" disabled={!!busy[i.id] || batchBusy}
+      onClick={() => i.info.running ? doStop(i.id) : doStart(i.id)}>
+      {i.info.running ? '停止' : '启动'}
+    </button>
+    <button className="btn sm" aria-label={i.id + ' 更多操作'} aria-expanded={menu === i.id}
+      onClick={() => setMenu(menu === i.id ? '' : i.id)}>更多</button>
+    {menu === i.id && <div className="device-extra">
+      <button className="btn sm" disabled={!i.doc || batchBusy} onClick={() => copyDevice(i)}>复制设备</button>
+      <a href={detailsLink(i.id, 'metrics')}>性能指标</a>
+      <a href={detailsLink(i.id, 'logs')}>日志</a>
+      <a href={alertsLink(i.id, 'evidence')}>证据库</a>
+      {i.info.running ? <button className="btn sm" disabled={!!busy[i.id] || batchBusy}
+        onClick={() => window.confirm('确认重启 ' + i.id + '？') && runOperation(i.id, 'restart', async () => {
+          await stopPipeline(settings, i.id);
+          await startPipeline(settings, i.id);
+        })}>重启</button>
+        : <button className="btn sm danger" disabled={!!busy[i.id] || batchBusy} onClick={() => doDel(i.id)}>删除</button>}
+    </div>}
+  </div>;
+  const performance = (i: Inst) => {
+    const rt = i.info.running ? runtime.pipelines[i.id] : undefined;
+    const fps = rt?.mediaFps ?? rt?.sourceFps;
+    return <div className="device-performance" title={rt?.stream?.detail}>
+      <span>视频 <b>{fps?.toFixed(1) ?? '—'}</b> FPS</span>
+      <span>AI <b>{rt?.aiFps?.toFixed(1) ?? '—'}</b> FPS</span>
+      {rt?.stream && <span className={rt.stream.ok ? 'ok' : 'warn'}>{rt.stream.label}</span>}
+      {rt?.encoder && i.push && rt.encoder !== 'unknown' &&
+        <span>{rt.encoder === 'hw' ? '硬编' : rt.encoder === 'soft-fallback' ? '软编降级' : '软编'}</span>}
+      {rt?.latency != null && <span title="各节点平均处理延迟的最大值">最慢节点 {rt.latency.toFixed(1)} ms</span>}
+      {rt?.loss != null && <span>累计丢包 {rt.loss.toFixed(2)}%</span>}
+      {!!rt?.retries && <span>重连 {rt.retries} 次</span>}
+    </div>;
+  };
+  const recent = (i: Inst) => <a className={'device-event' + (i.last ? ' hot' : '')} href={detailsLink(i.id, 'alerts')}>
+    {i.last ? `${i.last.type} · ${relTime(i.last.ts)} · 24h ${i.last.count24h} 条` : '关联告警'}
+  </a>;
+  const checks = (i: Inst) => <div className="impl-diagbox">
+    <div className="impl-diagitem"><b>设备自检</b>
+      <button className="btn sm" disabled={i.scBusy} onClick={() => fetchSc(i.id)}>重新自检</button></div>
+    {i.sc?.map((x, k) => <div key={k} className="impl-diagitem"><span className={'impl-dot ' + x.level} />
+      <span className="idi-label">{x.label}</span><span className="idi-val">{publicAddress(x.detail)}</span></div>)}
+  </div>;
 
   const editCaps = edit ? collectModelCapabilities(edit.draft.graph.nodes) : null;
   const editDetNodes = edit ? edit.draft.graph.nodes.filter((n) => n.type === 'detection_infer') : [];
@@ -518,198 +596,110 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
   };
 
   return (
-    <div className="impl">
+    <>
+    <div className={'impl' + (compact ? ' compact' : '')}>
       <div className="impl-top">
-        <span className="impl-brand">监控实施台</span>
-        <span className="impl-role">{role === 'dev' ? '研发模式' : role === 'impl' ? '实施模式' : role === 'anon' ? '未授权' : '连接中…'}</span>
+        <span className="impl-brand">设备管理</span>
+        <span className="impl-sub">每 6 秒同步</span>
         <div className="spacer" />
-        <span className="impl-sub">自动同步 6s</span>
         <div className="seg">
-          <button className={viewMode === 'card' ? 'on' : ''} onClick={() => setViewMode('card')}>▦ 卡片</button>
-          <button className={viewMode === 'list' ? 'on' : ''} onClick={() => setViewMode('list')}>☰ 列表</button>
+          <button className={viewMode === 'card' ? 'on' : ''} onClick={() => setViewMode('card')}>卡片</button>
+          <button className={viewMode === 'list' ? 'on' : ''} onClick={() => setViewMode('list')}>列表</button>
         </div>
-        <button className="btn sm" onClick={() => onOpenAlerts()}>🔔 告警记录</button>
-        <button className="btn sm" onClick={() => applyList(true)}>🔄 服务器同步</button>
-        <button className="btn sm" onClick={openNew}>＋ 新增一路</button>
-        <button className="btn sm ghost" onClick={() => setSettings({ ...settings, token: '' })} title="退出登录">退出</button>
-        {role === 'dev' && <button className="btn sm" onClick={onBackToDev} title="当前为研发 token，可进入编辑器">模板编辑 →</button>}
+        <button className="btn sm" onClick={() => applyList(true)}>服务器同步</button>
+        <button className="btn sm primary" onClick={openNew}>＋ 新增设备</button>
+        {settings.token && <button className="btn sm ghost" onClick={() => setSettings({ ...settings, token: '' })}>退出</button>}
       </div>
-      {err && <div className="impl-err">{err}</div>}
-      {!edit && operationError && <div className="impl-err">{operationError}</div>}
-      <div className="impl-sum">
-        共 <b>{insts.length}</b> 路 ·
-        运行中 <b style={{ color: 'var(--ok)' }}>{insts.filter((i) => i.info.state === 'running').length}</b> ·
-        异常 <b style={{ color: 'var(--err)' }}>{insts.filter((i) => i.info.state === 'load_failed').length}</b> ·
-        待部署 <b style={{ color: 'var(--muted)' }}>{insts.filter((i) => i.info.state !== 'running' && i.info.state !== 'load_failed').length}</b>
-        · API <b style={{ color: system ? 'var(--ok)' : 'var(--err)' }}>{system ? '正常' : '异常'}</b>
-        · 系统 CPU <b>{utilizationText(system?.cpu_percent)}</b>
-        · GPU 利用率 <b>{utilizationText(system?.gpu_util_percent)}</b>
+      {err && <div role="alert" className="impl-err">{publicAddress(err)}</div>}
+      {!edit && operationError && <div role="alert" className="impl-err">{publicAddress(operationError)}</div>}
+      <div className="device-summary">
+        <button aria-pressed={fStatus === 'all'} onClick={() => setFStatus('all')}>接入设备<b>{insts.length}</b></button>
+        {Object.entries(states).map(([key, label]) => (
+          ['pending','unknown'].includes(key) && !count(key) && fStatus !== key ? null :
+          <button key={key} className={key} aria-pressed={fStatus === key}
+            onClick={() => setFStatus(fStatus === key ? 'all' : key)}>{label}<b>{count(key)}</b></button>
+        ))}
+        <a href={alertsLink('', 'records') + '?range=today'}>今日告警<b>{today ?? '—'}</b></a>
       </div>
-
       <div className="impl-filter">
-        <select value={fStatus} onChange={(e) => setFStatus(e.target.value)}>
-          <option value="all">全部状态</option><option value="running">运行中</option>
-          <option value="load_failed">异常</option><option value="pending">待部署/停止</option>
+        <input className="impl-fq" placeholder="搜索设备、地址或模板" value={fQ} onChange={e => setFQ(e.target.value)} />
+        <select aria-label="设备状态" value={fStatus} onChange={e => setFStatus(e.target.value)}>
+          <option value="all">全部状态</option>
+          <option value="issues">仅看异常与待确认</option>
+          {Object.entries(states).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select>
-        <select value={fPush} onChange={(e) => setFPush(e.target.value)}>
-          <option value="all">全部推流</option><option value="on">推流开</option><option value="off">推流关</option>
+        {(templates.length > 0 || templateFilter) && <select aria-label="设备模板" value={templateFilter}
+          onChange={e => setTemplateFilter(e.target.value)}>
+          <option value="">全部模板</option>
+          {templates.map(name => <option key={name} value={name}>{name}</option>)}
+        </select>}
+        <select aria-label="推流状态" value={fPush} onChange={e => setFPush(e.target.value)}>
+          <option value="all">全部推流</option><option value="on">已配置推流</option><option value="off">无推流</option>
         </select>
-        <input className="impl-fq" placeholder="搜索 名称/地址" value={fQ} onChange={(e) => setFQ(e.target.value)} />
+        <label><input type="checkbox" checked={priority} onChange={e => setPriority(e.target.checked)} />异常优先</label>
+        {viewMode === 'card' && <label><input type="checkbox" checked={compact} onChange={e => {
+          setCompact(e.target.checked); localStorage.setItem('compactCards', String(e.target.checked));
+        }} />紧凑模式</label>}
         <div className="spacer" />
-        <span className="impl-sub">显示 {shown.length} / {insts.length}</span>
+        {runtime.error && <span className="warn">指标暂不可用</span>}
+        <label><input type="checkbox" checked={allSel} disabled={!shown.length}
+          onChange={e => setSel(e.target.checked ? Object.fromEntries(shown.map(i => [i.id, true])) : {})} />全选当前 {shown.length} 路</label>
       </div>
-
-      {viewMode === 'card' && (
-      <div className="impl-grid">
-        {shown.length === 0 && <div className="impl-empty">无匹配管道。可点「＋新增一路」从模板实例化。</div>}
-        {shown.map((i) => {
-          const sc = i.sc || [];
-          const b = busy[i.id];
-          return (
-            <div key={i.id} className={'impl-card' + (i.info.state === 'load_failed' ? ' st-err' : sc.some((x) => x.level === 'err') ? ' st-err' : sc.some((x) => x.level === 'warn') ? ' st-warn' : '')}>
-              <div className="impl-ch">
-                <input
-                  className="impl-chk"
-                  type="checkbox"
-                  checked={!!sel[i.id]}
-                  onChange={(e) => setSel((current) => ({ ...current, [i.id]: e.target.checked }))}
-                  aria-label={`选择 ${i.id}`}
-                />
-                <div>
-                  <div className="impl-name">{i.id}</div>
-                  <div className="impl-tpl">child_intrusion_fighting_fusion</div>
-                  {i.info.last_error && <div style={{ color: 'var(--danger-soft)', fontSize: 10, marginTop: 2 }} title={i.info.last_error}>{i.info.last_error}</div>}
+      {!shown.length ? <div className="impl-empty">{insts.length ? '没有匹配设备，请调整筛选条件' : '暂无设备，可从模板新增设备'}</div>
+        : viewMode === 'card' ? <div className="impl-grid">
+          {shown.map(i => <article key={i.id} className={'impl-card state-' + health(i)}>
+            <div className="impl-ch">{checkbox(i)}
+              <a className="impl-name" href={detailsLink(i.id)} title={i.id}>{i.id}</a>
+              {badge(i)}
+            </div>
+            {i.info.running && i.info.play_url && !compact &&
+              <a href={detailsLink(i.id)} aria-label={'放大查看 ' + i.id}><CardPreview url={route.id ? '' : i.info.play_url} /></a>}
+            <div className="impl-cb">
+              {i.info.last_error && <span className="warn">{publicAddress(i.info.last_error)}</span>}
+              {!compact && <>
+                <span className="impl-url">{i.loading ? '载入中…' : publicAddress(i.sourceUrl) || '未配置输入地址'}</span>
+                <div className="impl-chips">
+                  {i.template && <span className="impl-chip">{i.template}</span>}
+                  {i.rules.map((r, k) => <span key={k} className="impl-chip on">{ruleLabel(r.type)}</span>)}
+                  <span className="impl-chip">{i.push ? '已配置推流' : '无推流'}</span>
                 </div>
-                <span className={'impl-st ' + i.info.state} title={i.info.last_error || ''}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span>
-              </div>
-              {i.info.state === 'running' && i.push && i.info.play_url && <CardPreview url={i.info.play_url} />}
-              <div className={'impl-alert' + (i.last ? ' hot' : '')} onClick={() => onOpenAlerts(i.id)} title="查看该管道告警记录">
-                {i.last ? <>🔔 最近：{i.last.type} · {relTime(i.last.ts)} · 今日 {i.last.count24h}</> : <>🔕 最近告警：无</>}
-              </div>
-              <div className="impl-cb">
-                <div className="impl-kv"><span className="impl-k">拉流</span><span className="impl-url">{i.loading ? '载入中…' : (i.sourceUrl || '—')}</span></div>
-                <div className="impl-kv"><span className="impl-k">告警</span><div className="impl-chips">
-                  {i.rules.length ? i.rules.map((r) => <span key={r.type} className="impl-chip on">{ruleLabel(r.type)}</span>) : <span className="impl-chip">—</span>}
-                </div></div>
-                <div className="impl-kv"><span className="impl-k">推流</span><span className={'impl-sw' + (i.push ? ' on' : '')}>{i.push ? '开' : '关'}</span></div>
-                {(() => {
-                  const running = i.info.state === 'running';
-                  const rt = runtime.pipelines[i.id];
-                  const roles = rt ? Array.from(new Set(rt.ai.map((n) => n.role || 'stream'))) : [];
-                  const target = rt && rt.ai.length ? Math.max(...rt.ai.map((n) => n.targetFps)) : 0;
-                  const aiFps = rt?.aiFps;
-                  const badge: EncoderBadge = running ? (rt?.encoder ?? 'unknown') : 'unknown';
-                  const encText = badge === 'hw' ? '硬编' : badge === 'soft-fallback' ? '软编·降级' : badge === 'soft' ? '软编' : '—';
-                  const encCls = badge === 'hw' ? ' cyan' : badge === 'soft-fallback' ? ' warn' : '';
-                  if (!running) {
-                    return <div className="impl-kv"><span className="impl-k">运行态</span><span className="impl-rt-off">未运行</span></div>;
-                  }
-                  return (
-                    <div className="impl-kv"><span className="impl-k">运行态</span>
-                      <div className="impl-runtime">
-                        {roles.map((r) => <span key={r} className="impl-role" title="调度角色">{r}</span>)}
-                        <span title="AI 面：实际推理 FPS（节点处理速率）；目标来自调度器，0=自动">AI {aiFps !== undefined ? aiFps.toFixed(1) : '—'} fps · {target > 0 ? `目标${target.toFixed(1)}` : '自动'}</span>
-                        {rt?.stream && <span className={'impl-enc' + (rt.stream.ok ? ' cyan' : ' warn')} title={rt.stream.detail}>{rt.stream.label}</span>}
-                        <span title="媒体面：rtmp_sink 输出 FPS（无 sink 节点显示 —）">{rt?.mediaFps !== undefined ? `流 ${rt.mediaFps.toFixed(1)} fps` : '流 —'}</span>
-                        {rt?.mediaFps !== undefined && <span className={'impl-enc' + encCls} title="硬件编码预算状态">{encText}</span>}
-                      </div>
-                    </div>
-                  );
-                })()}
-                <div className="impl-kv"><span className="impl-k">自检</span>
-                  <div className="impl-dots">{i.scBusy ? <span className="impl-sub">探测中…</span> : sc.map((x, k) => <span key={k} className={'impl-m ' + x.level} title={x.label + '：' + x.detail} />)}</div>
-                  <span className="impl-diag" onClick={() => setOpenDiag((o) => ({ ...o, [i.id]: !o[i.id] }))}>{openDiag[i.id] ? '详情 ▴' : '详情 ▾'}</span>
-                </div>
-              </div>
-              {openDiag[i.id] && (
-                <div className="impl-diagbox">
-                  {sc.length === 0 && <div className="impl-diagitem">点「重新自检」探测该行健康度</div>}
-                  {sc.map((x, k) => <div key={k} className="impl-diagitem"><span className={'impl-dot ' + x.level} /><span className="idi-label">{x.label}</span><span className="idi-val">{x.detail}</span></div>)}
-                  <div className="impl-diagitem"><span className="impl-copyc" onClick={() => fetchSc(i.id)}>↻ 重新自检</span></div>
-                </div>
-              )}
-              <div className="impl-cf">
-                {i.info.state === 'running'
-                  ? <button className="btn sm" onClick={() => doStop(i.id)}>停止</button>
-                  : <button className="btn sm primary" onClick={() => i.doc ? doStart(i.id) : doBuild(i)}>
-                      {i.info.state === 'stopped' ? 'Start' : 'Build'}
-                    </button>}
-                <button className="btn sm" onClick={() => openEdit(i)} disabled={!i.doc}>配置</button>
-                {i.push && <button className="btn sm" onClick={() => onOpenPreview(i.id, 'preview')}>预览</button>}
-                <button className="btn sm" onClick={() => onOpenPreview(i.id, 'evidence')}>证据</button>
-                <button className="btn sm" onClick={() => onOpenPreview(i.id, 'metrics')}>指标</button>
-                {i.info.state !== 'running' && <button className="btn sm danger" onClick={() => doDel(i.id)}>删除</button>}
-                {role === 'dev' && <button className="btn sm" onClick={() => setLogsFor(i.id)}>日志</button>}
+              </>}
+              {performance(i)}
+              <div className="device-links">{recent(i)}
+                <a href={detailsLink(i.id)} className="impl-dots" aria-label="查看自检">
+                  自检 {i.sc?.map((x, k) => <span key={k} className={'impl-m ' + x.level}
+                    title={x.label + ' · ' + publicAddress(x.detail)} />)}
+                </a>
               </div>
             </div>
-          );
-        })}
-        <div className="impl-add" onClick={openNew}><div className="impl-plus">＋</div><div>新增一路（基于现有模板）</div></div>
-      </div>
-      )}
-
-      {viewMode === 'list' && (
-        <div className="impl-list">
-          <table className="iltbl">
-            <thead><tr>
-              <th className="ilc-chk"><input type="checkbox" checked={allSel} onChange={(e) => setSel(e.target.checked ? Object.fromEntries(shown.map((i) => [i.id, true])) : {})} /></th>
-              <th style={{ width: 110 }}>状态</th>
-              <th style={{ width: 170 }}>名称</th>
-              <th style={{ width: 230 }}>拉流地址</th>
-              <th>告警项</th>
-              <th style={{ width: 60 }}>推流</th>
-              <th style={{ width: 110 }}>自检</th>
-              <th style={{ width: 160 }}>最近告警</th>
-              <th className="ilc-act">操作</th>
-            </tr></thead>
-            <tbody>
-              {shown.length === 0 && <tr><td colSpan={9} className="impl-empty">无匹配管道</td></tr>}
-              {shown.map((i) => {
-                const sc = i.sc || []; const b = busy[i.id];
-                const bad = i.info.state === 'load_failed' || sc.some((x) => x.level === 'err');
-                return (
-                  <tr key={i.id} className={bad ? 'bad' : ''}>
-                    <td className="ilc-chk"><input type="checkbox" checked={!!sel[i.id]} onChange={(e) => setSel((s) => ({ ...s, [i.id]: e.target.checked }))} /></td>
-                    <td><span className={'impl-st ' + i.info.state} title={i.info.last_error || ''}><span className="impl-dot" />{b ? b + '…' : stateText(i.info.state)}</span></td>
-                    <td>
-                      <div className="impl-name">{i.id}</div>
-                      {i.info.last_error && <div style={{ color: 'var(--danger-soft)', fontSize: 10, marginTop: 2 }} title={i.info.last_error}>{i.info.last_error}</div>}
-                    </td>
-                    <td><span className="impl-url">{i.loading ? '载入中…' : (i.sourceUrl || '—')}</span></td>
-                    <td><div className="impl-chips">{i.rules.length ? i.rules.map((r) => <span key={r.type} className="impl-chip on">{ruleLabel(r.type)}</span>) : <span className="impl-chip">—</span>}</div></td>
-                    <td><span className={'impl-sw' + (i.push ? ' on' : '')}>{i.push ? '开' : '关'}</span></td>
-                    <td><span className="impl-dots">{sc.map((x, k) => <span key={k} className={'impl-m ' + x.level} title={x.label + '：' + x.detail} />)}</span></td>
-                    <td><span className={'il-last' + (i.last ? ' hot' : '')} onClick={() => onOpenAlerts(i.id)}>{i.last ? `${i.last.type} · ${relTime(i.last.ts)} · 今日${i.last.count24h}` : '无'}</span></td>
-                    <td className="ilc-act"><div className="ilacts">
-                      {i.info.state === 'running'
-                        ? <button className="btn sm" onClick={() => doStop(i.id)}>停止</button>
-                        : <button className="btn sm primary" onClick={() => i.doc ? doStart(i.id) : doBuild(i)}>{i.info.state === 'stopped' ? 'Start' : 'Build'}</button>}
-                      <button className="btn sm" onClick={() => openEdit(i)} disabled={!i.doc}>配置</button>
-                      {i.push && <button className="btn sm" onClick={() => onOpenPreview(i.id, 'preview')}>预览</button>}
-                      <button className="btn sm" onClick={() => onOpenPreview(i.id, 'evidence')}>证据</button>
-                      <button className="btn sm" onClick={() => onOpenPreview(i.id, 'metrics')}>指标</button>
-                      {i.info.state !== 'running' && <button className="btn sm danger" onClick={() => doDel(i.id)}>删除</button>}
-                      {role === 'dev' && <button className="btn sm" onClick={() => setLogsFor(i.id)}>日志</button>}
-                    </div></td>
-                  </tr>
-                );
-              })}
-            </tbody>
+            <footer className="impl-cf">{actions(i)}</footer>
+          </article>)}
+        </div> : <div className="impl-list">
+          <table className="iltbl"><thead><tr>
+            <th>设备</th><th>状态</th><th>拉流地址 / 告警项</th><th>运行指标</th><th>告警</th><th>操作</th>
+          </tr></thead>
+            <tbody>{shown.map(i => <tr key={i.id} className={issue(i) ? 'bad' : ''}>
+              <td>{checkbox(i)} <a href={detailsLink(i.id)}>{i.id}</a></td>
+              <td>{badge(i)}</td>
+              <td><span className="impl-url">{publicAddress(i.sourceUrl) || '—'}</span>
+                <div>{i.rules.map(r => ruleLabel(r.type)).join(' · ')}</div></td>
+              <td>{performance(i)}</td>
+              <td>{recent(i)}</td>
+              <td>{actions(i)}</td>
+            </tr>)}</tbody>
           </table>
-        </div>
+        </div>}
+      {selected.length > 0 && (
+        <fieldset className="ilbulk" disabled={batchBusy}>
+          <span>已选 <b>{selected.length}</b> 项</span>
+          <button className="btn sm" disabled={!selected.some(i => i.doc)} onClick={() => bulk('build')}>重建并启动</button>
+          <button className="btn sm" disabled={!selected.some(i => !i.info.running)} onClick={() => bulk('start')}>批量启动</button>
+          <button className="btn sm" disabled={!selected.some(i => i.info.running)} onClick={() => bulk('stop')}>批量停止</button>
+          <button className="btn sm danger" disabled={!selected.some(i => !i.info.running)} onClick={() => bulk('del')}>删除未运行设备</button>
+          <button className="btn sm ghost" onClick={() => setSel({})}>取消选择</button>
+        </fieldset>
       )}
 
-      {selIds.length > 0 && (
-        <div className="ilbulk">
-          <span>已选 <b>{selIds.length}</b> 项</span>
-          <button className="btn sm primary" onClick={() => bulk('build')}>批量 Build</button>
-          <button className="btn sm" onClick={() => bulk('start')}>批量 Start</button>
-          <button className="btn sm" onClick={() => bulk('stop')}>批量 Stop</button>
-          <button className="btn sm danger" onClick={() => bulk('del')}>批量删除</button>
-          <div className="spacer" />
-          <button className="btn sm ghost" onClick={() => setSel({})}>取消选择</button>
-        </div>
-      )}
 
       {pickTpl && (
         <>
@@ -741,7 +731,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
               {edit.mode === 'new' && (
                 <div className="impl-field"><label>实例名称(管道 id)</label>
                   <input type="text" value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} />
-                  <div className="impl-hint">基于模板「{edit.origId}」实例化，推流/播放地址会自动使用实例名，避免多路串流</div></div>
+                  <div className="impl-hint">以「{edit.origId}」为基础创建。请核对拉流地址，RTMP 和标准 HLS 路径会使用新的实例名。</div></div>
               )}
               {edit.ov.source_url && (
                 <div className="impl-field"><label>{edit.ov.source_url.label || '拉流地址'}</label>
@@ -752,12 +742,16 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
                     ));
                     return (
                       <>
-                        <EditableCombo
+                        {!showAddress && publicAddress(edit.url) !== edit.url
+                          ? <div className="masked-address">{publicAddress(edit.url)}
+                              <button className="btn sm" onClick={() => setShowAddress(true)}>显示并编辑</button>
+                            </div>
+                          : <EditableCombo
                           value={edit.url}
-                          options={opts}
-                          placeholder={tplUrl || 'rtsp://user:pass@192.168.1.101:554/stream'}
+                          options={showAddress ? opts : opts.filter(url => publicAddress(url) === url)}
+                          placeholder={publicAddress(tplUrl) || 'rtsp://user:pass@192.168.1.101:554/stream'}
                           onChange={(url) => setEdit({ ...edit, url })}
-                        />
+                        />}
                         <div className="impl-hint">可直接输入任意 RTSP/HTTP 地址；点击右侧箭头选择常用预设。</div>
                       </>
                     );
@@ -843,7 +837,7 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
 
               <div className="impl-locknote">🔒 未在本模板「可改字段」中开放的参数（节点拓扑/模型/融合/上报）均锁定，实施页不可修改。</div>
             </div>
-            {operationError && <div className="impl-err">{operationError}</div>}
+            {operationError && <div className="impl-err">{publicAddress(operationError)}</div>}
             <div className="impl-df">
               <button className="btn" onClick={() => setEdit(null)}>取消</button>
               <div className="spacer" />
@@ -852,11 +846,13 @@ export default function ImplConsole({ settings, setSettings, role, onOpenPreview
           </div>
         </>
       )}
-      {logsFor && <LogViewer settings={settings} pipeline={logsFor} onClose={() => setLogsFor(null)} />}
     </div>
+    {route.id && <PipelineDetails settings={settings} route={route} pipelines={insts.map(i => i.info)}
+      runtime={runtime.pipelines[route.id]} scoped={role !== 'dev'} pending={!!busy[route.id]}
+      error={publicAddress(err || operationError)} onSelectionChange={onSelectionChange} onDiagnose={onDiagnose}
+      onToggle={() => current?.info.running ? doStop(route.id) : doStart(route.id)}>
+      {current && checks(current)}
+    </PipelineDetails>}
+    </>
   );
-}
-
-function stateText(s: string) {
-  return s === 'running' ? '运行中' : s === 'load_failed' ? '异常' : s === 'stopped' ? '已停止' : s === 'loading' ? '载入中' : '待部署';
 }

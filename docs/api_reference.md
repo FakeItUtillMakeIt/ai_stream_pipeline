@@ -311,7 +311,7 @@ decode → ai_sampler → resize_normalize → detection_infer
 {"pipelines": [{"id": "my_pipeline", "state": "running", "running": true, "play_url": "...", "evidence_dirs": ["evidence"]}]}
 ```
 
-`play_url` / `evidence_dirs` 由 build 时从管道图抽取（预览页使用），详见"证据与预览"：
+`play_url` / `evidence_dirs` 由 build 时从管道图抽取，供管道详情、大屏和证据库使用。
 - `play_url`：输出侧 sink 节点（`rtmp_sink`/`mp4_save`/`hls_sink`）`params.play_url`，即媒体服务器转出的 HLS(.m3u8)/WebRTC 播放地址；未配置为空串。
 - `evidence_dirs`：`evidence` 节点 `video.output_dir` 与 `snapshot.output_dir` 之和（相对程序运行目录）。
 
@@ -379,7 +379,7 @@ decode → ai_sampler → resize_normalize → detection_infer
 | `reconnect_attempts` | 本次启动以来实际发起的重连次数 |
 | `consecutive_failures` | 当前连续失败次数，流恢复后清零 |
 
-`stalled` 表示已连接但连续 3 秒无数据。重连期间 FPS 立即归零。预览页用 `dropped_packets / (total_packets + dropped_packets)` 估算累计丢弃比例。
+`stalled` 表示已连接但连续 3 秒无数据。重连期间 FPS 立即归零。性能指标页用 `dropped_packets / (total_packets + dropped_packets)` 估算累计丢弃比例。
 
 节点 `total_packets` / `fps` 统计的是该节点的**主数据流**，不是所有输入旁路：
 
@@ -620,7 +620,7 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 默认优先返回 `save-config` 保存的编辑稿，没有编辑稿时返回上次构建成功的配置。
 使用 `?id=<id>&deployed=1` 可只取已部署配置。实施台、Agent 管线详情和自检使用已部署配置。
 - 无配置：`404 {"error":"config not found","id":"..."}`。
-> 编辑器"同步服务器"按钮 + 每 6s 静默轮询：拉 `list` 刷新运行态，并把"服务器有、本地无"的管道用本接口导入。预览页在上一次请求完成 5 秒后再轮询 `list`。
+> 编辑器"同步服务器"按钮 + 每 6s 静默轮询：拉 `list` 刷新运行态，并把"服务器有、本地无"的管道用本接口导入。实施台通过 `list` 同步设备列表，按配置版本更新设备信息。
 
 ## POST /api/v1/pipeline/save-config — 保存编辑稿
 
@@ -722,9 +722,9 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 > 与 `GET /api/v1/alerts/stats` 的区别：后者统计当前内存中的告警缓存，适合 UI 当前
 > 状态；历史总数/31 天报告必须用本接口，避免内存裁剪导致静默少算。
 
-## 证据与预览（预览页专用）
+## 证据与预览
 
-实时预览（方案 A）：浏览器不能直接播 RTMP。`rtmp_sink` 推到外部媒体服务器（mediamtx / nginx-rtmp），由其转成 **HLS(.m3u8) 或 WebRTC**；把该播放地址填进 sink 节点的 `play_url`，前端预览页用 hls.js 播放。后端不转码，仅提供播放地址来源与证据文件。
+浏览器通过媒体服务器播放视频。将 `rtmp_sink` 推送的流交给 MediaMTX 等服务转成 HLS，再把对应的 `.m3u8` 地址填入节点的 `play_url`。实施台、管道详情和监控大屏使用该地址播放。告警中心的证据库按管道查询证据文件。C++ 后端无需为页面转码。
 
 ### GET /api/v1/evidence/list?pipeline=<id>&limit=&offset=&kind=&q=&from=&to=
 分页列出该管道 `evidence_dirs` 内的证据文件（快照图 / 录像片段），按 `mtime_ms` 新→旧：

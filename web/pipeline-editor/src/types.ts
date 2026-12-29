@@ -21,6 +21,7 @@ export interface PipelineGraph {
 
 export interface PipelineDoc {
   id: string;
+  template_name?: string;
   graph: PipelineGraph;
 }
 

@@ -64,7 +64,7 @@ function evidenceHref(pipeline: unknown): string | null {
   if (typeof pipeline !== 'string') return null;
   const id = pipeline.trim();
   if (!id) return null;
-  return safeHref(`#/preview?id=${encodeURIComponent(id)}&tab=evidence`);
+  return safeHref(`#/alerts?pipeline=${encodeURIComponent(id)}&tab=evidence`);
 }
 
 function evidenceExpiredReasonText(value: unknown): string {

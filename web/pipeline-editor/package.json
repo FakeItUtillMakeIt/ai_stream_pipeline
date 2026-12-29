@@ -8,8 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test:browser": "node tests/browserSmoke.mjs",
-    "test:unit": "node tests/instanceUrls.test.mjs && node tests/runtimeStats.test.mjs && node tests/resources.test.mjs && node tests/themeTokens.test.mjs && node tests/clipMessage.test.mjs && node tests/implCardLayout.test.mjs && node tests/structuredFields.test.mjs && node tests/wallLayout.test.mjs && node tests/apiOffline.test.mjs && node tests/nodeSchema.test.mjs && node tests/alarmCode.test.mjs && node tests/agentState.test.mjs && node tests/agentUi.test.mjs"
+    "test:browser": "node tests/browserSmoke.mjs && node tests/navigationBrowser.mjs",
+    "test:unit": "node tests/instanceUrls.test.mjs && node tests/runtimeStats.test.mjs && node tests/resources.test.mjs && node tests/themeTokens.test.mjs && node tests/clipMessage.test.mjs && node tests/implCardLayout.test.mjs && node tests/structuredFields.test.mjs && node tests/wallLayout.test.mjs && node tests/apiOffline.test.mjs && node tests/nodeSchema.test.mjs && node tests/alarmCode.test.mjs && node tests/agentState.test.mjs && node tests/agentUi.test.mjs && node tests/navigation.test.mjs"
   },
   "dependencies": {
     "@xyflow/react": "^12.3.0",

@@ -17,6 +17,7 @@ interface Props {
   view: string;
   activeId: string;
   alertUid?: string;
+  onLauncher?: (launch: (() => void) | null) => void;
 }
 
 /**
@@ -28,7 +29,7 @@ export default function AgentBall({
   role,
   view,
   activeId,
-  alertUid,
+  alertUid, onLauncher,
 }: Props) {
   const [health, setHealth] = useState<AgentHealth | null>(null);
   const [checked, setChecked] = useState(false);
@@ -75,9 +76,14 @@ export default function AgentBall({
     };
   }, [settings.baseUrl, settings.token]);
 
-  if (role === 'anon' || !checked) return null;
-
   const usable = healthUsable(health);
+  useEffect(() => {
+    if (!onLauncher) return;
+    onLauncher(checked && usable && role !== 'anon' ? () => setOpen(true) : null);
+    return () => onLauncher(null);
+  }, [onLauncher, checked, usable, role]);
+
+  if (role === 'anon' || !checked) return null;
 
   return (
     <>

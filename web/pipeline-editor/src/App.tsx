@@ -8,12 +8,10 @@ import '@xyflow/react/dist/style.css';
 import Palette from './components/Palette';
 import PropertyPanel from './components/PropertyPanel';
 import PipelineNode from './components/PipelineNode';
-import PreviewView from './components/PreviewView';
-import type { PreviewTab } from './components/PreviewView';
+import AlertCenter from './components/AlertCenter';
+import { detailsLink, parseRoute, type NavView } from './api/navigation';
 import GlobalNav from './components/GlobalNav';
-import type { NavView } from './components/GlobalNav';
 import ImplConsole from './components/ImplConsole';
-import AlertsView from './components/AlertsView';
 import WallView from './components/WallView';
 import LoginView from './components/LoginView';
 import AgentBall from './components/AgentBall';
@@ -33,25 +31,6 @@ interface LogEntry { ts: string; level: LogLevel; msg: string; }
 interface SrvInfo { running: boolean; state: string; }
 
 const sig = (d: unknown) => JSON.stringify(d);
-
-// URL(hash) 入口：#/impl=实施台，#/preview=预览，#/alerts=告警记录，其余=研发编辑器
-type ViewName = 'editor' | 'preview' | 'impl' | 'wall' | 'alerts';
-function hashPath(): string {
-  const raw = (location.hash || '').replace(/^#\/?/, '');
-  return raw.split('?')[0].toLowerCase();
-}
-function hashParams(): URLSearchParams {
-  const raw = (location.hash || '').replace(/^#\/?/, '');
-  return new URLSearchParams(raw.split('?')[1] || '');
-}
-function viewFromHash(): ViewName {
-  const h = hashPath();
-  if (h.includes('impl')) return 'impl';
-  if (h.includes('wall')) return 'wall';
-  if (h.includes('preview')) return 'preview';
-  if (h.includes('alert')) return 'alerts';
-  return 'editor';
-}
 
 // 深替换：把所有等于 oldId 的字符串值/对象键改成 newId（节点改名后修正引用）
 function replaceRefs(v: any, oldId: string, newId: string): any {
@@ -90,19 +69,17 @@ function Editor() {
   const logRef = useRef<HTMLDivElement>(null);
 
   const [status, setStatus] = useState<Status>('waiting');
-  const [view, setView] = useState<ViewName>(viewFromHash);
-  const [previewId, setPreviewId] = useState('');
-  const [previewTab, setPreviewTab] = useState<PreviewTab | undefined>(undefined);
-  const [previewFrom, setPreviewFrom] = useState<'editor' | 'impl'>('editor');
-  // 子视图（预览/告警）回传的实时选中项；URL 查询串用 replaceState 更新，
-  // 父组件收不到 hashchange，因此需要显式回调。每次切换视图换一个 token，
-  // 防止上次访问残留的选中项覆盖本次导航目标/深链接。
-  const agentViewToken = useMemo(() => Symbol('agent-view'), [view]);
-  const agentViewTokenRef = useRef(agentViewToken);
-  agentViewTokenRef.current = agentViewToken;
-  const [agentSelection, setAgentSelection] = useState<{
-    token: symbol | null; view: string; pipelineId: string; alertUid: string;
-  }>({ token: null, view: '', pipelineId: '', alertUid: '' });
+  // 告警筛选通过 replaceState 保存。再次导航到原地址时也要恢复该地址的筛选。
+  const [{ hash, visit }, setNavigation] = useState(() => ({ hash: location.hash, visit: 0 }));
+  const route = useMemo(() => parseRoute(hash), [hash]);
+  const { view } = route;
+  const [selection, setSelection] = useState({ hash: '', pipelineId: '', alertUid: '' });
+  const selectTarget = useCallback((pipelineId: string, alertUid = '') => {
+    setSelection(prev => prev.hash === hash && prev.pipelineId === pipelineId && prev.alertUid === alertUid
+      ? prev : { hash, pipelineId, alertUid });
+  }, [hash]);
+  const [diagnose, setDiagnose] = useState<(() => void) | null>(null);
+  const onLauncher = useCallback((launch: (() => void) | null) => setDiagnose(() => launch), []);
   const [role, setRole] = useState<'dev' | 'impl' | 'anon' | 'unknown'>('unknown');
   const [authEnabled, setAuthEnabled] = useState(false);
   const [checked, setChecked] = useState(false);
@@ -119,25 +96,16 @@ function Editor() {
   useEffect(() => { localStorage.setItem('editorStore', JSON.stringify(store)); }, [store]);
   useEffect(() => { localStorage.setItem('editorSavedSig', JSON.stringify(savedSig)); }, [savedSig]);
   useEffect(() => { localStorage.setItem('editorOverwrite', JSON.stringify(overwrite)); }, [overwrite]);
-  // view ↔ URL 双向同步：#/editor #/impl #/preview 可直达/收藏/前进后退
-  // 预览/告警的查询参数由各自组件维护；这里只在 path 不匹配时改写，避免把 ?tab= 冲掉
   useEffect(() => {
-    if (viewFromHash() !== view) location.hash = '#/' + view;
-  }, [view]);
-  useEffect(() => {
-    const onHash = () => {
-      const next = viewFromHash();
-      const params = hashParams();
-      // 从地址栏/前进后退进入带参数的预览或告警：让组件以 URL 为准
-      if (next === 'preview' && (params.has('id') || params.has('tab'))) {
-        setPreviewId('');
-        setPreviewTab(undefined);
-      }
-      if (next === 'alerts' && Array.from(params.keys()).length > 0) setPreviewId('');
-      setView(next);
+    const sync = () => {
+      const { redirect } = parseRoute(location.hash);
+      if (redirect) history.replaceState(null, '', redirect);
+      const hash = location.hash;
+      setNavigation(prev => ({ hash, visit: prev.visit + 1 }));
     };
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
+    sync();
+    window.addEventListener('hashchange', sync);
+    return () => window.removeEventListener('hashchange', sync);
   }, []);
   // 角色探测：非 dev 锁在实施台（后端对 dev-only 接口另有 403 兜底）
   useEffect(() => {
@@ -151,7 +119,7 @@ function Editor() {
     }).catch(() => { if (alive) { setRole('dev'); setAuthEnabled(false); setChecked(true); } });   // 服务不可达：不锁（离线开发）
     return () => { alive = false; };
   }, [settings.baseUrl, settings.token]);
-  useEffect(() => { if ((role === 'impl' || role === 'anon') && view === 'editor') setView('impl'); }, [role, view]);
+  useEffect(() => { if ((role === 'impl' || role === 'anon') && view === 'editor') location.hash = '#/impl'; }, [role, view]);
   useEffect(() => { setNodes((ns) => ns.map((n) => ({ ...n, data: { ...n.data, status } }))); }, [status, setNodes]);
   useEffect(() => { if (autoScroll && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight; }, [log, autoScroll, logOpen]);
 
@@ -166,7 +134,11 @@ function Editor() {
   const genPipelineId = () => { let n = 1; while (store[`pipeline_${n}`]) n++; return `pipeline_${n}`; };
 
   // ===== 当前编辑态 ↔ store =====
-  const buildDoc = (id: string): PipelineDoc => fromFlow(id, nodes, edges, paramsById);
+  const buildDoc = (id: string): PipelineDoc => {
+    const doc = fromFlow(id, nodes, edges, paramsById);
+    const template = store[activeId]?.template_name;
+    return template ? { ...doc, template_name: template } : doc;
+  };
   const currentDoc = (): PipelineDoc => buildDoc(activeId);
 
   const loadDoc = (doc: PipelineDoc, lay = false) => {
@@ -193,40 +165,9 @@ function Editor() {
   const commitActive = () => { if (!activeId) return; const doc = buildDoc(activeId); setStore((s) => ({ ...s, [activeId]: doc })); };
 
   const navigate = (next: NavView) => {
-    if (next === 'preview') {
-      if (view === 'editor') commitActive();
-      setPreviewId(activeId);
-      setPreviewTab('preview');
-      setPreviewFrom(view === 'impl' ? 'impl' : 'editor');
-    } else if (next === 'alerts') {
-      setPreviewId('');
-      setPreviewFrom(view === 'impl' ? 'impl' : 'editor');
-    } else if (next === 'impl' && view === 'editor') {
-      commitActive();
-    } else if (next === 'wall' && view === 'editor') {
-      commitActive();
-    }
-    setView(next);
+    if (view === 'editor') commitActive();
+    location.hash = '#/' + next;
   };
-
-  const onPreviewSelection = useCallback((id: string) => {
-    const token = agentViewTokenRef.current;
-    setAgentSelection((prev) => (
-      prev.token === token && prev.view === 'preview'
-        && prev.pipelineId === id && prev.alertUid === ''
-        ? prev
-        : { token, view: 'preview', pipelineId: id, alertUid: '' }
-    ));
-  }, []);
-  const onAlertsSelection = useCallback((pipelineId: string, uid: string) => {
-    const token = agentViewTokenRef.current;
-    setAgentSelection((prev) => (
-      prev.token === token && prev.view === 'alerts'
-        && prev.pipelineId === pipelineId && prev.alertUid === uid
-        ? prev
-        : { token, view: 'alerts', pipelineId, alertUid: uid }
-    ));
-  }, []);
 
   const switchTo = (id: string) => { if (id === activeId) return; commitActive(); const doc = store[id]; if (doc) loadDoc(doc); };
 
@@ -401,7 +342,7 @@ function Editor() {
         const c = await api.getConfig(settings, id);
         if (version !== syncVersion.current) return;
         if (c.ok && c.json?.graph) {
-          setStore(s => s[id] ? s : { ...s, [id]: { id, graph: c.json.graph } });
+          setStore(s => s[id] ? s : { ...s, [id]: { id, graph: c.json.graph, template_name: c.json.template_name } });
           imported++;
         }
       }
@@ -452,7 +393,8 @@ function Editor() {
       await startPipeline(settings, activeId);
       appendLog(`管道 ${activeId} 已启动`);
       setStatus('running');
-      setPreviewId(activeId); setPreviewTab('preview'); setPreviewFrom('editor'); setView('preview');
+      commitActive();
+      location.hash = detailsLink(activeId, 'overview', true);
     } catch (e: any) {
       setStatus('error');
       appendLog(`启动失败 ${activeId} · ${e.message}`, 'error');
@@ -563,24 +505,13 @@ function Editor() {
 
   const shownLog = log.filter((l) => levels[l.level]);
 
-  // 悬浮助手：共享一个节点挂到所有业务视图；登录/校验页不渲染。
-  // 预览/告警优先用子视图回传的实时选中项，其次用导航目标，最后用 hash
-  // 兜底（覆盖 #/preview?id= / #/alerts?pipeline=&uid= 深链接）。
-  const liveSelection =
-    agentSelection.token === agentViewToken && agentSelection.view === view
-      ? agentSelection
-      : null;
-  const fallbackPipeline = view === 'preview' || view === 'alerts' ? previewId : activeId;
-  const agentTarget = agentTargetFromContext(
-    view,
-    location.hash,
-    liveSelection?.pipelineId || '',
-    liveSelection?.alertUid || '',
-    fallbackPipeline,
-  );
+  // 页面变化时先丢弃旧选择，避免助手误用上一个设备或告警。
+  const live = selection.hash === hash ? selection : null;
+  const target = agentTargetFromContext(view, live ? '' : hash, live?.pipelineId, live?.alertUid,
+    view === 'editor' ? activeId : view === 'impl' ? route.id : '');
   const agentBall = (
-    <AgentBall settings={settings} role={role} view={view}
-      activeId={agentTarget.pipelineId} alertUid={agentTarget.alertUid} />
+    <AgentBall settings={settings} role={role} view={view} onLauncher={onLauncher}
+      activeId={target.pipelineId} alertUid={target.alertUid} />
   );
 
   // 登录 gate：未校验完不渲染任何业务界面；服务启用鉴权且未登录 → 登录页
@@ -591,46 +522,20 @@ function Editor() {
   if (view === 'wall') {
     return (
       <>
-        <WallView settings={settings} onBack={() => { setView('impl'); refreshStatus(); }} />
+        <WallView settings={settings} onBack={() => navigate('impl')} onSelectionChange={selectTarget} />
         {agentBall}
       </>
     );
   }
 
-  if (view === 'impl') {
+  if (view === 'impl' || view === 'alerts') {
     return (
       <div className="app">
-        <GlobalNav settings={settings} view="impl" role={role} onNavigate={navigate} />
-        <ImplConsole settings={settings} setSettings={setSettings} role={role}
-          onOpenPreview={(id, tab) => { setPreviewId(id); setPreviewTab(tab || 'preview'); setPreviewFrom('impl'); setView('preview'); }}
-          onOpenAlerts={(id) => { setPreviewId(id || ''); setPreviewFrom('impl'); setView('alerts'); }}
-          onBackToDev={() => { setView('editor'); refreshStatus(); }} />
-        {agentBall}
-      </div>
-    );
-  }
-
-  if (view === 'alerts') {
-    return (
-      <div className="app">
-        <GlobalNav settings={settings} view="alerts" role={role} onNavigate={navigate} />
-        <AlertsView settings={settings} initialPipeline={previewId}
-          onSelectionChange={onAlertsSelection}
-          backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
-          onBack={() => { setView(previewFrom); refreshStatus(); }} />
-        {agentBall}
-      </div>
-    );
-  }
-
-  if (view === 'preview') {
-    return (
-      <div className="app">
-        <GlobalNav settings={settings} view="preview" role={role} onNavigate={navigate} />
-        <PreviewView settings={settings} initialId={previewId} initialTab={previewTab}
-          onSelectionChange={onPreviewSelection}
-          backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
-          onBack={() => { setView(previewFrom); setPreviewId(''); setPreviewTab(undefined); refreshStatus(); }} />
+        <GlobalNav settings={settings} view={view} role={role} onNavigate={navigate} />
+        {view === 'impl'
+          ? <ImplConsole settings={settings} setSettings={setSettings} role={role} route={route}
+              onDiagnose={diagnose} onSelectionChange={selectTarget} />
+          : <AlertCenter key={visit} settings={settings} route={route} onSelectionChange={selectTarget} />}
         {agentBall}
       </div>
     );

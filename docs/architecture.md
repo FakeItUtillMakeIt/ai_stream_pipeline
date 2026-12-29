@@ -4,6 +4,26 @@
 
 [总体架构图](../readme.md#总体架构图)展示浏览器、C++ 服务、Agent 和媒体服务器的连接方式。[启动指南](./startup.md)给出端口、环境变量和检查步骤。下面分别说明控制请求和视频数据如何流转。
 
+### Web 页面与管道上下文
+
+```mermaid
+flowchart LR
+    Editor["流程编辑器"] -->|启动成功| Detail["管道详情"]
+    Impl["实施台"] -->|选择设备| Detail
+    Wall["监控大屏"] -->|选择画面| Detail
+    Wall -->|告警详情| Records["告警记录"]
+    Detail -->|关联告警| Records
+    Detail -->|查看证据| Evidence["证据库"]
+    subgraph Center["告警中心"]
+        Records
+        Evidence
+        Stats["统计分析"]
+    end
+    Records -->|选择管道| Detail
+```
+
+前端根据 URL 中的管道 ID 打开详情，按当前设备筛选节点指标。告警中心切换分区时沿用选中的管道。助手发起查询时会携带所在页面、选中的设备和告警标识。旧预览链接由前端转换，详见[页面导航](./pipeline_editor.md#7-页面导航与运行排查)。
+
 ### 控制请求与 Agent
 
 Web 开发服务器（5173）将 `/api`、`/health` 和 `/agent` 转发给 C++ 服务（8080）。托管静态页面时，浏览器直接访问 8080。编排、启停和指标查询都可以直接使用 C++ API。启用助手时，C++ 只代理 `/agent/health`、`/agent/chat` 和 `/agent/confirm`。

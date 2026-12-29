@@ -23,5 +23,5 @@ export function streamHealth(nodes: unknown) {
   const first = streams[0];
   const ok = first.stream_state === 'connected';
   const label = ok && streams.length > 1 ? '流已连接' : describe(first);
-  return { label, detail, ok };
+  return { label, detail, ok, state: first.stream_state as string };
 }

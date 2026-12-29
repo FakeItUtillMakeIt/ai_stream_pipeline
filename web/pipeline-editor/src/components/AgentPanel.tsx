@@ -176,8 +176,8 @@ function contextLabel(view: string, activeId: string, alertUid?: string): string
     editor: '研发编辑器',
     impl: '实施台',
     wall: '大屏',
-    preview: '预览',
-    alerts: '告警',
+    preview: '管道详情',
+    alerts: '告警中心',
   };
   const base = labels[view] || view || '页面';
   const target = (alertUid || activeId || '').trim();
@@ -304,7 +304,9 @@ export default function AgentPanel({
   }, [open, messages, pending, confirmState?.status, error, busy]);
 
   const roleLabel = role === 'dev' ? '研发' : role === 'impl' ? '实施' : '助手';
-  const prompts = QUICK_PROMPTS[role === 'dev' ? 'dev' : 'impl'];
+  const defaults = QUICK_PROMPTS[role === 'dev' ? 'dev' : 'impl'];
+  const prompts = activeId && (view === 'impl' || view === 'wall')
+    ? ['诊断当前管道', '分析当前管道的推理帧率', ...defaults.slice(0, 4)] : defaults;
   const chip = contextLabel(view, activeId, alertUid);
   const confirmBusy = actionBusy || confirmState?.busy === true;
 
@@ -503,6 +505,9 @@ export default function AgentPanel({
       <div className="agent-drawer-mask" onClick={onClose} />
       <aside
         className="agent-drawer"
+        onClick={e => {
+          if (e.target instanceof Element && e.target.closest('a[href^="#/"]')) onClose();
+        }}
         role="dialog"
         aria-modal="true"
         aria-label="Sevnce AI Pipe 助手"

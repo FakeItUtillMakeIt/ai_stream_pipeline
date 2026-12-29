@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiSettings, api, listPipelines, PipelineInfo } from '../api/client';
+import { alertsLink, detailsLink } from '../api/navigation';
 import { MediaImg } from './Media';
 
 interface PreGate { triggered?: boolean; alert_name?: string; snapshot?: string; }
@@ -41,7 +42,7 @@ function EventClip({ settings, path }: { settings: ApiSettings; path: string }) 
   );
 }
 
-interface AlertStats {
+export interface AlertStats {
   new?: number; ack?: number; dismiss?: number; resolve?: number; total?: number;
   types?: Record<string, number>;
   decisions?: Record<string, number>;
@@ -64,11 +65,11 @@ function alertRouteParams(): URLSearchParams {
 
 const csvCell = (value: unknown) => `"${String(value ?? '').replace(/"/g, '""')}"`;
 
-export default function AlertsView({ settings, initialPipeline, onBack, backLabel = '← 返回', onSelectionChange }: {
-  settings: ApiSettings; initialPipeline?: string; onBack: () => void; backLabel?: string;
+export default function AlertsView({ settings, initialPipeline, embedded = false, onSelectionChange }: {
+  settings: ApiSettings; initialPipeline?: string; embedded?: boolean;
   onSelectionChange?: (pipeline: string, uid: string) => void;
 }) {
-  const route = useRef(alertRouteParams()).current;
+  const route = useRef(embedded ? new URLSearchParams() : alertRouteParams()).current;
   const [pipes, setPipes] = useState<PipelineInfo[]>([]);
   const [pipeline, setPipeline] = useState(initialPipeline || route.get('pipeline') || '');
   const [type, setType] = useState(route.get('type') || '');
@@ -79,7 +80,7 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
   const [items, setItems] = useState<AlertRec[]>([]);
   const [total, setTotal] = useState(0);
   const [stats, setStats] = useState<AlertStats>({});
-  const [detail, setDetail] = useState<string | null>(null);
+  const [detail, setDetail] = useState<string | null>(route.get('uid'));
   const [err, setErr] = useState('');
   const [ackError, setAckError] = useState('');
   const querySeq = useRef(0);
@@ -165,7 +166,7 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
   currentRefresh.current = refresh;
   const loadMore = () => loadAlerts(items.length, true);
 
-  useEffect(() => { listPipelines(settings).then(setPipes).catch(() => {}); /* eslint-disable-next-line */ }, [settings.baseUrl, settings.token]);
+  useEffect(() => { if (embedded) return; listPipelines(settings).then(setPipes).catch(() => {}); /* eslint-disable-next-line */ }, [settings.baseUrl, settings.token]);
   useEffect(() => { refresh(); }, [refresh]);
   useEffect(() => {
     // 已加载多页时暂停自动刷新，避免把用户翻出来的记录冲掉
@@ -176,7 +177,9 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
 
   // 筛选条件写入 URL，刷新/分享/前进后退可恢复
   useEffect(() => {
+    if (embedded) return;
     const params = new URLSearchParams();
+    if (detail) params.set('uid', detail);
     if (pipeline) params.set('pipeline', pipeline);
     if (type) params.set('type', type);
     if (proc !== 'all') params.set('proc', proc);
@@ -186,21 +189,7 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
     const query = params.toString();
     const next = '#/alerts' + (query ? '?' + query : '');
     if (location.hash !== next) history.replaceState(null, '', next);
-  }, [pipeline, type, proc, decision, range, q]);
-
-  useEffect(() => {
-    const onHash = () => {
-      const params = alertRouteParams();
-      setPipeline(params.get('pipeline') || '');
-      setType(params.get('type') || '');
-      setProc(params.get('proc') || 'all');
-      setDecision(params.get('decision') || 'all');
-      setRange(params.get('range') || 'all');
-      setQ(params.get('q') || '');
-    };
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
-  }, []);
+  }, [pipeline, type, proc, decision, range, q, detail, embedded]);
 
   // 筛选条件变化时清空选择；自动刷新/加载更多不会打断勾选
   useEffect(() => {
@@ -294,37 +283,36 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
   return (
     <div className="alerts">
       <div className="al-top">
-        <button className="btn" onClick={onBack}>{backLabel}</button>
-        <span className="al-title">告警记录</span>
+        {embedded && <a className="btn sm" href={alertsLink(pipeline)}>在告警中心打开</a>}
         <label className="al-check-all" title="全选当前列表">
           <input type="checkbox" checked={allSelected} onChange={toggleAll} disabled={items.length === 0} /> 全选
         </label>
-        <select value={pipeline} onChange={(e) => setPipeline(e.target.value)}>
+        {!embedded && <select aria-label="筛选管道" value={pipeline} onChange={e => { setDetail(null); setPipeline(e.target.value); }}>
           <option value="">全部管道</option>
           {pipes.map((p) => <option key={p.id} value={p.id}>{p.id}</option>)}
-        </select>
-        <select value={type} onChange={(e) => setType(e.target.value)}>
+        </select>}
+        <select value={type} onChange={e => { setDetail(null); setType(e.target.value); }}>
           <option value="">全部类型</option>
           {Array.from(new Set([...ALERT_TYPES, ...Object.keys(stats.types || {})])).map((t) => (
             <option key={t} value={t}>{TYPE_LABEL[t] || t}</option>
           ))}
         </select>
-        <select value={proc} onChange={(e) => setProc(e.target.value)}>
+        <select value={proc} onChange={e => { setDetail(null); setProc(e.target.value); }}>
           <option value="all">全部状态</option>
           <option value="new">未处理</option><option value="ack">已确认</option>
           <option value="dismiss">误报</option><option value="resolve">已解决</option>
         </select>
-        <select value={decision} onChange={(e) => setDecision(e.target.value)}>
+        <select value={decision} onChange={e => { setDetail(null); setDecision(e.target.value); }}>
           <option value="all">全部判决</option>
           <option value="PUSH">闸门:PUSH</option><option value="HOLD">闸门:HOLD</option>
           <option value="DROP">闸门:DROP</option><option value="PASSTHROUGH">闸门:直通</option>
           <option value="none">无闸门</option>
         </select>
-        <select value={range} onChange={(e) => setRange(e.target.value)}>
+        <select value={range} onChange={e => { setDetail(null); setRange(e.target.value); }}>
           <option value="all">全部时间</option><option value="today">今天</option>
           <option value="7d">近7天</option><option value="30d">近30天</option>
         </select>
-        <input className="al-q" placeholder="搜索 描述/类型/管道" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className="al-q" placeholder="搜索 描述/类型/管道" value={q} onChange={e => { setDetail(null); setQ(e.target.value); }} />
         <div className="spacer" />
         {newAlert > 0 && (
           <button className="al-new" onClick={() => { setNewAlert(0); refresh(); }} title="有新告警，点击刷新到最新">
@@ -343,7 +331,7 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
       </div>
       {err && <div className="al-err">{err}</div>}
       {ackError && <div className="al-err" role="alert">{ackError}</div>}
-      <AlertOverview stats={stats} />
+
 
       <div className="al-body">
         {busy && items.length === 0 ? (
@@ -384,7 +372,7 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
                       {g?.error ? ` · ${g.error}` : ''}
                     </span>
                   </div>
-                  <div className="al-time">{a.ts ? new Date(a.ts).toLocaleString() : '—'}</div>
+                  <div className="al-time">{a.ts ? new Date(a.ts).toLocaleString('zh-CN', { hour12: false }) : '—'}</div>
                 </div>
                 <div className="al-acts" onClick={(e) => e.stopPropagation()}>
                   {pr === 'new' && <button className="btn sm" disabled={ackBusy} onClick={() => applyStatus([a.uid], 'ack')}>确认</button>}
@@ -398,8 +386,11 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
                       <div className="al-detail-card">
                         <div className="al-detail-title">触发信息</div>
                         <div className="al-detail-row"><span>类型</span><b>{typeLabel}</b></div>
-                        <div className="al-detail-row"><span>时间</span><b>{a.ts ? new Date(a.ts).toLocaleString() : '—'}</b></div>
-                        <div className="al-detail-row"><span>管道</span><b>{a.pipeline}</b></div>
+                        <div className="al-detail-row"><span>时间</span><b>{a.ts ? new Date(a.ts).toLocaleString('zh-CN', { hour12: false }) : '—'}</b></div>
+                        <div className="al-detail-row"><span>管道</span>
+                          <a href={detailsLink(a.pipeline)}>{a.pipeline}</a>
+                          <a className="btn sm" href={alertsLink(a.pipeline, 'evidence')}>证据库</a>
+                        </div>
                         <div className="al-detail-row"><span>处理</span><b>{PROC_LABEL[pr] || pr}</b></div>
                         <div className="al-detail-row"><span>描述</span><b>{a.description || (a.alert?.description as string) || '—'}</b></div>
                         <div className="al-detail-row"><span>证据层</span><b>{a.pre_gate?.triggered ? '已触发' : a.pre_gate ? '未触发' : '无'}</b></div>
@@ -477,7 +468,7 @@ export default function AlertsView({ settings, initialPipeline, onBack, backLabe
   );
 }
 
-function AlertOverview({ stats }: { stats: AlertStats }) {
+export function AlertOverview({ stats }: { stats: AlertStats }) {
   const daily = stats.daily || [];
   const types = Object.entries(stats.types || {})
     .sort((a, b) => b[1] - a[1])

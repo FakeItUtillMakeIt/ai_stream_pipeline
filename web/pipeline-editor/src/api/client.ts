@@ -36,7 +36,7 @@ export function resolveWhoami(r: { ok: boolean; status: number; json: any }): {
   return { role, authEnabled: !!(r.ok && r.json?.auth_enabled) };
 }
 
-// 导航栏、实施台和预览页可能同时请求同一份指标。仅共享在途请求。
+// 导航栏、实施台和管道详情可能同时请求同一份指标。仅共享在途请求。
 const metricsRequests = new Map<string, ReturnType<typeof req>>();
 function getMetrics(s: ApiSettings) {
   const key = JSON.stringify([s.baseUrl, s.token]);

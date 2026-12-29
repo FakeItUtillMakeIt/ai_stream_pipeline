@@ -1,0 +1,149 @@
+/* 设备管理、单路详情和告警中心 */
+.app a, .wall a { color: var(--cyan); text-decoration: none; }
+.app a.btn { color: var(--text); }
+.app a:hover, .wall a:hover { text-decoration: underline; }
+.impl-top, .impl-filter, .ilbulk, .center-head, .device-detail > header,
+.device-links, .device-actions, .device-extra, .device-performance, .wall-controls {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.impl-top, .impl-filter, .ilbulk { flex: none; }
+.impl-top .spacer, .impl-filter .spacer, .device-detail .spacer { flex: 1; }
+.device-summary, .overview-strip {
+  display: grid; grid-template-columns: repeat(auto-fit,minmax(114px,1fr));
+  gap: 10px; padding: 14px 16px 6px;
+}
+.device-summary > *, .overview-strip > div {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 11px 14px; border: 1px solid var(--line); border-radius: 9px;
+  font-size: 13px; background: linear-gradient(125deg, var(--panel), var(--panel-2));
+  color: var(--muted); text-align: left; min-width: 0;
+}
+.device-summary > * { cursor: pointer; }
+.device-summary > *:hover, .device-summary [aria-pressed=true] { border-color: var(--cyan); }
+.device-summary b, .overview-strip strong {
+  font-size: 22px; color: var(--text); font-variant-numeric: tabular-nums;
+}
+.device-summary .normal b, .device-badge.normal, .overview-note .ok { color: var(--ok); }
+.device-summary .recovery b, .device-badge.recovery, .device-event.hot, .app .warn { color: var(--warn); }
+.device-summary .failed b, .device-badge.failed, .app [role=alert] { color: var(--danger); }
+.device-summary a b { color: var(--cyan); }
+.impl-filter { border-bottom: 1px solid var(--line); padding: 10px 16px; }
+.impl-filter label { white-space: nowrap; color: var(--muted); font-size: 12px; }
+.impl-filter input { vertical-align: middle; }
+.impl-filter select { max-width: min(240px, 100%); }
+.impl-grid, .impl-list { padding-bottom: 85px; min-height: 0; }
+.impl-grid { align-items: stretch; }
+.impl-card.state-failed { border-color: var(--danger); }
+.impl-card.state-recovery { border-color: #956b24; }
+.impl-ch .impl-name { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.device-badge { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.device-badge::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor; margin-right: 6px; }
+.device-performance, .device-links, .device-event { font-size: 12px; color: var(--muted); }
+.device-performance b { color: var(--text); font-variant-numeric: tabular-nums; }
+.device-links { justify-content: space-between; }
+.impl-cb { flex: 1; overflow-wrap: anywhere; }
+.impl-cb .impl-url { color: var(--muted); font-size: 12px; }
+.impl-cf { margin-top: auto; }
+.device-actions { width: 100%; }
+.device-actions .btn { margin: 0; text-align: center; white-space: nowrap; }
+.device-actions > :nth-child(4) { margin-left: auto; }
+.device-extra { flex-basis: 100%; font-size: 12px; padding-top: 6px; border-top: 1px solid var(--line); }
+.impl .iltbl { min-width: 1040px; table-layout: auto; }
+.impl .iltbl td { white-space: normal; overflow-wrap: anywhere; max-width: 290px; }
+.impl .iltbl td:last-child { min-width: 246px; }
+.impl .iltbl td:first-child { min-width: 116px; }
+.impl .iltbl td:nth-child(4) { width: 22%; }
+.ilbulk { margin: 0; border: 0; min-width: 0; padding-right: 90px; }
+.masked-address, .stream-detail { overflow-wrap: anywhere; white-space: pre-wrap; }
+.masked-address button { margin-left: 8px; }
+@media (min-width: 1150px) {
+  .compact .impl-card { flex-basis: calc((100% - 42px) / 4); }
+}
+.compact .impl-cb, .compact .impl-ch, .compact .impl-cf { padding: 8px 12px; }
+.compact .impl-grid { gap: 10px; }
+
+/* 抽屉和跨页面分区 */
+.detail-mask { position: fixed; inset: 0; z-index: 24; background: rgba(0, 6, 16, .65); }
+.device-detail {
+  display: flex; flex-direction: column; position: fixed; inset: 0 0 0 auto;
+  width: min(100%, max(760px, 72vw)); z-index: 25; background: var(--bg);
+  border-left: 1px solid var(--line); box-shadow: -20px 0 64px #0007; outline: none;
+}
+.device-detail.expanded { width: 100%; }
+.center-head, .device-detail > header { flex: none; gap: 12px; background: var(--panel); padding: 14px 18px; }
+.center-head h2 { font-size: 17px; margin: 0 12px 0 0; }
+.center-head select, .device-detail > header select, .wall-controls select {
+  max-width: min(280px, 50vw); color: var(--text); background: var(--panel-2);
+  border-radius: 6px; border: 1px solid var(--line); padding: 6px 10px;
+}
+.center-head select { margin-left: auto; }
+.center-head nav, .device-detail > nav {
+  display: flex; gap: 4px; white-space: nowrap; overflow-x: auto; font-size: 13px;
+}
+.device-detail > nav { flex: none; background: var(--panel); border-bottom: 1px solid var(--line); padding: 0 14px; }
+.center-head nav a, .device-detail > nav a { padding: 9px 14px; color: var(--muted); border-bottom: 2px solid transparent; }
+.center-head nav [aria-current], .device-detail > nav [aria-current] {
+  background: #20caff12; border-color: var(--cyan); color: var(--cyan);
+}
+.detail-body, .alert-center, .alerts, .inline-logs.log-drawer {
+  display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; height: auto;
+}
+.inline-logs.log-drawer { position: static; width: auto; border: 0; animation: none; }
+.inline-logs .log-bar, .inline-logs .log-head, .alerts .al-top { flex-wrap: wrap; height: auto; }
+.device-detail .pv-body, .stats-body, .alert-center .pv-body { padding-bottom: 86px; }
+.device-detail .pv-pane { max-width: 1250px; margin: 0 auto; }
+.device-detail .pv-live-wrap { max-width: 850px; margin: 10px auto; }
+.overview-strip { grid-template-columns: repeat(4, minmax(0,1fr)); padding: 0 0 10px; }
+.overview-strip > div { align-items: flex-start; flex-direction: column; }
+.overview-strip strong { font-size: 19px; }
+.overview-note {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 14px;
+  border: 1px solid var(--line); font-size: 13px; border-radius: 6px; margin-bottom: 10px;
+}
+.device-detail .impl-diagbox { margin: 10px 0; }
+.device-detail .impl-diagitem { align-items: center; gap: 8px; }
+.stats-body { overflow: auto; width: min(100%, 1160px); margin: 0 auto; padding: 18px 22px 86px; }
+.stats-body h3 { font-size: 15px; }
+.stats-body small { font-weight: 400; margin-left: 8px; color: var(--muted); }
+.stats-body .al-overview { padding: 24px; gap: 32px; border-radius: 10px; }
+.stats-body .al-overview-title { font-size: 14px; }
+.stats-body .al-bars { height: 145px; gap: 14px; margin-top: 18px; }
+.stats-body .al-bar { width: 35px; }
+.stats-body .al-type-chip { font-size: 13px; }
+.ranking { margin-top: 16px; background: var(--panel); border-radius: 10px; padding: 6px 22px 20px; }
+.ranking a { display: grid; grid-template-columns: 32px 1fr 2fr 70px; gap: 14px; padding: 12px 0; border-top: 1px solid var(--border); align-items: center; font-size: 13px; }
+.ranking b { overflow-wrap: anywhere; }
+.ranking meter { width: 100%; }
+.ranking strong { text-align: right; }
+@media (max-width: 980px) {
+  .device-summary { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 5px; padding: 8px; }
+  .device-summary > * { padding: 7px 10px; }
+  .device-summary b { font-size: 17px; }
+  .gnav .gnav-health, .gnav .gnav-role { display: none; }
+  .impl-top .impl-sub, .impl-top .spacer { display: none; }
+  .impl-top, .impl-filter, .ilbulk { padding: 8px 10px; gap: 6px; }
+  .impl-fq { width: 180px; }
+  .stats-body .al-overview { flex-wrap: wrap; }
+}
+@media (max-width: 700px) {
+  .app .gnav { padding: 7px 10px; gap: 7px; justify-content: space-between; }
+  .gnav .gnav-tabs { order: 3; width: 100%; }
+  .gnav .gnav-tabs button { padding: 5px; flex: 1; white-space: nowrap; }
+  .impl-top .impl-brand { display: none; }
+  .impl-top .btn, .impl-top .seg button { font-size: 12px; padding: 6px; }
+  .impl-filter .impl-fq { width: 100%; min-width: 0; }
+  .impl-filter .spacer { display: none; }
+  .device-summary > * { font-size: 12px; padding: 6px; }
+  .device-summary b { font-size: 16px; }
+  .overview-strip { grid-template-columns: 1fr 1fr; }
+  .device-detail > header, .center-head { padding: 9px; gap: 6px; }
+  .device-detail > header select { max-width: 34vw; }
+  .center-head nav a, .device-detail > nav a { padding: 8px; }
+  .stats-body { padding: 12px; }
+  .stats-body .al-overview { padding: 12px; }
+  .stats-body .al-bars { gap: 7px; }
+  .stats-body .al-bar { width: 24px; }
+  .device-detail .impl-diagitem { flex-wrap: wrap; }
+  .app .agent-ball { width: 43px; height: 43px; bottom: 12px; right: 12px; }
+  .app .agent-ball-label { display: none; }
+}

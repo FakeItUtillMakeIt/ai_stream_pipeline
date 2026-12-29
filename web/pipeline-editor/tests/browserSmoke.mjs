@@ -85,7 +85,7 @@ try {
   assert.equal(confirmations, 1);
   assert.equal(configReads, 1);
   await button('关闭助手').click();
-  await button('大屏').click();
+  await button('监控大屏').click();
   await page.locator('.wall .resource-trigger.warning').waitFor();
   await page.locator('.wall-stat').getByText('0/1', { exact: true }).waitFor();
   assert.deepEqual(errors, []);

@@ -66,6 +66,9 @@ export function agentTargetFromContext(
   const hashPipeline = cleanTarget(params.get('pipeline'));
   const hashAlert = cleanTarget(params.get('uid') || params.get('alert'));
 
+  if (view === 'impl' || view === 'wall') {
+    return { pipelineId: livePipeline || fallback, alertUid: liveAlert };
+  }
   if (view === 'preview') {
     return {
       pipelineId:
