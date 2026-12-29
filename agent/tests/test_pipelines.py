@@ -315,6 +315,9 @@ async def test_pipeline_detail_impl_hides_model_paths_graph_and_secrets() -> Non
     routes = {
         STATUS_PATH: {"id": "p1", "running": True},
         CONFIG_PATH: detail_config(),
+        METRICS_PATH: {"pipelines": {"p1": [
+            {"type": "rtmp_sink", "stream_state": "reconnecting", "reconnect_attempts": 4},
+        ]}},
     }
 
     result = await tool("get_pipeline_detail").handler(
@@ -359,6 +362,9 @@ async def test_pipeline_detail_impl_hides_model_paths_graph_and_secrets() -> Non
     methods = {(item["method"], item["path"]) for item in seen}
     assert ("POST", STATUS_PATH) in methods
     assert ("GET", CONFIG_PATH) in methods
+    assert next(r for r in seen if r["path"] == CONFIG_PATH)["params"]["deployed"] == "1"
+    assert result.data["streams"][0]["reconnect_attempts"] == 4
+    assert "stream_reconnecting" in result.data["problem_reasons"]
 
 
 async def test_pipeline_detail_dev_includes_rules_and_model_paths_without_keys() -> None:
@@ -622,3 +628,16 @@ def test_pipeline_tools_export_expected_specs() -> None:
         assert spec.parameters["required"] == ["pipeline_id"]
         assert spec.parameters["properties"]["pipeline_id"]["type"] == "string"
     assert tool("list_pipelines").parameters["properties"] == {}
+
+
+def test_overview_reports_stalled_source_even_if_sink_still_has_frames() -> None:
+    data = pipeline_tools.pipeline_overview(
+        {"pipelines": [{"id": "p", "running": True}]},
+        {"pipelines": {"p": [
+            {"type": "rtsp_source", "stream_state": "stalled", "last_packet_age_ms": 3200},
+            {"type": "rtmp_sink", "stream_state": "connected", "fps": 25},
+        ]}}, [],
+    )
+    assert data["problem_pipelines"] == ["p"]
+    assert data["problems"][0]["reasons"] == ["stream_stalled"]
+    assert data["problems"][0]["streams"][0]["last_packet_age_ms"] == 3200

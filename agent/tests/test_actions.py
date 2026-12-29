@@ -741,6 +741,7 @@ def test_start_stop_ack_use_exact_frozen_payloads() -> None:
                 "proc": "ack",
                 "note": ("现场已核实 x" * 40)[:ACK_NOTE_MAX],
                 "by": "agent",
+                "expected_proc": "new",
             },
         ),
     ]
@@ -781,12 +782,26 @@ def test_ack_without_note_sends_empty_note_and_bounds_long_notes() -> None:
         )
 
     assert backend.writes == [
-        (ACK_PATH, {"uid": "a1", "proc": "ack", "note": "", "by": "agent"}),
+        (ACK_PATH, {"uid": "a1", "proc": "ack", "note": "", "by": "agent", "expected_proc": "new"}),
         (
             ACK_PATH,
-            {"uid": "a2", "proc": "ack", "note": "n" * ACK_NOTE_MAX, "by": "agent"},
+            {"uid": "a2", "proc": "ack", "note": "n" * ACK_NOTE_MAX, "by": "agent", "expected_proc": "new"},
         ),
     ]
+
+
+@pytest.mark.parametrize("proc", ["resolve", "dismiss"])
+def test_closed_alert_cannot_be_queued_for_ack(proc: str) -> None:
+    backend = FakeBackend(alerts=[{"uid": "a1", "proc": proc}])
+    llm = FakeLLM([
+        action_turn("request_ack_alert", {"uid": "a1"}),
+        AssistantTurn(content="告警已处理"),
+    ])
+    app, backend, _, _, _ = make_app(backend=backend, llm=llm)
+    with TestClient(app) as client:
+        response = chat(client, message="确认 a1")
+    assert response.json()["pending_action"] is None
+    assert backend.writes == []
 
 
 def test_ack_of_already_acked_alert_is_a_noop() -> None:
@@ -1117,7 +1132,8 @@ def test_execution_failure_returns_a_failed_card_and_is_audited() -> None:
     assert "无法确认目标当前状态" in last["result_summary"]
 
 
-def test_execute_rechecks_ack_state_and_noops() -> None:
+@pytest.mark.parametrize("changed", ["ack", "resolve", "dismiss"])
+def test_execute_rechecks_ack_state(changed: str) -> None:
     backend = FakeBackend(
         alerts=[
             {"uid": "a1", "pipeline": "p1", "type": "fall", "proc": "new"}
@@ -1129,7 +1145,7 @@ def test_execute_rechecks_ack_state_and_noops() -> None:
     with TestClient(app) as client:
         response = chat(client, message="确认 a1")
         body = response.json()
-        backend.alerts[0]["proc"] = "ack"  # someone else acknowledged it
+        backend.alerts[0]["proc"] = changed
         confirmed = confirm(
             client,
             session_id=body["session_id"],
@@ -1137,11 +1153,12 @@ def test_execute_rechecks_ack_state_and_noops() -> None:
         )
 
     assert confirmed.status_code == 200
-    assert confirmed.json()["ok"] is True
-    assert confirmed.json()["card"]["data"]["status"] == "noop"
-    assert confirmed.json()["message"] == "告警已是确认状态，无需重复操作"
+    assert confirmed.json()["ok"] is (changed == "ack")
+    expected = "noop" if changed == "ack" else "failed"
+    assert confirmed.json()["card"]["data"]["status"] == expected
+    assert ("无需重复" if changed == "ack" else "已变化") in confirmed.json()["message"]
     assert backend.writes == []
-    assert actions.get(body["pending_action"]["action_id"]).status == "noop"
+    assert actions.get(body["pending_action"]["action_id"]).status == expected
 
 
 def test_registry_exposes_the_three_action_tools_only() -> None:

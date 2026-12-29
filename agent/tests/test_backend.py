@@ -264,3 +264,19 @@ async def test_non_object_json_response_maps_to_bad_json() -> None:
     exc = caught.value
     assert exc.status == 502
     assert exc.code == "bad_json"
+
+
+async def test_pooled_requests_keep_credentials_and_timeouts_separate() -> None:
+    seen = []
+
+    def handler(request):
+        seen.append((request.headers.get("authorization"), request.headers.get("cookie"),
+                     request.extensions["timeout"]["read"]))
+        return httpx.Response(200, json={}, headers={"set-cookie": "session=private"})
+
+    backend = client_with(handler)
+    async with backend.pooled():
+        await backend.get_json("/one", "first", timeout_s=1)
+        await backend.get_json("/two", "second")
+        await backend.get_json("/health", "")
+    assert seen == [("Bearer first", None, 1), ("Bearer second", None, 5), (None, None, 5)]

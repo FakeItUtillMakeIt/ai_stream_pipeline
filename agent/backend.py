@@ -8,6 +8,7 @@ and can safely surface the error text without leaking credentials.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 from urllib.parse import quote
 
@@ -99,6 +100,17 @@ class BackendClient:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
         self._transport = transport
+        self._pool: httpx.AsyncClient | None = None
+
+    @asynccontextmanager
+    async def pooled(self):
+        """Bind the pool to the ASGI lifespan and its event loop."""
+        async with httpx.AsyncClient(transport=self._transport) as client:
+            self._pool = client
+            try:
+                yield
+            finally:
+                self._pool = None
 
     async def get_json(
         self,
@@ -146,16 +158,14 @@ class BackendClient:
             headers["Authorization"] = f"Bearer {token}"
 
         try:
-            async with httpx.AsyncClient(
-                timeout=timeout, transport=self._transport
-            ) as client:
-                response = await client.request(
-                    method,
-                    url,
-                    params=query,
-                    json=json_body,
-                    headers=headers,
+            scope = nullcontext(self._pool) if self._pool else httpx.AsyncClient(transport=self._transport)
+            async with scope as client:
+                request = client.build_request(
+                    method, url, params=query, json=json_body, headers=headers, timeout=timeout,
                 )
+                # Connection reuse must never forward another caller's cookies.
+                request.headers.pop("cookie", None)
+                response = await client.send(request)
         except httpx.TimeoutException:
             raise BackendError(
                 503,

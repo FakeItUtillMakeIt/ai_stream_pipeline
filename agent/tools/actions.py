@@ -173,6 +173,9 @@ async def _request_ack_alert(args: dict, ctx: ToolContext) -> ToolResult:
     if alert.get("proc") == "ack":
         return _noop(ACK_TOOL, target)
 
+    if alert.get("proc") != "new":
+        return _error("告警状态已变化，仅能确认未处理的告警")
+
     alert_type = redact_text(
         alert.get("type") if isinstance(alert.get("type"), str) else ""
     )[:_DETAIL_MAX]
@@ -198,7 +201,7 @@ async def _request_ack_alert(args: dict, ctx: ToolContext) -> ToolResult:
         target=target,
         title=f"确认告警 {target}",
         detail=detail,
-        args={"uid": target, "proc": "ack", "note": note, "by": "agent"},
+        args={"uid": target, "proc": "ack", "expected_proc": "new", "note": note, "by": "agent"},
         request_id=getattr(ctx, "request_id", ""),
     )
     return _pending_result(action)
