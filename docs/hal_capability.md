@@ -109,6 +109,17 @@ include/ai_stream/hal/                        抽象接口 + 共享工具
 - 编码：全部 HAL 编码器输出 **AnnexB 包 + AnnexB extradata**，AVCDecoderConfigurationRecord
   由 muxer（容器）生成
 
+### NVDEC 设备帧
+
+CUDA Runtime 支持获取驱动入口时，NVDEC 和 FFmpeg 的 NVENC 编码器会尝试与预处理共用 CUDA 主上下文。
+每个编解码器独立持有引用，关闭一路不会销毁其他管线仍在使用的上下文。获取失败时沿用 FFmpeg 的设备创建流程。
+`DecodedFrame::gpu_owner` 同时持有 Y 和 UV 平面，解码节点将其所有权传递给帧包。
+若后端只提供临时指针，节点在下次解码前将两平面复制到一块池化显存并等待复制完成。
+扩展了 `DecodedFrame` 结构，外部解码后端需同步重新编译。
+
+在支持 NVDEC 的 CUDA 测试构建中，运行 `AI_STREAM_TEST_NVDEC=1 ctest --test-dir build -R NvdecPlanes --output-on-failure`，
+可验证停流后保留的首帧与主存 NV12 逐字节一致。
+
 ### TensorRT 检测
 
 推理和 CUDA Graph 捕获复用同一块引擎工作区。检测节点按配置值和当前 profile 批量上限的较小值分配输入输出缓冲区。

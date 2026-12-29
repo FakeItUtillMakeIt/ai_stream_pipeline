@@ -47,6 +47,7 @@ public:
     void setVideoDecoderBackend(hal::VideoDecoderBackend backend);
 
 private:
+    bool configureImpl(const std::string& node_id, const nlohmann::json& params) override;
     std::shared_ptr<DecoderContext> getOrCreateDecoder(
         uint32_t stream_id, int codec_id,
         const uint8_t* extradata, int extradata_size,
@@ -67,6 +68,7 @@ private:
     std::string decoder_type_ = "h264";
     bool output_bgr_ = true;
     bool output_nv12_ = false;
+    bool gpu_nv12_only_ = false;
 
     // 快照配置
     std::atomic<bool> snapshot_enabled_{false};
@@ -77,7 +79,7 @@ private:
     int frame_count_ = 0;
     std::atomic<bool> use_hw_{false};
 #ifdef WITH_CUDA
-    cudaStream_t cuda_stream_ = nullptr;  // 用于 NV12→BGR 转换
+    cudaStream_t cuda_stream_ = nullptr;  // 复制无所有权的 NV12 平面
 #endif
 };
 

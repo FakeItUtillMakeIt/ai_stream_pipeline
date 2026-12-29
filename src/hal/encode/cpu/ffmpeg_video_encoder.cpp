@@ -1,6 +1,9 @@
 // src/hal/ffmpeg/ffmpeg_video_encoder.cpp
 // FFmpeg 软件编码 IVideoEncoder 后端实现——见头文件说明
 #include "ffmpeg_video_encoder.h"
+#ifdef WITH_CUDA
+#include "src/hal/common/ffmpeg_cuda_device.h"
+#endif
 #include "ai_stream/hal/i_video_encoder.h"
 #include "ai_stream/hal/h264_extradata.h"
 #include "3rd_party/log_mgr/log_mgr.h"
@@ -63,6 +66,11 @@ bool FFmpegVideoEncoder::open(const VideoEncoderConfig& config) {
         av_opt_set(codec_ctx_->priv_data, "preset", "fast", 0);
         av_opt_set(codec_ctx_->priv_data, "tune", "zerolatency", 0);
     } else if (std::string(codec->name).find("nvenc") != std::string::npos) {
+#ifdef WITH_CUDA
+        // NVENC 借用与解码和预处理相同的主上下文，减少多路启停时的驱动分配。
+        // 获取失败时保留空指针，仍由 FFmpeg 自行选择设备。
+        codec_ctx_->hw_device_ctx = sharedCudaDevice();
+#endif
         codec_ctx_->max_b_frames = 0;
         av_opt_set(codec_ctx_->priv_data, "preset", "p4", 0);
         av_opt_set(codec_ctx_->priv_data, "tune", "ull", 0);

@@ -5,8 +5,12 @@
 #include <opencv2/core.hpp>
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <vector>
+#ifdef WITH_CUDA
+#include <cuda_runtime.h>
+#endif
 
 extern "C" {
 #include <libavutil/pixfmt.h>
@@ -19,6 +23,7 @@ namespace {
 
 class FrameSink : public core::Node {
 public:
+    bool acceptsGpuFrame() const override { return true; }
     bool start() override { running_ = true; return true; }
     void stop() override { running_ = false; }
     void pushData(std::shared_ptr<core::BasePacket> packet) override {
@@ -53,7 +58,8 @@ TEST(FFmpegDecodeTest, SoftwareFallbackPreservesBgrWhenNv12Requested) {
         ASSERT_NE(decoder, nullptr);
         ASSERT_TRUE(decoder->configure("decode", {
             {"decoder_backend", "ffmpeg"}, {"output_bgr", decoder == reference},
-            {"output_nv12", decoder == fallback}, {"queue", {{"capacity", 256}}}
+            {"output_nv12", decoder == fallback}, {"gpu_nv12_only", true},
+            {"queue", {{"capacity", 256}}}
         }));
         source->addDownstream(decoder);
         auto sink = decoder == reference ? expected : actual;
@@ -83,6 +89,55 @@ TEST(FFmpegDecodeTest, SoftwareFallbackPreservesBgrWhenNv12Requested) {
     EXPECT_GT(cv::norm(*expected->first->mat, cv::NORM_INF), 0);
     EXPECT_EQ(cv::norm(*expected->first->mat, *actual->first->mat, cv::NORM_INF), 0);
 }
+
+#ifdef WITH_CUDA
+TEST(FFmpegDecodeTest, NvdecPlanesRemainValidAfterStopAndMatchHostNv12) {
+    if (!std::getenv("AI_STREAM_TEST_NVDEC")) GTEST_SKIP() << "requires NVDEC";
+    auto source = std::make_shared<FileSourceNode>();
+    ASSERT_TRUE(source->configure("source", {
+        {"url", std::string("file://") + TEST_DATA_DIR + "/sample_5s.mp4"},
+        {"loop", false}, {"realtime", false}
+    }));
+    auto host = std::make_shared<FrameSink>();
+    auto device = std::make_shared<FrameSink>();
+    std::vector<std::shared_ptr<core::Node>> decoders;
+    for (const auto& sink : {host, device}) {
+        auto decoder = core::NodeFactory::instance().create("ffmpeg_decode", {});
+        ASSERT_TRUE(decoder);
+        ASSERT_TRUE(decoder->configure("decode", {
+            {"decoder_backend", "nvdec"}, {"output_bgr", false}, {"output_nv12", true},
+            {"gpu_nv12_only", sink == device}, {"queue", {{"capacity", 256}}}
+        }));
+        source->addDownstream(decoder);
+        decoder->addDownstream(sink);
+        ASSERT_TRUE(decoder->start());
+        decoders.push_back(decoder);
+    }
+    ASSERT_TRUE(source->start());
+    for (const auto& sink : {host, device}) {
+        ASSERT_EQ(sink->done.get_future().wait_for(std::chrono::seconds(10)),
+                  std::future_status::ready);
+        ASSERT_GT(sink->ids.size(), 100u);
+    }
+    source->stop();
+    for (auto& decoder : decoders) decoder->stop();
+    decoders.clear();
+    ASSERT_EQ(host->ids, device->ids);
+    ASSERT_TRUE(host->first->nv12);
+    const auto& frame = device->first;
+    EXPECT_FALSE(frame->nv12);
+    ASSERT_TRUE(frame->d_buf_owner && frame->d_uv_owner);
+    const int w = frame->d_width, h = frame->d_height;
+    ASSERT_EQ(w, 640);
+    ASSERT_EQ(h, 480);
+    std::vector<uint8_t> copy(w * h * 3 / 2);
+    ASSERT_EQ(cudaMemcpy2D(copy.data(), w, frame->d_ptr, frame->d_pitch, w, h,
+                           cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy2D(copy.data() + w * h, w, frame->d_data_uv, frame->d_pitch_uv,
+                           w, h / 2, cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(copy, *host->first->nv12);
+}
+#endif
 
 TEST(FFmpegDecodeTest, RebuildsConverterWhenResolutionChanges) {
     DecoderContext ctx;

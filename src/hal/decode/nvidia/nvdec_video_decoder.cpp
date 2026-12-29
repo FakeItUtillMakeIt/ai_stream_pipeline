@@ -1,6 +1,7 @@
 // src/hal/nvdec/nvdec_video_decoder.cpp
 // NVIDIA NVDEC 硬件视频解码——封装 FFmpeg + CUDA hwaccel 到 HAL 接口
 #include "nvdec_video_decoder.h"
+#include "src/hal/common/ffmpeg_cuda_device.h"
 #include "ai_stream/hal/video_decoder_factory.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 
@@ -142,7 +143,10 @@ bool NvdecVideoDecoder::initDecoder() {
         // 尝试设置 CUDA hwaccel
         AVHWDeviceType hw_type = av_hwdevice_find_type_by_name("cuda");
         if (hw_type != AV_HWDEVICE_TYPE_NONE) {
-            int ret = av_hwdevice_ctx_create(&hw_device_ctx_, hw_type, nullptr, nullptr, 0);
+            hw_device_ctx_ = sharedCudaDevice();
+            primary_context_ = hw_device_ctx_ != nullptr;
+            const int ret = primary_context_ ? 0 :
+                av_hwdevice_ctx_create(&hw_device_ctx_, hw_type, nullptr, nullptr, 0);
             if (ret == 0) {
                 codec_ctx_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
 
@@ -157,7 +161,7 @@ bool NvdecVideoDecoder::initDecoder() {
                     return pix_fmts[0];
                 };
 
-                LOG_INFO("[NvdecVideoDecoder] CUDA hwaccel enabled");
+                LOG_INFO_FMT("[NvdecVideoDecoder] CUDA hwaccel enabled (primary={})", primary_context_);
             } else {
                 LOG_WARN("[NvdecVideoDecoder] Failed to create CUDA hw device, using software");
                 if (hw_device_ctx_) {
@@ -230,16 +234,35 @@ bool NvdecVideoDecoder::decode(const uint8_t* packet_data, int packet_size,
         return false;
     }
 
-    // 硬件帧留在显存，暴露 GPU 平面指针供 GPU 预处理零拷贝消费。
-    // d_data/d_data_uv 仅在本调用内有效（下次 decode() 时 frame_ 被复用），
-    // 消费方需在本调用内复制到池化缓冲（D2D）。
     const bool is_cuda = (frame_->format == AV_PIX_FMT_CUDA);
-    if (is_cuda) {
+    const auto* hw = frame_->hw_frames_ctx
+        ? reinterpret_cast<const AVHWFramesContext*>(frame_->hw_frames_ctx->data) : nullptr;
+    const bool nv12 = is_cuda && hw && hw->sw_format == AV_PIX_FMT_NV12 &&
+                      frame_->data[0] && frame_->data[1] &&
+                      frame_->linesize[0] >= frame_->width && frame_->linesize[1] >= frame_->width &&
+                      frame_->width % 2 == 0 && frame_->height % 2 == 0;
+    frame.gpu_owner.reset();
+    if (nv12) {
         frame.is_gpu = true;
         frame.d_data = frame_->data[0];
         frame.d_pitch = frame_->linesize[0];
         frame.d_data_uv = frame_->data[1];
         frame.d_pitch_uv = frame_->linesize[1];
+        // 保留 FFmpeg 帧引用，解码器可立即复用 frame_，下游最后一个引用释放后才归还显存。
+        if (primary_context_ && frame_->buf[0]) {
+            if (auto* ref = av_frame_clone(frame_)) {
+                frame.gpu_owner.reset(ref, [](AVFrame* f) { av_frame_free(&f); });
+            }
+        }
+        if (frame.prefer_device_nv12 && frame.gpu_owner) {
+            frame.width = frame_->width;
+            frame.height = frame_->height;
+            frame.format = AV_PIX_FMT_CUDA;
+            frame.data = frame.data_uv = nullptr;
+            frame.pitch = frame.pitch_uv = 0;
+            frame.owns_data = false;
+            return true;
+        }
     } else {
         frame.is_gpu = false;
     }

@@ -41,6 +41,11 @@ FFmpegDecodeNode::~FFmpegDecodeNode() {
     LOG_DEBUG_FMT("[FFmpegDecode] Destructor");
 }
 
+bool FFmpegDecodeNode::configureImpl(const std::string& node_id, const nlohmann::json& params) {
+    gpu_nv12_only_ = params.contains("gpu_nv12_only") && params.at("gpu_nv12_only").get<bool>();
+    return IDecodeNode::configure(node_id, params);
+}
+
 void FFmpegDecodeNode::setDecoderType(const std::string& codec_name) {
     decoder_type_ = codec_name;
 }
@@ -180,6 +185,7 @@ void FFmpegDecodeNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         do {
             in_time_ms_ = utils::TimeUtil::currentTimeMs();
             hal::DecodedFrame decoded;
+            decoded.prefer_device_nv12 = gpu_nv12_only_ && output_nv12_ && !output_bgr_;
             decoded.frame_id = packet->frame_id;
             decoded.timestamp_ms = packet->timestamp_ms;
             const bool ok = ending ? ctx->codec->drain(decoded)
@@ -274,32 +280,40 @@ std::shared_ptr<core::VideoFramePacket> FFmpegDecodeNode::makeFrame(
         return nullptr;
     }
 
+    bool device_only = false;
 #ifdef WITH_CUDA
-    // 硬件解码帧留在显存：本调用内 D2D 复制到池化缓冲，供 resize_normalize
-    // 的 GPU 路径零拷贝消费（NPP NV12→BGR），免 H2D 整帧上传。
-    // 复制必须在下次 decode() 前完成（NVDEC 帧缓冲会被复用）。
     hal::GpuBufferPool::Buffer d_y, d_uv;
+    int y_pitch = decoded.d_pitch;
+    int uv_pitch = decoded.d_pitch_uv;
     if (decoded.is_gpu && decoded.d_data && decoded.d_data_uv &&
-        decoded.d_pitch > 0 && decoded.d_pitch_uv > 0) {
-        if (!cuda_stream_) {
-            cudaStreamCreate(&cuda_stream_);
+        y_pitch >= width && uv_pitch >= width && width % 2 == 0 && height % 2 == 0) {
+        if (decoded.gpu_owner) {
+            d_y = std::shared_ptr<void>(decoded.gpu_owner, decoded.d_data);
+            d_uv = std::shared_ptr<void>(decoded.gpu_owner, decoded.d_data_uv);
+        } else {
+            // 借用的设备指针只在下一次 decode 前有效。紧凑存放两个平面，
+            // 即使第二次提交失败也要等第一次复制结束才能归还池内存。
+            if (!cuda_stream_ &&
+                cudaStreamCreateWithFlags(&cuda_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+                LOG_WARN("[FFmpegDecode] Cannot create CUDA copy stream");
+            }
+            const size_t y_bytes = static_cast<size_t>(width) * height;
+            auto storage = hal::GpuBufferPool::instance().acquire(y_bytes + y_bytes / 2);
+            if (cuda_stream_ && storage) {
+                auto* uv = static_cast<uint8_t*>(storage.get()) + y_bytes;
+                const bool copied =
+                    cudaMemcpy2DAsync(storage.get(), width, decoded.d_data, y_pitch,
+                                      width, height, cudaMemcpyDeviceToDevice, cuda_stream_) == cudaSuccess &&
+                    cudaMemcpy2DAsync(uv, width, decoded.d_data_uv, uv_pitch,
+                                      width, height / 2, cudaMemcpyDeviceToDevice, cuda_stream_) == cudaSuccess;
+                if (cudaStreamSynchronize(cuda_stream_) == cudaSuccess && copied) {
+                    d_y = storage;
+                    d_uv = std::shared_ptr<void>(storage, uv);
+                    y_pitch = uv_pitch = width;
+                }
+            }
         }
-        d_y = hal::GpuBufferPool::instance().acquire(
-            static_cast<size_t>(decoded.d_pitch) * decoded.height);
-        d_uv = hal::GpuBufferPool::instance().acquire(
-            static_cast<size_t>(decoded.d_pitch_uv) * (decoded.height / 2));
-        bool y_ok = d_y && cudaMemcpy2DAsync(d_y.get(), decoded.d_pitch,
-                                             decoded.d_data, decoded.d_pitch,
-                                             decoded.d_pitch, decoded.height,
-                                             cudaMemcpyDeviceToDevice, cuda_stream_) == cudaSuccess;
-        bool uv_ok = d_uv && cudaMemcpy2DAsync(d_uv.get(), decoded.d_pitch_uv,
-                                               decoded.d_data_uv, decoded.d_pitch_uv,
-                                               decoded.d_pitch_uv, decoded.height / 2,
-                                               cudaMemcpyDeviceToDevice, cuda_stream_) == cudaSuccess;
-        if (!y_ok || !uv_ok) {
-            d_y.reset();
-            d_uv.reset();
-        }
+        device_only = decoded.prefer_device_nv12 && d_y && d_uv && !decoded.data;
     }
 #endif
 
@@ -313,7 +327,7 @@ std::shared_ptr<core::VideoFramePacket> FFmpegDecodeNode::makeFrame(
                              decoded.data && decoded.data_uv &&
                              decoded.pitch >= width && decoded.pitch_uv >= width &&
                              width % 2 == 0 && height % 2 == 0;
-    const bool nv12_only = output_nv12_ && !output_bgr_ && nv12_source;
+    const bool nv12_only = output_nv12_ && !output_bgr_ && (nv12_source || device_only);
     std::shared_ptr<std::vector<uint8_t>> nv12_buf;
     if (output_nv12_ && nv12_source) {
         nv12_buf = std::make_shared<std::vector<uint8_t>>(
@@ -358,19 +372,19 @@ std::shared_ptr<core::VideoFramePacket> FFmpegDecodeNode::makeFrame(
         new_frame->nv12_height = height;
     }
 #ifdef WITH_CUDA
-    // GPU NV12 平面随包传递（池化所有权），is_gpu 供 GPU 预处理零拷贝消费
+    // GPU NV12 平面随包传递（持有解码帧或池化缓冲），is_gpu 供 GPU 预处理零拷贝消费
     if (d_y && d_uv) {
         new_frame->is_gpu = true;
         new_frame->d_ptr = d_y.get();
-        new_frame->d_pitch = decoded.d_pitch;
+        new_frame->d_pitch = y_pitch;
         new_frame->d_width = width;
         new_frame->d_height = height;
         new_frame->d_buf_owner = d_y;
         new_frame->d_data_uv = d_uv.get();
-        new_frame->d_pitch_uv = decoded.d_pitch_uv;
+        new_frame->d_pitch_uv = uv_pitch;
         new_frame->d_uv_owner = d_uv;
         LOG_DEBUG_FMT("[FFmpegDecode] GPU NV12 frame {}x{} (pitch={}/{})",
-                      width, height, decoded.d_pitch, decoded.d_pitch_uv);
+                      width, height, y_pitch, uv_pitch);
     }
 #endif
     new_frame->cost_ms = utils::TimeUtil::currentTimeMs() - in_time_ms_;

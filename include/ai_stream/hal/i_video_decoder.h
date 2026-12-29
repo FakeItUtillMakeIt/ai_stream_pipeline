@@ -25,8 +25,7 @@ struct DecodedFrame {
     uint8_t* data_uv = nullptr; // UV 平面数据（NV12/NV21 等）
     int pitch_uv = 0;           // UV 平面 pitch
 
-    // GPU 帧（NVDEC 等硬件解码器留在显存）：上游解码后为池化副本，
-    // 供 GPU 预处理直接消费，避免 D2H 后再 H2D 的整帧往返。
+    // GPU 帧。没有 gpu_owner 时，调用方必须在下一次解码前完成复制。
     bool is_gpu = false;        // 数据是否在设备内存
     uint8_t* d_data = nullptr;  // 设备端 Y 平面
     int d_pitch = 0;
@@ -36,6 +35,10 @@ struct DecodedFrame {
     // 调用方填入输入包的帧序号和 PTS，带重排的后端返回输出帧对应的值。
     int64_t frame_id = 0;
     int64_t timestamp_ms = 0;
+
+    // 调用方允许只返回设备 NV12。后端无法提供持久设备平面时仍输出主机数据。
+    bool prefer_device_nv12 = false;
+    std::shared_ptr<void> gpu_owner;  // 同时持有 Y 和 UV，允许跨线程消费
 };
 
 /**
