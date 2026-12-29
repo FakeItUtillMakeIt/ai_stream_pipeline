@@ -21,6 +21,12 @@ assert.strictEqual(rtsp.reconnect_attempts.default, 10);
 assert.strictEqual(rtsp.reconnect_attempts.min, -1);
 assert.match(rtsp.skip_frames.hint, /解码后/);
 
+const publishTimeout = SCHEMA.rtmp_sink.fields.io_timeout_ms;
+assert.strictEqual(publishTimeout.type, 'int');
+assert.strictEqual(publishTimeout.default, 5000);
+assert.strictEqual(publishTimeout.min, 500);
+assert.strictEqual(publishTimeout.max, 300000);
+
 const gpuNv12 = SCHEMA.ffmpeg_decode.fields.gpu_nv12_only;
 assert.strictEqual(gpuNv12.type, 'bool');
 assert.strictEqual(gpuNv12.default, false);

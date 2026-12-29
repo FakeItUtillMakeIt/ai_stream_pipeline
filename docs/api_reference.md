@@ -173,6 +173,18 @@ decode → ai_sampler → resize_normalize → detection_infer
   draw 需要 CPU/GPU BGR；GPU NV12-only 媒体帧还需要一个 GPU 色彩转换/OSD
   节点，暂不在本阶段。demo 只使用 `evidence_recorder`，不挂旧 evidence 节点。
 
+### RTMP 推流恢复（`rtmp_sink`）
+
+`rtmp://` 和 `rtmps://` 输出在独立线程中发送。管道启动成功表示节点已就绪，首次握手在收到编码关键帧后进行。
+推流服务离线时，推理和本地 `evidence_recorder` 仍可继续运行，编码器继续占用原有会话。
+本地 FLV 文件仍在编码线程中写入。
+
+- `io_timeout_ms` 默认 5000，允许 500 至 300000 毫秒，限制连接和单次写入的等待时间。
+- 连接或写入失败后，下一次尝试前依次等待 0.5、1、2、4 秒，此后每次等待 5 秒。重连从关键帧开始，新的推流时间戳从零开始。
+- 发送队列最多保留 25 个压缩包，排队超过 1 秒的包会被跳过。丢包后等待新的关键帧，断线期间的视频不会补推。
+- 已知目标分辨率时可设置 `output_width` 和 `output_height`，让编码器在节点启动时初始化。两者留空时按首帧分辨率初始化。
+- 手动停止会中断网络等待。自然结束时会先排空编码和发送队列，再通知下游。
+
 ### 编码包复用证据（`evidence_recorder`）
 
 `rtmp_sink` 在编码后会把 `EncodedFramePacket` 广播给下游。新增的
@@ -333,7 +345,7 @@ decode → ai_sampler → resize_normalize → detection_infer
 节点 `total_packets` / `fps` 统计的是该节点的**主数据流**，不是所有输入旁路：
 
 - `latest_overlay_merge`：只统计输出的媒体帧，不重复统计 overlay 输入；
-- `rtmp_sink`：只统计输入视频帧，不把编码包 tap 再算一次；
+- `rtmp_sink` 的网络输出按成功写入的编码包计数，延迟从进入发送队列算起。丢包数包含输入队列溢出、发送队列溢出、过期、等待关键帧和推流失败。文件输出按成功编码的输入帧计数。证据旁路不重复计数。
 - `evidence_recorder`：只统计 `ENCODED_FRAME`，不把同一视频周期的告警事件再算一次；
 - 辅助事件仍可继续广播给下游，但使用不记 FPS 的广播接口。
 
