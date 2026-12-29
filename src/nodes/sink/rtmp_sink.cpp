@@ -196,7 +196,10 @@ void RTMPSinkNode::stopPublisher() {
 }
 
 void RTMPSinkNode::publishLoop() {
-    ScopedLogContext log_ctx(pipelineId(), name_);
+    const auto pid = pipelineId();
+    auto& metrics = core::MetricsCollector::instance();
+    metrics.setStreamState(pid, name_, "connecting");
+    ScopedLogContext log_ctx(pid, name_);
     EncodedPacketMuxer muxer;
     muxer.setNetworkTimeout(running_, io_timeout_ms_);
     Clock::time_point retry_at{};
@@ -231,6 +234,7 @@ void RTMPSinkNode::publishLoop() {
             continue;
         }
 
+        if (!muxer.isOpen() && retry_at != Clock::time_point{}) metrics.recordReconnect(pid, name_);
         if (!muxer.isOpen() && muxer.open(output_url_, "flv", packet) &&
             Clock::now() - item.queued > std::chrono::seconds(1)) {
             // 握手本身也可能很慢。首包过期时保持连接，等待新关键帧归零时间戳。
@@ -244,6 +248,7 @@ void RTMPSinkNode::publishLoop() {
             muxer.close();
             recordDropped();
             if (!running_) break;
+            metrics.setStreamState(pid, name_, "reconnecting");
             LOG_WARN_FMT("[RTMPSink] Publish interrupted, retry in {} ms", delay.count());
             retry_at = Clock::now() + delay;
             delay = std::min(delay * 2, std::chrono::milliseconds(5000));
@@ -252,13 +257,17 @@ void RTMPSinkNode::publishLoop() {
             continue;
         }
 
-        if (!connected_.exchange(true)) LOG_INFO("[RTMPSink] Publishing");
+        if (!connected_.exchange(true)) {
+            metrics.setStreamState(pid, name_, "connected");
+            LOG_INFO("[RTMPSink] Publishing");
+        }
         waiting_key = false;
         requested = false;
         delay = std::chrono::milliseconds(500);
         recordMetrics(std::chrono::duration_cast<std::chrono::milliseconds>(
             Clock::now() - item.queued).count());
     }
+    metrics.setStreamState(pid, name_, "stopped");
 }
 
 REGISTER_NODE("rtmp_sink", RTMPSinkNode)

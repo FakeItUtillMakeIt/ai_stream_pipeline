@@ -588,6 +588,10 @@ void ApiServer::extractMeta(const std::string& pipeline_id, const json& body) {
         LOG_WARN_FMT("extractMeta '{}' 异常: {}", pipeline_id, e.what());
     }
     std::lock_guard<std::mutex> lk(meta_mutex_);
+    // 部署或服务恢复时换版本。单独保存草稿不影响运行中的实例。
+    static std::atomic<uint64_t> revision{0};
+    m.config_revision = std::to_string(std::chrono::system_clock::now().time_since_epoch().count())
+                      + "-" + std::to_string(++revision);
     meta_[pipeline_id] = std::move(m);
 }
 
@@ -911,7 +915,7 @@ void ApiServer::handleAlertsList(const httplib::Request& req, httplib::Response&
 
 void ApiServer::handleAlertsAck(const httplib::Request& req, httplib::Response& res) {
     json body; if (!parseJsonBody(req, res, body)) return;
-    for (const auto* field : {"uid", "proc", "note", "by"}) {
+    for (const auto* field : {"uid", "proc", "note", "by", "expected_proc"}) {
         if (!body.is_object() || (body.contains(field) && !body[field].is_string())) {
             res.status = 400;
             res.set_content(R"({"error":"expected string fields in alert acknowledgement"})", "application/json");
@@ -924,8 +928,20 @@ void ApiServer::handleAlertsAck(const httplib::Request& req, httplib::Response& 
     if (proc != "new" && proc != "ack" && proc != "dismiss" && proc != "resolve") {
         res.status = 400; res.set_content(R"({"error":"proc ∈ new|ack|dismiss|resolve"})", "application/json"); return;
     }
+    const auto expected = body.value("expected_proc", "");
+    if (body.contains("expected_proc") && expected != "new" && expected != "ack" &&
+        expected != "dismiss" && expected != "resolve") {
+        res.status = 400;
+        res.set_content(R"({"error":"invalid expected_proc"})", "application/json");
+        return;
+    }
     const auto result = core::AlertStore::instance().updateProc(
-        uid, proc, body.value("note", ""), body.value("by", ""));
+        uid, proc, body.value("note", ""), body.value("by", ""), expected);
+    if (result == core::AlertStore::ProcResult::Conflict) {
+        res.status = 409;
+        res.set_content(json{{"error", "alert state changed"}, {"uid", uid}}.dump(), "application/json");
+        return;
+    }
     if (result == core::AlertStore::ProcResult::NotFound) {
         res.status = 404;
         res.set_content(json{{"error", "alert not found"}, {"uid", uid}}.dump(), "application/json");
@@ -1688,6 +1704,7 @@ void ApiServer::handlePipelineListSync(const httplib::Request& /*req*/, httplib:
                 std::lock_guard<std::mutex> mlk(meta_mutex_);
                 auto mit = meta_.find(id);
                 if (mit != meta_.end()) {
+                    item["config_revision"] = mit->second.config_revision;
                     item["play_url"] = mit->second.play_url;
                     item["evidence_dirs"] = mit->second.evidence_dirs;
                     item["evidence_dir_kinds"] = mit->second.evidence_dir_kinds;
@@ -1869,6 +1886,7 @@ void ApiServer::handlePipelineListAsync(const httplib::Request& /*req*/, httplib
                 std::lock_guard<std::mutex> mlk(meta_mutex_);
                 auto mit = meta_.find(id);
                 if (mit != meta_.end()) {
+                    item["config_revision"] = mit->second.config_revision;
                     item["play_url"] = mit->second.play_url;
                     item["evidence_dirs"] = mit->second.evidence_dirs;
                     item["evidence_dir_kinds"] = mit->second.evidence_dir_kinds;
@@ -2291,7 +2309,11 @@ void ApiServer::handleMetricsPipeline(const httplib::Request& req, httplib::Resp
                     {"max", m.max_latency_ms},
                     {"last", m.last_latency_ms}
                 }},
-                {"fps", m.fps}
+                {"fps", m.fps},
+                {"last_packet_age_ms", m.last_packet_age_ms},
+                {"stream_state", m.stream_state},
+                {"reconnect_attempts", m.reconnect_attempts},
+                {"consecutive_failures", m.consecutive_failures}
             });
         }
 

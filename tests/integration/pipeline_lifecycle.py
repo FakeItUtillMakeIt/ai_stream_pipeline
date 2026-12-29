@@ -10,6 +10,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -78,6 +79,12 @@ class PipelineLifecycle(unittest.TestCase):
             self.assertEqual(response.code, expected, data)
             return data
 
+    def revision(self, name):
+        rows = self.request("list")["pipelines"]
+        revision = next(row["config_revision"] for row in rows if row["id"] == name)
+        self.assertTrue(revision)
+        return revision
+
     def wait_for(self, name, **expected):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -91,6 +98,31 @@ class PipelineLifecycle(unittest.TestCase):
             time.sleep(0.025)
         self.fail(f"{name}: expected {expected}, got {result}")
 
+    def test_concurrent_alert_updates_have_one_winner(self):
+        self.state.mkdir()
+        event = {"uid": "event", "ts": int(time.time() * 1000), "pipeline": "p"}
+        (self.state / time.strftime("alerts-%Y%m%d.jsonl")).write_text(json.dumps(event) + "\n")
+        with self.server():
+            url = urllib.parse.urljoin(self.base, "../alerts/ack")
+
+            def update(status):
+                body = {"uid": "event", "proc": status, "expected_proc": "new"}
+                req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer test"})
+                try:
+                    with self.client.open(req, timeout=5) as response:
+                        return response.code
+                except urllib.error.HTTPError as error:
+                    with error:
+                        return error.code
+
+            states = ["ack", "resolve"]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                codes = list(pool.map(update, states))
+            self.assertEqual(sorted(codes), [200, 409])
+            stored = json.loads((self.state / "alert_proc.json").read_text())
+            self.assertEqual(stored["event"]["proc"], states[codes.index(200)])
+
     def test_sync_rollback_drafts_and_recovery_admission(self):
         with self.server(limit=2):
             self.request("build", {"id": "empty", "graph": {"nodes": []}}, 400)
@@ -100,11 +132,13 @@ class PipelineLifecycle(unittest.TestCase):
             for name in ("camera A", "camera_A"):
                 saved = self.request("get-config?" + urllib.parse.urlencode({"id": name}))
                 self.assertEqual(saved["id"], name)
+            revision = self.revision("camera A")
             bad = config("camera A")
             bad["graph"]["edges"][0]["to"] = "missing"
             self.request("build", dict(bad, replace=True), 400)
             self.assertTrue(self.request("status", {"id": "camera A"})["running"])
             self.request("save-config", bad)
+            self.assertEqual(self.revision("camera A"), revision)
             self.assertEqual(self.request("get-config?id=camera%20A"), bad)
             self.assertEqual(self.request("get-config?id=camera%20A&deployed=1"), config("camera A"))
         with self.server(limit=1):
@@ -142,8 +176,10 @@ class PipelineLifecycle(unittest.TestCase):
             self.wait_for("extra", state="load_failed")
             self.request("start", {"id": "extra"}, 409)
             self.request("stop", {"id": "a"}, 202)
+            revision = self.revision("b")
             self.request("build", dict(config("b"), replace=True), 202)
             self.wait_for("b", state="stopped")
+            self.assertNotEqual(self.revision("b"), revision)
             self.request("start", {"id": "b"}, 202)
             self.wait_for("b", state="running")
             self.request("build", {"id": "b", "graph": {"nodes": []}, "replace": True}, 202)

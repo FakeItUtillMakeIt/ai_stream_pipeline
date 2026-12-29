@@ -85,7 +85,9 @@ bool RTSPSourceNode::start() {
     closeInput();
 
     stop_requested_ = false;
+    core::MetricsCollector::instance().setStreamState(pipelineId(), name_, "connecting");
     if (!openInput()) {
+        core::MetricsCollector::instance().setStreamState(pipelineId(), name_, "failed");
         LOG_ERROR_FMT("[RTSPSource] Failed to open input");
         return false;
     }
@@ -106,11 +108,11 @@ void RTSPSourceNode::stop() {
     bool was_running;
     {
         std::lock_guard<std::mutex> lock(retry_mutex_);
+        stop_requested_ = true;
         was_running = running_.exchange(false);
     }
     retry_cv_.notify_all();
     // 由 FFmpeg 中断回调退出阻塞的读/重连，等 worker 退出再释放上下文。
-    stop_requested_ = true;
     if (worker_.joinable()) worker_.join();
 
     closeInput();
@@ -252,11 +254,14 @@ void RTSPSourceNode::closeInput() {
 
 
 void RTSPSourceNode::workerFunc() {
-    ScopedLogContext log_ctx(this->pipelineId(), this->name_);
+    const auto pid = pipelineId();
+    auto& metrics = core::MetricsCollector::instance();
+    ScopedLogContext log_ctx(pid, name_);
     LOG_INFO_FMT("[RTSPSource] Worker thread started (stream_id={})", my_stream_id_);
     
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) {
+        metrics.setStreamState(pid, name_, "failed");
         LOG_ERROR_FMT("[RTSPSource] Failed to allocate packet");
         running_ = false;
         return;
@@ -294,8 +299,12 @@ void RTSPSourceNode::workerFunc() {
                 if (retry_cv_.wait_for(lock, delay, [this] { return !running_; })) break;
             }
             ++retries;
+            metrics.recordReconnect(pid, name_);
             LOG_INFO_FMT("[RTSPSource] Reconnecting (attempt {})", retries);
-            if (!openInput()) continue;
+            if (!openInput()) {
+                metrics.setStreamState(pid, name_, "reconnecting");
+                continue;
+            }
             ++connection_id;
             waiting_key = true;
             have_offset = false;
@@ -313,6 +322,7 @@ void RTSPSourceNode::workerFunc() {
             }
             char errbuf[256];
             av_strerror(timed_out ? AVERROR(ETIMEDOUT) : ret, errbuf, sizeof(errbuf));
+            metrics.setStreamState(pid, name_, "reconnecting");
             LOG_WARN_FMT("[RTSPSource] Video interrupted: {}", errbuf);
             av_packet_unref(pkt);
             closeInput();
@@ -333,6 +343,7 @@ void RTSPSourceNode::workerFunc() {
         if (waiting_key && retries) {
             LOG_INFO_FMT("[RTSPSource] Video resumed after {} attempts", retries);
         }
+        if (waiting_key) metrics.setStreamState(pid, name_, "connected");
         waiting_key = false;
         retries = 0;
 
@@ -371,6 +382,7 @@ void RTSPSourceNode::workerFunc() {
         broadcast(raw);
     }
 
+    metrics.setStreamState(pid, name_, stop_requested_ ? "stopped" : "failed");
     av_packet_free(&pkt);
     LOG_INFO_FMT("[RTSPSource] Worker thread ended, total frames: {} (stream_id={})", 
                  frame_count, my_stream_id_);

@@ -28,6 +28,12 @@ struct NodeMetrics {
     uint64_t last_latency_ms = 0;
     double fps = 0.0;
 
+    // 快照按单调时钟计算最近一次成功处理距今的毫秒数。-1 表示尚无成功包。
+    int64_t last_packet_age_ms = -1;
+    std::chrono::steady_clock::time_point last_packet;
+    std::string stream_state;
+    uint64_t reconnect_attempts = 0;
+    uint64_t consecutive_failures = 0;
     uint64_t window_packets = 0;
     std::chrono::steady_clock::time_point window_start;
     std::chrono::steady_clock::time_point last_fps_check;
@@ -46,6 +52,9 @@ public:
 
     void recordLatency(const std::string& pipeline_id, const std::string& node_name, uint64_t latency_ms);
     void recordProcessed(const std::string& pipeline_id, const std::string& node_name);
+    void recordReconnect(const std::string& pipeline_id, const std::string& node_name);
+    void setStreamState(const std::string& pipeline_id, const std::string& node_name,
+                        const std::string& state);
     void recordDropped(const std::string& pipeline_id, const std::string& node_name);
 
     // 设置节点类型（由 pipeline 构建时调用），未注册的节点 type 为空串

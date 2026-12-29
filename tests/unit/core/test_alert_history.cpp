@@ -274,3 +274,12 @@ TEST_F(AlertStoreDisk, CacheKeepsNewestAndRestoresStatusAfterEviction) {
     EXPECT_EQ(items(reopened).at(0).at("uid"), "first");
     EXPECT_EQ(items(reopened).at(0).at("proc"), "ack");
 }
+
+TEST_F(AlertStoreDisk, StaleAcknowledgementPreservesResolution) {
+    AlertStore store(dir.string());
+    store.append({{"uid","a"},{"ts",123}});
+    using Result = AlertStore::ProcResult;
+    ASSERT_EQ(store.updateProc("a", "resolve", "", "first", "new"), Result::Updated);
+    EXPECT_EQ(store.updateProc("a", "ack", "", "second", "new"), Result::Conflict);
+    EXPECT_EQ(items(store).at(0).at("proc"), "resolve");
+}

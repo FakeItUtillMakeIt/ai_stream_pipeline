@@ -3,6 +3,7 @@
 #include "ai_stream/core/metrics.h"
 #include "core/allocator_trim.h"
 #include <string>
+#include <thread>
 
 using namespace ai_stream::core;
 
@@ -122,4 +123,32 @@ TEST(MetricsTest, TrimOnceOnIdleAndKeepPeriodicSchedule) {
     AllocatorTrimSchedule disabled(0, start);
     EXPECT_FALSE(disabled.due(2, start));
     EXPECT_FALSE(disabled.due(0, start + 400s));
+}
+
+TEST(MetricsTest, StreamOutageAndIdleDoNotReportOldFps) {
+    auto& mc = MetricsCollector::instance();
+    mc.resetAll();
+    mc.setStreamState("p", "sink", "connecting");
+    EXPECT_EQ(mc.getNodeMetrics("p", "sink").last_packet_age_ms, -1);
+    mc.setStreamState("p", "sink", "connected");
+    mc.recordProcessed("p", "sink");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+    mc.recordProcessed("p", "sink");
+    ASSERT_GT(mc.getNodeMetrics("p", "sink").fps, 0);
+    mc.setStreamState("p", "sink", "reconnecting");
+    mc.recordReconnect("p", "sink");
+    auto m = mc.getNodeMetrics("p", "sink");
+    EXPECT_EQ(m.fps, 0);
+    EXPECT_EQ(m.consecutive_failures, 1u);
+    EXPECT_EQ(m.reconnect_attempts, 1u);
+    mc.setStreamState("p", "sink", "connected");
+    mc.recordProcessed("p", "sink");
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    m = mc.getNodeMetrics("p", "sink");
+    EXPECT_EQ(m.fps, 0);
+    EXPECT_EQ(m.stream_state, "stalled");
+    EXPECT_EQ(m.consecutive_failures, 0u);
+    EXPECT_NE(mc.formatJson().find("stalled"), std::string::npos);
+    mc.recordProcessed("p", "sink");
+    EXPECT_EQ(mc.getNodeMetrics("p", "sink").stream_state, "connected");
 }

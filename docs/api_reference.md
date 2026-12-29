@@ -298,6 +298,8 @@ decode → ai_sampler → resize_normalize → detection_infer
 
 ## GET /api/v1/pipeline/list — 管道列表
 
+同步和异步列表均可返回字符串 `config_revision`。部署成功或服务恢复时生成新版本，保存草稿不改变版本。客户端可按管道 ID 和版本复用 `deployed=1` 的配置，切换服务或凭据时清空缓存。缺少版本时仍需重新拉取配置。
+
 ```json
 // 同步模式
 {"pipelines": [{"id": "my_pipeline", "running": true, "play_url": "...", "evidence_dirs": ["evidence"]}]}
@@ -341,6 +343,17 @@ decode → ai_sampler → resize_normalize → detection_infer
 返回 `text/plain` Prometheus 格式：各节点处理量/丢包/延迟/FPS + 系统 GPU 显存/GPU 利用率/进程内存/CPU/管道数 + 推理调度目标/实际 FPS + 共享批量推理 worker 指标（`ai_stream_batch_worker_frames_total`、`ai_stream_batch_worker_batches_total`、`ai_stream_batch_worker_avg_batch`、`ai_stream_batch_worker_avg_wait_ms`、`ai_stream_batch_worker_avg_infer_ms`）。worker 指标只在同一组 `HELP/TYPE` 下输出一次，多个 worker 以 `model` 标签区分；未启用合批时只保留空指标元数据。
 
 ## GET /api/v1/metrics — 全量 JSON 指标
+
+节点连续 3 秒没有处理主数据包时，查询返回的 `fps` 归零。低帧率输入可能短暂显示无数据，判断断线时还应查看连接状态。单路指标接口也返回以下字段。
+
+| 字段 | 含义 |
+|---|---|
+| `last_packet_age_ms` | 距最近一次处理主数据包的毫秒数，尚无记录时为 -1 |
+| `stream_state` | RTSP 源或 RTMP 网络推流的状态，可为 `connecting`、`connected`、`reconnecting`、`stalled`、`failed`、`stopped`。其他节点为空字符串 |
+| `reconnect_attempts` | 本次启动以来实际发起的重连次数 |
+| `consecutive_failures` | 当前连续失败次数，流恢复后清零 |
+
+`stalled` 表示已连接但连续 3 秒无数据。重连期间 FPS 立即归零。预览页用 `dropped_packets / (total_packets + dropped_packets)` 估算累计丢弃比例。
 
 节点 `total_packets` / `fps` 统计的是该节点的**主数据流**，不是所有输入旁路：
 
@@ -579,9 +592,9 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 
 ## GET /api/v1/pipeline/get-config?id=<id>
 默认优先返回 `save-config` 保存的编辑稿，没有编辑稿时返回上次构建成功的配置。
-使用 `?id=<id>&deployed=1` 可只取已部署配置。实施台和自检使用已部署配置。
+使用 `?id=<id>&deployed=1` 可只取已部署配置。实施台、Agent 管线详情和自检使用已部署配置。
 - 无配置：`404 {"error":"config not found","id":"..."}`。
-> 编辑器"同步服务器"按钮 + 每 6s 静默轮询：拉 `list` 刷新运行态，并把"服务器有、本地无"的管道用本接口导入。预览页每 4s 轮询 `list`。
+> 编辑器"同步服务器"按钮 + 每 6s 静默轮询：拉 `list` 刷新运行态，并把"服务器有、本地无"的管道用本接口导入。预览页在上一次请求完成 5 秒后再轮询 `list`。
 
 ## POST /api/v1/pipeline/save-config — 保存编辑稿
 
@@ -638,7 +651,7 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 
 - `GET /api/v1/alerts?pipeline=&type=&proc=&decision=&from=&to=&q=&limit=&offset=` → `{total, items[]}`（新→旧）
   - `proc ∈ all|new|ack|dismiss|resolve`；`decision ∈ all|PUSH|HOLD|DROP|PASSTHROUGH|none`（`none`=无 post_gate）；`from/to` epoch 毫秒；`q` 匹配 描述/类型/管道；`limit/offset` 分页。
-- `POST /api/v1/alerts/ack` 接收 `{uid, proc, note?, by?}`。字段类型错误或处理状态无效时返回 `400`，缓存中找不到该告警时返回 `404`。状态文件写入失败时返回 `500`，保留原处理状态。
+- `POST /api/v1/alerts/ack` 接收 `{uid, proc, note?, by?, expected_proc?}`。建议携带上次读到的 `expected_proc`（`new`、`ack`、`resolve` 或 `dismiss`）。若当前状态已改变，服务端返回 `409` 并保留已有结果，请刷新后重新判断。省略该字段时兼容旧客户端。字段类型错误或处理状态无效时返回 `400`，缓存中找不到该告警时返回 `404`。状态文件写入失败时返回 `500`，保留原处理状态。
 - `GET /api/v1/alerts/stats?pipeline=` → `{new,ack,dismiss,resolve,total,types,decisions,daily}`（`daily` 为最近 7 天日期/数量，`types` 为告警类型分布）
 - `GET /api/v1/alerts/file?path=` → 取告警快照（限服务器运行目录内，越界 `403`；Range 由 httplib 处理）
 

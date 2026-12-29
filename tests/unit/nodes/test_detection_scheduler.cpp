@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#include <unistd.h>
 
 #ifdef WITH_CUDA
 #include <opencv2/imgcodecs.hpp>
@@ -137,11 +138,14 @@ TEST_F(DetectionSchedulerTest, TensorRtReusesBuffersAcrossGpuAndPaddedCpuInputs)
     gpu->d_buf_owner.reset(gpu->d_ptr, [](void* ptr) { cudaFree(ptr); });
     ASSERT_EQ(cudaMemcpy(gpu->d_ptr, rgb.data, bytes, cudaMemcpyHostToDevice), cudaSuccess);
 
+    // 测试数据在默认流上准备，检测节点的非阻塞流不会隐式等待它。
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     auto reference = node.processBatchForShared({gpu, gpu});
     ASSERT_EQ(reference.size(), 2u);
     const auto& expected = reference[1]->detections;
     ASSERT_FALSE(expected.empty());
     ASSERT_EQ(cudaMemset(gpu->d_ptr, 0, bytes), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     auto invalid = makeFrame(3, 120);
     invalid->mat = std::make_shared<cv::Mat>(32, 32, CV_32FC3);
     EXPECT_THROW(node.processBatchForShared({gpu, invalid}), std::runtime_error);
@@ -657,7 +661,7 @@ TEST_F(DetectionSchedulerTest, BatchedExistingModelStillFallsBackToMockWhenUnsup
     // 旧行为保留：文件存在但 AUTO 后端无法加载（如 CPU 构建）时允许 mock；
     // 这与“模型路径不存在必须启动失败”是两个不同分支。
     const std::string path =
-        testing::TempDir() + "/batched_mock_fallback_model.engine";
+        testing::TempDir() + "/batched_mock_fallback_model_" + std::to_string(getpid()) + ".engine";
     {
         std::ofstream out(path, std::ios::binary);
         out << "not a real engine";

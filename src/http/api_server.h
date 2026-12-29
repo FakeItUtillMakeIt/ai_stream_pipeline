@@ -23,6 +23,7 @@ namespace http {
  *  - evidence_dirs: 证据目录（取自 evidence 节点 video/snapshot 的 output_dir，相对程序运行目录解析）
  */
 struct PipelineMeta {
+    std::string config_revision;
     std::string play_url;
     std::vector<std::string> evidence_dirs;
     // 与 evidence_dirs 下标对齐的目录用途分类：snapshot / video / event。

@@ -43,8 +43,9 @@ public:
                          const std::string& q, int limit, int offset, int& total_out);
 
     // 更新处理状态：proc ∈ new|ack|dismiss|resolve
-    enum class ProcResult { Updated, NotFound, StorageError };
-    ProcResult updateProc(const std::string& uid, const std::string& proc, const std::string& note, const std::string& by);
+    enum class ProcResult { Updated, NotFound, StorageError, Conflict };
+    ProcResult updateProc(const std::string& uid, const std::string& proc, const std::string& note,
+                          const std::string& by, const std::string& expected_proc = "");
     bool setProc(const std::string& uid, const std::string& proc, const std::string& note, const std::string& by);
 
     // 各处理状态计数：{new, ack, dismiss, resolve}

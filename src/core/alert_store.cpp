@@ -358,12 +358,15 @@ bool AlertStore::setProc(const std::string& uid, const std::string& proc, const 
 }
 
 AlertStore::ProcResult AlertStore::updateProc(const std::string& uid, const std::string& proc,
-                                               const std::string& note, const std::string& by) {
+                                               const std::string& note, const std::string& by,
+                                               const std::string& expected_proc) {
     std::lock_guard<std::mutex> lk(m_);
     auto it = std::find_if(recs_.begin(), recs_.end(), [&](const json& r) {
         return r.at("uid") == uid;
     });
     if (it == recs_.end()) return ProcResult::NotFound;
+    if (!expected_proc.empty() && it->value("proc", "new") != expected_proc)
+        return ProcResult::Conflict;
     const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     json status = {{"proc", proc}, {"note", note}, {"by", by}, {"ts", now}};
