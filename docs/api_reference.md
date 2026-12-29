@@ -90,12 +90,15 @@
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `io_timeout_ms` | 10000 | 连接、探测、等待视频分别计时，范围 500 至 300000 毫秒。建议大于关键帧间隔，并留出网络抖动余量。 |
-| `reconnect_attempts` | 10 | 断流后最多重试次数，支持 0 至 1000000。0 表示断流即结束，-1 表示持续重试。 |
+| `reconnect_attempts` | 10 | 断流后最多重试次数，支持 0 至 1000000。0 跳过常规重试，-1 持续重试。 |
+| `recovery_interval_s` | 0 | 0 关闭自动恢复。设为 1 至 3600 的整数，首次打开失败或常规重试耗尽后每隔指定秒数重新拉流。 |
 | `skip_frames` | 1 | 配合 `ffmpeg_decode` 每解码 N 帧输出一帧。仍拉取并解码完整参考帧，降低下游推理和绘制负载。 |
 
 断流后依次等待 0.5、1、2、4 秒，之后每次等待 5 秒。收到新连接的有效关键帧后重置次数。
 重连保留原有的 `stream_id`，帧号继续递增，时间戳保留断流间隔。解码器丢弃旧连接的延迟帧，使用新连接的编码参数重新初始化。
-用尽重试次数后发送 `STREAM_END`。手动停止可以中断等待。
+默认情况下，首次打开失败会导致启动失败，断流后用尽重试次数会发送 `STREAM_END`。
+启用自动恢复时，上述两种情况会进入 `recovering`，管道的 `running` 可以为真，表示后台仍在等待。每次尝试结束后重新计时。手动停止可中断等待。
+若 `reconnect_attempts=-1`，成功启动后断流会一直走常规重试。
 
 ### NVDEC 解码和画面叠加
 
@@ -342,14 +345,37 @@ decode → ai_sampler → resize_normalize → detection_infer
 
 返回 `text/plain` Prometheus 格式：各节点处理量/丢包/延迟/FPS + 系统 GPU 显存/GPU 利用率/进程内存/CPU/管道数 + 推理调度目标/实际 FPS + 共享批量推理 worker 指标（`ai_stream_batch_worker_frames_total`、`ai_stream_batch_worker_batches_total`、`ai_stream_batch_worker_avg_batch`、`ai_stream_batch_worker_avg_wait_ms`、`ai_stream_batch_worker_avg_infer_ms`）。worker 指标只在同一组 `HELP/TYPE` 下输出一次，多个 worker 以 `model` 标签区分；未启用合批时只保留空指标元数据。
 
+### 资源历史与预警
+
+`GET /api/v1/metrics/history?minutes=15` 使用与全量指标相同的鉴权。时间范围为 1 至 60 的整数分钟，默认 15，越界或格式错误返回 400。以最新一次采样为窗口终点，按时间升序返回最近的样本。同步和异步模式均每 5 秒采样，内存最多保留 720 个点，服务重启或系统时钟回拨后重新积累。
+
+```json
+{"interval_seconds":5,"samples":[{"timestamp_ms":1798531853686,"cpu":37,"ram":49,"disk":32}]}
+```
+
+`timestamp_ms` 是 Unix 毫秒时间戳。资源值为百分比。缺测时省略对应字段，均值、峰值只统计有效样本。显存沿用系统指标的数据源，Jetson 可用 NvMap 时优先统计进程占用。
+
+| 资源 | 字段 | 环境变量 | 默认阈值 |
+|---|---|---|---|
+| 系统 CPU | `cpu` | `AI_STREAM_WARN_CPU` | 95 |
+| GPU 利用率 | `gpu` | `AI_STREAM_WARN_GPU` | 98 |
+| 系统内存 | `ram` | `AI_STREAM_WARN_RAM` | 90 |
+| 显存 | `vram` | `AI_STREAM_WARN_VRAM` | 95 |
+| 根分区 | `disk` | `AI_STREAM_WARN_DISK` | 90 |
+
+启动时读取阈值，0 关闭对应预警，1 至 100 生效，非法值沿用默认值。连续 3 个样本达到阈值触发，连续 2 个样本回落到阈值减 5 个百分点或更低时解除，解除线最低为 0%。缺测会清除该项预警并重新计数。
+`GET /metrics` 对当前可测的资源输出 `ai_stream_resource_warning{resource="ram"}` 等 Prometheus 指标，1 表示预警，0 表示无预警。
+
 ## GET /api/v1/metrics — 全量 JSON 指标
+
+`resources` 包含最新采样时间 `timestamp_ms`、采样间隔 `interval_seconds`、摘要窗口 `window_seconds`（300 秒）和当前预警字段名列表 `warnings`。各资源包含 `limit`、有效样本数 `samples`，有数据时附带 `current`、`avg` 和 `peak`。预警中附带触发时间 `since_ms`。
 
 节点连续 3 秒没有处理主数据包时，查询返回的 `fps` 归零。低帧率输入可能短暂显示无数据，判断断线时还应查看连接状态。单路指标接口也返回以下字段。
 
 | 字段 | 含义 |
 |---|---|
 | `last_packet_age_ms` | 距最近一次处理主数据包的毫秒数，尚无记录时为 -1 |
-| `stream_state` | RTSP 源或 RTMP 网络推流的状态，可为 `connecting`、`connected`、`reconnecting`、`stalled`、`failed`、`stopped`。其他节点为空字符串 |
+| `stream_state` | RTSP 源或 RTMP 网络推流的状态，可为 `connecting`、`connected`、`reconnecting`、`recovering`、`stalled`、`failed`、`stopped`。其他节点为空字符串 |
 | `reconnect_attempts` | 本次启动以来实际发起的重连次数 |
 | `consecutive_failures` | 当前连续失败次数，流恢复后清零 |
 

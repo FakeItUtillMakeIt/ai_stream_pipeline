@@ -296,10 +296,13 @@ tracker 重建轨迹导致 ID 跳变）。配置示例：
 
 `MetricsCollector` 单例（`include/ai_stream/core/metrics.h`）：
 - 每节点 total/dropped/latency(min/max/avg/last)/fps 窗口统计
-- 系统级 GPU 显存/CPU/管道数（由 AsyncPipelineManager 监控线程喂入）
+- 系统级 GPU 显存、CPU 和管道数由异步管道管理器或同步模式的 HTTP 服务采集。
+- `ApiServer` 每 5 秒读取一次系统快照。`ResourceHistory` 保留最近一小时，计算 5 分钟摘要和带回差的资源预警。Web 打开趋势窗口后才请求历史序列，Agent 使用指标摘要。
 - 输出：`/metrics`（Prometheus）、`/api/v1/metrics`（JSON）、`/api/v1/metrics`（POST 按管道查询）
 
 RTSP 拉流和 RTMP 网络推流分别上报连接状态、距上次成功收发的时间、重连次数和连续失败次数。重连时 FPS 立即归零。已连接的节点连续 3 秒无数据时显示 `stalled`。低帧率输入也可能触发这个状态，诊断时需结合采样间隔和重连次数。Web 和 Agent 读取同一份指标，管道处于 `running` 时仍可能出现流异常。
+
+RTSP 输入可用 `recovery_interval_s` 开启低频探测。首次离线或常规重试耗尽后，源节点进入 `recovering`，保留下游和原管道资源。收到有效关键帧才回到 `connected` 并重置重试次数。手动停止可中断等待。长期离线的管道仍可能占用编解码和推理资源。
 
 ## 8. HTTP 服务（双模式）
 

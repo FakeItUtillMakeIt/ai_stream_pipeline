@@ -2,7 +2,7 @@
 
 基于 C++ 的多路视频分析框架。通过 Web 编辑器或 HTTP API 组合节点、启停管道，完成视频解码、AI 推理、告警、取证和推流。可选的 Python Agent 支持用自然语言查询运行状态、诊断断流和请求执行操作。
 
-[手动启动](#手动启动) · [首次构建](#首次构建) · [架构详解](./docs/architecture.md) · [启动与排障](./docs/startup.md) · [文档目录](#文档目录)
+[手动启动](#手动启动) · [首次构建](#首次构建) · [生产运维](#生产运维) · [架构详解](./docs/architecture.md) · [启动与排障](./docs/startup.md) · [文档目录](#文档目录)
 
 ## 总体架构图
 
@@ -24,6 +24,8 @@ flowchart TB
     Agent -->|按登录角色调用 API| API
     Agent -->|对话与工具选择| LLM
     API -->|构建和启停| Pipe
+    API -->|每 5 秒采样| History["资源历史与预警 · 内存保留 1 小时"]
+    History -->|趋势和近 5 分钟摘要| API
     Pipe -->|运行指标| API
     API -->|读写配置和告警| Store
     Pipe -->|告警与取证| Store
@@ -115,6 +117,22 @@ curl -fsS http://127.0.0.1:8080/agent/health | python3 -m json.tool
 ```
 
 助手可用时，`ok`、`enabled`、`tool_calling` 都应为 `true`，`backend` 应为 `"ok"`。如果助手没有出现，按[启动指南](./docs/startup.md)检查代理、模型和端口。各终端按 `Ctrl+C` 可停止对应服务。
+
+## 生产运维
+
+- 在 Web 顶栏或大屏点击 **资源趋势**，可查看最近 5、15 或 60 分钟的 CPU、GPU、内存、显存和根分区使用率。服务端独立采样，刷新页面后仍能查看。服务重启后重新积累。预警阈值和 Prometheus 指标见 [API 文档](./docs/api_reference.md#资源历史与预警)。
+- 需要在摄像头离线时保持管道运行，可将 `rtsp_source` 的 **自动恢复间隔** 设为 30 秒。默认值 0 关闭此功能。进入 `recovering` 后先检查网络和账号，收到关键帧后恢复。手动停止会取消等待。
+- 启用 Agent 后可问“最近五分钟哪些资源有预警？”或“检查 cam1 的拉流和推理帧率”。详情卡展示流状态、累计丢包率、推理目标与实测值，并给出排查建议。
+- JetPack 7.2 的镜像版本、持久化、健康检查及失败回退见 [部署手册](./docker/README.md#托管部署与升级)。升级前备份数据目录，安排短暂停机窗口。
+
+Web 回归在 `web/pipeline-editor` 中执行。浏览器测试使用构建后的页面和模拟 API，覆盖登录、预警、历史切换、助手确认和大屏在线数。
+
+```bash
+npm ci
+npm run typecheck && npm run test:unit && npm run build
+npx playwright-core install --with-deps chromium
+npm run test:browser
+```
 
 ## 首次构建
 
