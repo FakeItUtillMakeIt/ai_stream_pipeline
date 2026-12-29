@@ -64,6 +64,7 @@ bool VideoRecorder::startRecording(
     const int width = first_frame->mat->cols;
     const int height = first_frame->mat->rows;
 
+    size_t queued_pre_frames = 0;
     std::filesystem::path filepath = output_dir_;
     filepath /= filename;
 
@@ -83,10 +84,12 @@ bool VideoRecorder::startRecording(
         frame_queue_.reset();
         for (const auto& frame : pre_frames) {
             if (frame && frame->mat && !frame->mat->empty()) {
-                frame_queue_.tryPush(frame);
+                // 超出容量时保留最靠近告警触发时刻的画面，与实时入队策略一致。
+                frame_queue_.pushDroppingOldest(frame);
             }
         }
 
+        queued_pre_frames = frame_queue_.size();
         pending_filepath_ = filepath.string();
         pending_width_ = width;
         pending_height_ = height;
@@ -112,8 +115,8 @@ bool VideoRecorder::startRecording(
         recording_ = true;
     }
 
-    LOG_INFO_FMT("[VideoRecorder] Started recording: {} ({} pre-frames written)",
-                 filepath.string(), pre_frames.size());
+    LOG_INFO_FMT("[VideoRecorder] Started recording: {} ({} pre-frames queued)",
+                 filepath.string(), queued_pre_frames);
     return true;
 }
 
@@ -131,8 +134,10 @@ void VideoRecorder::stop() {
         return;
     }
 
+    // 先禁止继续入队，唤醒正在 pop 的编码线程。已接收的帧仍按序写完。
+    recording_ = false;
     stop_requested_ = true;
-    cv_.notify_all();
+    frame_queue_.stop();
     cv_.wait(lock, [this] { return worker_done_; });
     recording_ = false;
 }

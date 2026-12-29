@@ -8,6 +8,8 @@
 #include <vector>
 #include <atomic>
 #include <functional>
+#include <deque>
+#include <utility>
 
 #include "ai_stream/hal/i_video_encoder.h"
 #include "ai_stream/core/packet.h"
@@ -32,7 +34,7 @@ namespace nodes {
 class EncoderBase {
 public:
     using EncodedPacketCallback =
-        std::function<void(const core::EncodedFramePacket&)>;
+        std::function<void(core::EncodedFramePacket&&)>;
 
     EncoderBase() = default;
     virtual ~EncoderBase();
@@ -95,6 +97,8 @@ protected:
     int scale_src_width_ = 0;
     int scale_src_height_ = 0;
 
+    std::vector<uint8_t> packed_yuv_;  // 仅连续 I420 后端需要，跨帧复用
+
     // HAL 编码后端
     hal::VideoEncoderPtr hal_encoder_;
     std::string configEncoderName_;  // init() 传入的原始编码器名
@@ -111,7 +115,8 @@ protected:
     std::atomic<bool> flushed_{false};
 
     EncodedPacketCallback encoded_packet_callback_;
-    int64_t encode_timestamp_ms_ = 0;
+    // 异步编码的输出可能滞后多帧；按输入 PTS 找回告警时间。
+    std::deque<std::pair<int64_t, int64_t>> tap_timestamps_;
 };
 
 /**

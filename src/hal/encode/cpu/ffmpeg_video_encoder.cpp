@@ -9,6 +9,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
 #include <libavutil/imgutils.h>
+#include <libswscale/swscale.h>
 }
 
 namespace ai_stream {
@@ -19,6 +20,11 @@ FFmpegVideoEncoder::~FFmpegVideoEncoder() {
 }
 
 void FFmpegVideoEncoder::destroy() {
+    sws_freeContext(scaler_);
+    scaler_ = nullptr;
+    force_keyframe_ = false;
+    extradata_.clear();
+    staging_frames_.clear();
     if (packet_) { av_packet_free(&packet_); }
     if (frame_) { av_frame_free(&frame_); }
     if (codec_ctx_) { avcodec_free_context(&codec_ctx_); }
@@ -61,6 +67,13 @@ bool FFmpegVideoEncoder::open(const VideoEncoderConfig& config) {
         av_opt_set(codec_ctx_->priv_data, "preset", "p4", 0);
         av_opt_set(codec_ctx_->priv_data, "tune", "ull", 0);
         av_opt_set(codec_ctx_->priv_data, "rc", "cbr", 0);
+        // 强制 I 帧必须生成 IDR，保证复用编码器时各段 MP4 可独立起播。
+        av_opt_set_int(codec_ctx_->priv_data, "forced-idr", 1, 0);
+        // 旧版 NVENC 不支持 drain 后复用，禁用延迟以免尾帧跨文件。
+#ifdef AV_CODEC_CAP_ENCODER_FLUSH
+        if (!(codec->capabilities & AV_CODEC_CAP_ENCODER_FLUSH))
+#endif
+            av_opt_set_int(codec_ctx_->priv_data, "delay", 0, 0);
     }
 
     if (avcodec_open2(codec_ctx_, codec, nullptr) < 0) {
@@ -121,19 +134,58 @@ bool FFmpegVideoEncoder::encode(const uint8_t* yuv420p, size_t size, int64_t pts
         memcpy(frame_->data[2] + static_cast<size_t>(y) * frame_->linesize[2],
                v + static_cast<size_t>(y) * (w / 2), w / 2);
     }
+    return submitFrame(pts, packets);
+}
+
+bool FFmpegVideoEncoder::encodeBgr(const uint8_t* bgr, int width, int height, int step,
+                                   int64_t pts, std::vector<EncodedPacket>& packets) {
+    if (!opened_ || !bgr || width <= 0 || height <= 0 || step / 3 < width) return false;
+
+    // 输入可能是带行填充的 ROI，直接写入编码器持有的对齐 Y/U/V 平面。
+    scaler_ = sws_getCachedContext(scaler_, width, height, AV_PIX_FMT_BGR24,
+                                   frame_->width, frame_->height, AV_PIX_FMT_YUV420P,
+                                   SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+    if (!scaler_ || av_frame_make_writable(frame_) < 0) return false;
+    const uint8_t* src[4] = {bgr};
+    const int strides[4] = {step};
+    if (sws_scale(scaler_, src, strides, 0, height, frame_->data, frame_->linesize)
+        != frame_->height) return false;
+    return submitFrame(pts, packets);
+}
+
+bool FFmpegVideoEncoder::submitFrame(int64_t pts, std::vector<EncodedPacket>& packets) {
     frame_->pts = pts;
     frame_->pict_type = force_keyframe_ ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     force_keyframe_ = false;
 
     int ret = avcodec_send_frame(codec_ctx_, frame_);
-    if (ret < 0 && ret != AVERROR(EAGAIN)) {
+    if (ret < 0) {
         LOG_ERROR_FMT("[FFmpegVideoEncoder] send_frame failed: {}", ret);
         return false;
     }
 
+    return receivePackets(packets);
+}
+
+bool FFmpegVideoEncoder::flush(std::vector<EncodedPacket>& packets) {
+    if (!opened_) return false;
+#ifdef AV_CODEC_CAP_ENCODER_FLUSH
+    // NVENC 异步输出会延后若干帧。先收完尾包，再复位以便下一段录像复用。
+    if (codec_ctx_->codec->capabilities & AV_CODEC_CAP_ENCODER_FLUSH) {
+        const int ret = avcodec_send_frame(codec_ctx_, nullptr);
+        if (ret < 0 && ret != AVERROR_EOF) return false;
+        const bool ok = receivePackets(packets);
+        avcodec_flush_buffers(codec_ctx_);
+        return ok;
+    }
+#endif
+    return true;
+}
+
+bool FFmpegVideoEncoder::receivePackets(std::vector<EncodedPacket>& packets) {
     staging_frames_.clear();
-    while (ret >= 0) {
-        ret = avcodec_receive_packet(codec_ctx_, packet_);
+    for (;;) {
+        const int ret = avcodec_receive_packet(codec_ctx_, packet_);
         if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
         if (ret < 0) {
             LOG_ERROR_FMT("[FFmpegVideoEncoder] receive_packet failed: {}", ret);

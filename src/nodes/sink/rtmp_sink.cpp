@@ -126,8 +126,8 @@ bool RTMPSinkNode::initEncoder(int width, int height) {
     encoder_ = std::make_unique<RTMPEncoder>();
     // Only pay the encoded-packet copy when an evidence consumer is attached.
     if (!downstreams_.empty()) {
-        encoder_->setEncodedPacketCallback([this](const core::EncodedFramePacket& pkt) {
-            auto out = std::make_shared<core::EncodedFramePacket>(pkt);
+        encoder_->setEncodedPacketCallback([this](core::EncodedFramePacket&& pkt) {
+            auto out = std::make_shared<core::EncodedFramePacket>(std::move(pkt));
             out->stream_id = current_stream_id_;
             // 编码包 tap 是同一视频帧的辅助输出；sink FPS 已在 processPacket
             // 中按输入帧统计，这里不能再记一次。

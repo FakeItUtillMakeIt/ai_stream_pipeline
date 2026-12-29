@@ -109,6 +109,15 @@ include/ai_stream/hal/                        抽象接口 + 共享工具
 - 编码：全部 HAL 编码器输出 **AnnexB 包 + AnnexB extradata**，AVCDecoderConfigurationRecord
   由 muxer（容器）生成
 
+### 编码输入与分段录像
+
+编码器打开后，节点通过 `IVideoEncoder::acceptsBgrInput()` 查询输入格式。默认由节点转换成连续的 I420。
+支持 BGR 的后端通过 `encodeBgr()` 接收原图和行跨度，并负责缩放。FFmpeg 后端直接把转换结果写入编码帧的 Y/U/V 平面。
+外部 HAL 插件需要随接口重新编译。
+
+支持复位的 NVENC 编码器在分段时先输出延迟包，再复位以供下一段复用。编码包回调按 PTS 匹配原帧时间戳。
+在支持 NVENC 的机器上，可运行 `AI_STREAM_TEST_ENCODER=h264_nvenc ctest --test-dir build -R EncoderPacketTap --output-on-failure` 验证分段和时间戳。
+
 ## 地平线（RDK S100P）加速现状
 
 | 环节 | 实现 | 说明 |

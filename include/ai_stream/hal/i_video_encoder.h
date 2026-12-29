@@ -63,10 +63,10 @@ public:
     virtual bool encode(const uint8_t* yuv420p, size_t size, int64_t pts,
                         std::vector<EncodedPacket>& packets) = 0;
 
-    /**
-     * @brief 直接编码 BGR24（硬件后端可在管线内用 nvvidconv/VIC 做色彩转换，
-     *        省掉节点层 CPU sws BGR→I420）。默认不支持，调用方回退 encode()。
-     */
+    // open 后查询实际输入模式。选中 BGR 时由后端处理行跨度和缩放，
+    // encodeBgr 失败即编码失败，不能再把同一帧按 I420 重复提交。
+    virtual bool acceptsBgrInput() const { return false; }
+
     virtual bool encodeBgr(const uint8_t* /*bgr*/, int /*width*/, int /*height*/,
                            int /*step*/, int64_t /*pts*/,
                            std::vector<EncodedPacket>& /*packets*/) {
