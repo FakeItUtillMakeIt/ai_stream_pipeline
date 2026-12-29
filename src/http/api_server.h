@@ -141,6 +141,7 @@ private:
     void handleMetricsPipeline(const httplib::Request& req, httplib::Response& res);
     // 同步模式没有 AsyncPipelineManager，需自行采样 CPU/GPU 写入 MetricsCollector
     void monitorSystemResources();
+    int updateSyncPipelineCounts(bool try_only);
 
 private:
     httplib::Server server_;

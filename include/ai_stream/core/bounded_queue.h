@@ -57,7 +57,8 @@ public:
     enum class PushResult { Pushed, Replaced, Rejected };
 
     // 在同一把锁内检查容量、淘汰和入队，避免与消费者交错而多丢一帧。
-    PushResult pushDroppingOldest(const T& item) {
+    // 最后一个包与停止接收必须原子完成，消费者仍可通过 pop 排空队列。
+    PushResult pushDroppingOldest(const T& item, bool close_after_push = false) {
         std::optional<T> discarded;  // 帧缓冲等资源在解锁后释放
         std::unique_lock<std::mutex> lock(mutex_);
         if (stopped_ || max_size_ == 0) return PushResult::Rejected;
@@ -66,8 +67,14 @@ public:
             discarded.emplace(std::move(queue_.front()));
             queue_.pop();
         }
+        if (close_after_push) stopped_ = true;
         lock.unlock();
-        not_empty_.notify_one();
+        if (close_after_push) {
+            not_full_.notify_all();
+            not_empty_.notify_all();
+        } else {
+            not_empty_.notify_one();
+        }
         return discarded ? PushResult::Replaced : PushResult::Pushed;
     }
 
@@ -120,10 +127,12 @@ public:
      * 用于支持 pipeline 停止后重新启动的场景。
      */
     void reset() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stopped_ = false;
-        std::queue<T> empty;
-        std::swap(queue_, empty);
+        std::queue<T> discarded;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopped_ = false;
+            queue_.swap(discarded);
+        }  // 锁外释放积压的视频帧，避免释放器占用队列锁。
         not_full_.notify_all();
     }
 
@@ -131,9 +140,11 @@ public:
      * @brief 清空队列
      */
     void clear() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        std::queue<T> empty;
-        std::swap(queue_, empty);
+        std::queue<T> discarded;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            queue_.swap(discarded);
+        }  // 锁外释放积压的视频帧，避免释放器占用队列锁。
         not_full_.notify_all();
     }
 

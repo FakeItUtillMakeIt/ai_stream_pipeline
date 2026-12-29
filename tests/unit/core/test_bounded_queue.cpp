@@ -159,3 +159,22 @@ TEST(BoundedQueueTest, ConcurrentDropOldestAccountsForEveryItem) {
     EXPECT_EQ(received.back(), count - 1);
     EXPECT_EQ(received.size() + replaced, count);
 }
+
+TEST(BoundedQueueTest, FinalItemSealsAllProducerPathsUntilReset) {
+    using Result = BoundedQueue<int>::PushResult;
+    BoundedQueue<int> q(2);
+    ASSERT_TRUE(q.push(1));
+    ASSERT_TRUE(q.push(2));
+    ASSERT_EQ(q.pushDroppingOldest(3, true), Result::Replaced);
+    EXPECT_EQ(q.pushDroppingOldest(4), Result::Rejected);
+    int item = 0;
+    ASSERT_TRUE(q.pop(item));
+    EXPECT_EQ(item, 2);
+    EXPECT_FALSE(q.tryPush(5));
+    EXPECT_FALSE(q.push(6));
+    ASSERT_TRUE(q.pop(item));
+    EXPECT_EQ(item, 3);
+    EXPECT_FALSE(q.pop(item));
+    q.reset();
+    EXPECT_TRUE(q.tryPush(7));
+}

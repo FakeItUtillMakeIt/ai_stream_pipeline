@@ -25,6 +25,9 @@
 "queue": { "capacity": 64, "drop_policy": "drop_newest|drop_oldest|block", "push_timeout_ms": 10 }
 ```
 
+三种策略都优先接收流结束包（`STREAM_END`）。队列已满时会淘汰最早的包，为结束包腾出位置。
+结束包入队后，节点拒绝后续写入，消费者按顺序处理剩余数据。重启节点后队列重新接收数据。
+
 ### 鉴权与角色（研发 / 实施）
 
 - **可选鉴权**：`AI_STREAM_API_TOKEN`=研发/管理员 token；`AI_STREAM_IMPL_TOKEN`=实施 token。设置任一即启用；所有 `/api/` 接口需带 `Authorization: Bearer <token>`，否则 `401`。都不设置则视为开放（角色=dev，向后兼容）。
@@ -456,6 +459,7 @@ video_target = min_fps
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `AI_STREAM_MAX_PIPELINES` | `16` | 容量准入的最大并行路数；`<=0` 关闭路数限制 |
+| `AI_STREAM_MALLOC_TRIM_INTERVAL_S` | `300` | glibc 定期归还空闲内存页的间隔（秒）。监控线程观测到运行中的管线数降至零时额外回收一次。`<=0` 同时关闭两种回收。 |
 | `AI_STREAM_MAX_NVENC_SESSIONS` | `12` | sink 硬件编码会话预算；`<=0` 不限制。超出后 sink 自动降级 libx264，不抢占已启动路 |
 | `AI_STREAM_MIN_FREE_GPU_MB` | `0` | 启动新管道要求的最小 GPU 空闲显存；`0` 默认关闭，GPU 部署建议设为 `512` |
 | `AI_STREAM_SHARE_MODELS` | `0` | 设为 `1` 时同配置的检测模型多路复用引擎（P3 共享模型池，覆盖 detection_infer）；会串行推理并关闭 CUDA Graph。relation 模型不依赖该开关，始终按模型配置进程内共享 |

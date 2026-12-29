@@ -107,8 +107,9 @@ public:
     void pushData(std::shared_ptr<BasePacket> packet) final {
         if (!packet || !this->running_.load()) return;
         // STREAM_END 必须入队，即使普通数据使用 drop_newest 或 block。
-        if (packet->type == PacketType::STREAM_END || drop_policy_ == DropPolicy::DROP_OLDEST) {
-            const auto result = queue_.pushDroppingOldest(packet);
+        const bool stream_end = packet->type == PacketType::STREAM_END;
+        if (stream_end || drop_policy_ == DropPolicy::DROP_OLDEST) {
+            const auto result = queue_.pushDroppingOldest(packet, stream_end);
             if (result != decltype(queue_)::PushResult::Pushed) this->recordDropped();
             return;
         }

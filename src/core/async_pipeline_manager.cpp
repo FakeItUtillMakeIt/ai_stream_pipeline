@@ -2,6 +2,7 @@
 // 【加速优化】异步流水线管理器 - 支持动态批处理和资源调度
 #include "async_pipeline_manager.h"
 #include "ai_stream/core/metrics.h"
+#include "allocator_trim.h"
 #include "ai_stream/core/inference_scheduler.h"
 #include "utils/time_util.h"
 #include "3rd_party/log_mgr/log_mgr.h"
@@ -406,8 +407,7 @@ void AsyncPipelineManager::processLoadTask(PipelineTask& task) {
 }
 
 void AsyncPipelineManager::monitorResourceUsage() {
-    const int trim_interval_s = mallocTrimIntervalS();
-    auto last_trim = std::chrono::steady_clock::now();
+    AllocatorTrimSchedule trim;
     while (running_) {
         // GPU 专用内存：优先本进程 NvMap（Jetson）；x86 无 NvMap 时退回 CUDA 全局显存
         int gpu_mb = processGpuMemoryMb();
@@ -435,17 +435,6 @@ void AsyncPipelineManager::monitorResourceUsage() {
         static auto last_total = 0ULL;
 
         auto now = std::chrono::steady_clock::now();
-        // 周期性归还 glibc arena 空闲页，避免碎片造成 RSS 缓慢爬升
-        if (trim_interval_s > 0 &&
-            now - last_trim >= std::chrono::seconds(trim_interval_s)) {
-            const int before = processRssMb();
-            trimAllocator();
-            const int after = processRssMb();
-            if (before != after) {
-                LOG_INFO_FMT("[AsyncPipelineManager] malloc_trim: RSS {} MB -> {} MB", before, after);
-            }
-            last_trim = now;
-        }
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_time).count();
 
         if (elapsed > 1000) { // 每秒更新一次
@@ -485,21 +474,21 @@ void AsyncPipelineManager::monitorResourceUsage() {
         mc.setGpuUtilPercent(gpu_util);
         mc.setCpuUsagePercent(cpu_usage_percent_.load());
         mc.setProcessCpuPercent(process_cpu);
-        mc.setMemoryMb(processRssMb());
         const int cores = static_cast<int>(std::thread::hardware_concurrency());
         InferenceScheduler::instance().tick(
             static_cast<int64_t>(utils::TimeUtil::currentTimeMs()),
             gpu_memory_mb_.load(), gpu_total_mb, gpu_util, process_cpu,
             cores > 0 ? cores : 1);
+        int active = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            int active = 0;
             for (const auto& [_, p] : pipelines_) {
                 if (p && p->isRunning()) active++;
             }
             mc.setActivePipelines(active);
             mc.setTotalPipelines(static_cast<int>(states_.size()));
         }
+        trim.sample(active);
 
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }

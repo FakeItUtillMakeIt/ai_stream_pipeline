@@ -1,6 +1,7 @@
 // src/http/api_server.cpp
 #include "api_server.h"
 #include "ai_stream/core/metrics.h"
+#include "src/core/allocator_trim.h"
 #include "ai_stream/core/inference_scheduler.h"
 #include "ai_stream/core/alert_store.h"
 #include "ai_stream/core/alert_catalog.h"
@@ -1317,9 +1318,7 @@ void ApiServer::monitorSystemResources() {
     auto last_time = std::chrono::steady_clock::now();
     unsigned long long last_idle = 0;
     unsigned long long last_total = 0;
-    const int trim_interval_s = core::mallocTrimIntervalS();
-    auto last_trim = std::chrono::steady_clock::now();
-
+    core::AllocatorTrimSchedule trim;
     while (resource_running_.load()) {
         // GPU 专用内存：优先本进程 NvMap（Jetson，与 jtop 口径一致）；
         // x86 没有 /run/nvmap 时退回 CUDA 全局显存，保持原有指标可用。
@@ -1340,20 +1339,9 @@ void ApiServer::monitorSystemResources() {
         mc.setGpuMemoryMb(gpu_mb);
         mc.setGpuMemoryTotalMb(gpu_total_mb);
         mc.setGpuUtilPercent(gpu_util);
-        mc.setMemoryMb(core::processRssMb());
+        trim.sample(updateSyncPipelineCounts(true));
 
         const auto now = std::chrono::steady_clock::now();
-        // 周期性归还 glibc arena 空闲页，避免碎片造成 RSS 缓慢爬升
-        if (trim_interval_s > 0 &&
-            now - last_trim >= std::chrono::seconds(trim_interval_s)) {
-            const int before = core::processRssMb();
-            core::trimAllocator();
-            const int after = core::processRssMb();
-            if (before != after) {
-                LOG_INFO_FMT("[SystemMetrics] malloc_trim: RSS {} MB -> {} MB", before, after);
-            }
-            last_trim = now;
-        }
         const int process_cpu = core::processCpuPercentSample();
         mc.setProcessCpuPercent(process_cpu);
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2222,19 +2210,29 @@ void ApiServer::handleAgentProxy(const httplib::Request& req, httplib::Response&
     }
 }
 
+// 监控线程不能因管线构建占用管理锁而延迟调度；显式查询仍返回最新计数。
+int ApiServer::updateSyncPipelineCounts(bool try_only) {
+    std::unique_lock<std::mutex> lock(pipelines_mutex_, std::defer_lock);
+    if (try_only) {
+        if (!lock.try_lock()) return -1;
+    } else {
+        lock.lock();
+    }
+    int active = 0;
+    for (const auto& [_, pipeline] : pipelines_) {
+        if (pipeline && pipeline->isRunning()) ++active;
+    }
+    auto& mc = core::MetricsCollector::instance();
+    mc.setActivePipelines(active);
+    mc.setTotalPipelines(static_cast<int>(pipelines_.size()));
+    return active;
+}
+
 void ApiServer::handleMetricsPrometheus(const httplib::Request& /*req*/, httplib::Response& res) {
     auto& mc = core::MetricsCollector::instance();
 
     // 同步模式下手动更新管道计数；异步模式由 AsyncPipelineManager 监控线程更新
-    if (!async_mode_) {
-        std::lock_guard<std::mutex> lock(pipelines_mutex_);
-        int active = 0;
-        for (const auto& [_, p] : pipelines_) {
-            if (p && p->isRunning()) active++;
-        }
-        mc.setActivePipelines(active);
-        mc.setTotalPipelines(static_cast<int>(pipelines_.size()));
-    }
+    if (!async_mode_) updateSyncPipelineCounts(false);
 
     std::string body = mc.formatPrometheus();
     body += nodes::SharedBatchWorkerPool::instance().formatPrometheus();
@@ -2244,15 +2242,7 @@ void ApiServer::handleMetricsPrometheus(const httplib::Request& /*req*/, httplib
 void ApiServer::handleMetricsJson(const httplib::Request& /*req*/, httplib::Response& res) {
     auto& mc = core::MetricsCollector::instance();
 
-    if (!async_mode_) {
-        std::lock_guard<std::mutex> lock(pipelines_mutex_);
-        int active = 0;
-        for (const auto& [_, p] : pipelines_) {
-            if (p && p->isRunning()) active++;
-        }
-        mc.setActivePipelines(active);
-        mc.setTotalPipelines(static_cast<int>(pipelines_.size()));
-    }
+    if (!async_mode_) updateSyncPipelineCounts(false);
 
     const std::string payload = mc.formatJson();
     try {

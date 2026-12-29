@@ -1,6 +1,7 @@
 // tests/unit/core/test_metrics.cpp
 #include <gtest/gtest.h>
 #include "ai_stream/core/metrics.h"
+#include "core/allocator_trim.h"
 #include <string>
 
 using namespace ai_stream::core;
@@ -102,4 +103,23 @@ TEST(MetricsTest, NodeTypeEmittedInFormatJson) {
     // dump(2) 会加空格，所以匹配带空格的格式
     EXPECT_NE(s.find("\"type\": \"rtmp_sink\""), std::string::npos);
     mc.resetAll();
+}
+
+TEST(MetricsTest, TrimOnceOnIdleAndKeepPeriodicSchedule) {
+    using namespace std::chrono_literals;
+    const auto start = AllocatorTrimSchedule::Clock::time_point{};
+    AllocatorTrimSchedule trim(300, start);
+    EXPECT_FALSE(trim.due(0, start));
+    EXPECT_FALSE(trim.due(4, start + 1s));
+    EXPECT_FALSE(trim.due(1, start + 2s));
+    EXPECT_FALSE(trim.due(-1, start + 3s));
+    EXPECT_TRUE(trim.due(0, start + 4s));
+    EXPECT_FALSE(trim.due(0, start + 5s));
+    EXPECT_FALSE(trim.due(2, start + 300s));
+    EXPECT_TRUE(trim.due(2, start + 304s));
+    EXPECT_TRUE(trim.due(0, start + 305s));
+
+    AllocatorTrimSchedule disabled(0, start);
+    EXPECT_FALSE(disabled.due(2, start));
+    EXPECT_FALSE(disabled.due(0, start + 400s));
 }
