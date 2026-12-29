@@ -58,11 +58,12 @@ for g in video render; do
 done
 
 ENV_ARGS=(-e HOME=/tmp)
-[ -n "${VLM_API_KEY:-}" ] && ENV_ARGS+=(-e "VLM_API_KEY=$VLM_API_KEY")
-[ -n "${AI_STREAM_API_TOKEN:-}" ] && ENV_ARGS+=(-e "AI_STREAM_API_TOKEN=$AI_STREAM_API_TOKEN")
-[ -n "${AI_STREAM_IMPL_TOKEN:-}" ] && ENV_ARGS+=(-e "AI_STREAM_IMPL_TOKEN=$AI_STREAM_IMPL_TOKEN")
-[ -n "${AI_STREAM_STATE_DIR:-}" ] && ENV_ARGS+=(-e "AI_STREAM_STATE_DIR=$AI_STREAM_STATE_DIR")
-[ -n "${TZ:-}" ] && ENV_ARGS+=(-e "TZ=$TZ")
+# Docker 从环境继承，避免密钥进入命令行。
+for var in VLM_API_KEY AI_STREAM_API_TOKEN AI_STREAM_IMPL_TOKEN AI_STREAM_STATE_DIR TZ \
+           AI_STREAM_BATCH_INFERENCE AI_STREAM_BATCH_MAX AI_STREAM_BATCH_WAIT_MS \
+           AI_STREAM_WARN_CPU AI_STREAM_WARN_GPU AI_STREAM_WARN_RAM AI_STREAM_WARN_VRAM AI_STREAM_WARN_DISK; do
+    [ -n "${!var:-}" ] && ENV_ARGS+=(-e "$var")
+done
 
 # Agent 服务：LLM 配置齐全时默认启用；显式 AGENT_ENABLED 优先。
 # key 只在运行时通过 docker 环境变量注入，不写入镜像或脚本。
@@ -77,7 +78,7 @@ if [ -z "$AGENT_ENABLED" ]; then
 fi
 ENV_ARGS+=(-e "AGENT_ENABLED=$AGENT_ENABLED")
 for var in AGENT_LLM_BASE_URL AGENT_LLM_API_KEY AGENT_LLM_MODEL; do
-    [ -n "${!var:-}" ] && ENV_ARGS+=(-e "$var=${!var}")
+    [ -n "${!var:-}" ] && ENV_ARGS+=(-e "$var")
 done
 
 # 审计持久化：容器内 AGENT_AUDIT_DIR 绑定到宿主 AGENT_STATE_DIR。
@@ -151,7 +152,20 @@ echo "==> 用户:     $DOCKER_USER"
 echo "==> Agent:    enabled=$AGENT_ENABLED state=$AGENT_STATE_DIR -> $AGENT_AUDIT_DIR"
 [ "${#DEV_ARGS[@]}" -gt 0 ] && echo "==> 设备:     ${DEV_ARGS[*]}"
 
-exec docker run -itd --name ai_stream\
+command=(run -itd)
+# 仅 deploy-jp72.sh 使用，先创建候选容器，待旧服务停止后再启动。
+if [[ -n "${DEPLOYMENT_NAME:-}" ]]; then
+    : "${AI_STREAM_DATA_DIR:?}" "${CONTAINER_NAME:?}"
+    command=(create --label "ai-stream.deployment=$DEPLOYMENT_NAME"
+             --label "ai-stream.data=$AI_STREAM_DATA_DIR"
+             --health-interval 5s --health-timeout 4s --health-retries 3 --health-start-period 20s
+             --health-cmd 'python3 -c "import urllib.request as u,json,sys; r=u.build_opener(u.ProxyHandler({})).open(\"http://127.0.0.1:8080/health\",timeout=3); sys.exit(json.load(r).get(\"status\")!=\"healthy\")"')
+    for dir in api_state logs evidence alerts draw_snapshot; do
+        mkdir -p "$AI_STREAM_DATA_DIR/$dir"
+        MOUNT_ARGS+=(-v "$AI_STREAM_DATA_DIR/$dir:/opt/ai_stream/$dir")
+    done
+fi
+exec docker "${command[@]}" --name "${CONTAINER_NAME:-ai_stream}" \
     "${GPU_ARGS[@]}" \
     --net host \
     --ipc host \

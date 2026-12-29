@@ -1,6 +1,6 @@
 # docker — JetPack 7.2 镜像
 
-本目录提供基于 **JetPack 7.2（L4T r39.2 / Orin）** 的构建与运行镜像，源码对应当前 `main` 分支。
+本目录提供基于 **JetPack 7.2（L4T r39.2 / Orin）** 的构建与运行镜像，源码来自本地构建时的工作树。
 
 | 文件 | 说明 |
 |---|---|
@@ -8,6 +8,7 @@
 | `build-jp72.sh` | 构建镜像的封装脚本（自动执行 stage-assets） |
 | `stage-assets.sh` | 把模型/mediamtx 暂存到 `docker/assets/`（不入库） |
 | `run-jp72.sh` | 启动容器（GPU、编解码设备、源码挂载、Agent 环境变量与状态目录） |
+| `deploy-jp72.sh` | 从本地镜像执行托管部署，持久化状态，升级失败时重新启动旧容器 |
 | `agent-smoke.sh` | JP72 上的 Agent 打包冒烟（镜像布局、health、持久化） |
 | `assets/` | 测试视频、demo 管道配置、mediamtx 配置、启动脚本 |
 | `build-in-container.sh` | 容器内 `build-ai-stream` 命令：对挂载的源码增量编译 |
@@ -23,6 +24,36 @@
   `MEDIAMTX_VER=1.1.0` 从 GitHub release 下载
 - **源码依赖已内置**：`3rd_party/spdlog`、`3rd_party/httplib/httplib.h`，
   CMake 配置阶段不再访问 GitHub
+
+## 托管部署与升级
+
+在 JP72 主机的仓库根目录执行。先确认模型和 MediaMTX 资源齐全。用提交号区分镜像版本，构建前确认工作树干净。开发镜像写入 OCI 的 `org.opencontainers.image.revision` 和 `org.opencontainers.image.version`，运行镜像继承开发镜像的这两个标签。
+
+```bash
+revision=$(git rev-parse --short=12 HEAD)
+export RUNTIME_IMAGE="ai_stream_pipeline:jp72-runtime-$revision"
+IMAGE="ai_stream_pipeline:jp72-$revision" WITH_RUNTIME=1 docker/build-jp72.sh
+docker image inspect --format '{{json .Config.Labels}}' "$RUNTIME_IMAGE"
+```
+
+部署只使用已存在于本机的镜像，离线场景可提前 `docker load`。要求宿主安装 `flock`，为当前用户准备可写的独立目录。生产环境从密钥管理服务注入令牌，以下命令也可交互输入。按需提前设置下文的 Agent 和编解码环境变量。
+
+```bash
+export AI_STREAM_DATA_DIR="$HOME/ai-stream-data"
+read -rsp '研发令牌 ' AI_STREAM_API_TOKEN && echo
+read -rsp '实施令牌（可留空） ' AI_STREAM_IMPL_TOKEN && echo
+export AI_STREAM_API_TOKEN AI_STREAM_IMPL_TOKEN
+docker/deploy-jp72.sh "$RUNTIME_IMAGE"
+docker inspect --format '{{.State.Health.Status}} {{.Image}}' ai_stream
+curl -fsS http://127.0.0.1:8080/health
+```
+
+- 使用宿主网络和镜像内置程序。API 默认监听 `0.0.0.0:8080`，请限制外部访问。检查 8080、MediaMTX 和可选 Agent 端口有无冲突。Docker 管理员可查看容器环境变量。
+- `AI_STREAM_DATA_DIR` 下的 `api_state`、`agent_state`、`logs`、`alerts`、`evidence`、`draw_snapshot` 跨版本保留。不要同时设置 `AI_STREAM_STATE_DIR`、`AGENT_STATE_DIR` 或 `AGENT_AUDIT_DIR`。自定义输出路径需另外挂载。由旧版手动容器迁移时，先备份和迁移数据、释放同名容器及端口。脚本会拒绝接管未打部署标签的同名容器。
+- 升级前记录 `docker inspect --format '{{.Image}}' ai_stream`，对数据目录做一致性快照，保留原环境配置。更换镜像后重复部署命令。脚本先创建候选容器，随后停止并重命名旧容器，启动新服务，最多等待 90 秒。切换期间会短暂停机。健康检查每 5 秒访问一次 `/health`，只检查 API。通过后才启用 `unless-stopped`。还应验证摄像头、推流、告警和可选的 `/agent/health`。
+- 切换失败时脚本退出非零，有旧容器时尝试恢复原名并启动它。用 `docker ps -a` 查找 `.previous-` 和 `.failed-` 容器，用 `docker logs` 排查。脚本保留旧容器与数据。部署成功后也可用 `docker/deploy-jp72.sh <旧镜像ID>` 手动回退。**回退只切换容器**，如有不兼容的数据迁移，应停服后从升级前的快照恢复数据。
+
+在普通 Linux 上可运行 `python3 tests/smoke/deploy_jp72.py`，模拟升级和失败回退。实机还需验证 NVIDIA 运行时、设备挂载和编解码。
 
 ## 离线部署
 
