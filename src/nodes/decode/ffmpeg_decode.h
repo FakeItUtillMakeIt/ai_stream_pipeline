@@ -48,10 +48,7 @@ public:
 
 private:
     bool configureImpl(const std::string& node_id, const nlohmann::json& params) override;
-    std::shared_ptr<DecoderContext> getOrCreateDecoder(
-        uint32_t stream_id, int codec_id,
-        const uint8_t* extradata, int extradata_size,
-        int width, int height);
+    std::shared_ptr<DecoderContext> getOrCreateDecoder(const core::RawVideoPacket& raw);
 
     std::shared_ptr<core::VideoFramePacket> makeFrame(
         const core::BasePacket& packet, const hal::DecodedFrame& decoded, DecoderContext& ctx);

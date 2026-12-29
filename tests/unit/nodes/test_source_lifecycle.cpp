@@ -4,6 +4,7 @@
 // （历史 bug：自停后线程未 join，析构 joinable 线程触发 std::terminate）
 #include <gtest/gtest.h>
 #include "source/file_source.h"
+#include "source/rtsp_source.h"
 #include "ai_stream/core/packet.h"
 #include <chrono>
 #include <memory>
@@ -197,4 +198,62 @@ TEST(FileSourceLifecycleTest, StopInterruptsPacingAcrossLoopsWithLargeStride) {
     src.stop();
     EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::seconds(1));
     EXPECT_EQ(sink->frame_id.load(), 256);
+}
+
+TEST(RTSPSourceLifecycleTest, ValidatesTimeoutAndRetryBudget) {
+    RTSPSourceNode source;
+    EXPECT_FALSE(source.configure("src", {{"io_timeout_ms", 499}}));
+    EXPECT_FALSE(source.configure("src", {{"io_timeout_ms", 300001}}));
+    EXPECT_FALSE(source.configure("src", {{"reconnect_attempts", -2}}));
+    EXPECT_TRUE(source.configure("src", {{"io_timeout_ms", 500}, {"reconnect_attempts", -1}}));
+}
+
+// 用文件 EOF 模拟断流，每次重新打开都会从 PTS 0 开始，无需外部 RTSP 服务。
+TEST(RTSPSourceLifecycleTest, ReconnectKeepsTimelineAndReferences) {
+    class Sink final : public core::Node {
+    public:
+        bool start() override { return true; }
+        void stop() override {}
+        void pushData(std::shared_ptr<core::BasePacket> packet) override {
+            if (auto raw = std::dynamic_pointer_cast<core::RawVideoPacket>(packet)) {
+                if (packets.size() < 250) packets.push_back(raw);
+                if (packets.size() == 250) ready = true;
+            } else if (packet->type == core::PacketType::STREAM_END) {
+                ++ends;
+            }
+        }
+        std::vector<std::shared_ptr<core::RawVideoPacket>> packets;
+        std::atomic<bool> ready{false};
+        int ends = 0;
+    };
+
+    auto sink = std::make_shared<Sink>();
+    RTSPSourceNode src;
+    src.addDownstream(sink);
+    ASSERT_TRUE(src.configure("cam", {{"url", sampleVideoUrl()}, {"skip_frames", 5},
+                                      {"reconnect_attempts", 1}}));
+    ASSERT_TRUE(src.start());
+    ASSERT_TRUE(waitUntil([&] { return sink->ready.load(); }, 4000));
+    src.stop();
+    EXPECT_EQ(sink->ends, 0);
+    const auto& packets = sink->packets;
+    ASSERT_EQ(packets.size(), 250u);
+    EXPECT_TRUE(packets.front()->is_key_frame);
+    EXPECT_TRUE(packets[125]->is_key_frame);
+    EXPECT_EQ(packets[125]->stream_id, packets.front()->stream_id);
+    EXPECT_NE(packets[125]->connection_id, packets.front()->connection_id);
+    EXPECT_EQ(packets[125]->frame_id, 126);
+    EXPECT_EQ(packets[125]->decode_stride, 5);
+    EXPECT_GT(packets[125]->timestamp_ms, 4960);
+    for (size_t i = 0; i < 125; ++i) {
+        EXPECT_EQ(packets[i + 125]->timestamp_ms - packets[125]->timestamp_ms,
+                  packets[i]->timestamp_ms);
+    }
+
+    // 关闭重试后，同一个节点重新启动应在 EOF 广播一次结束包并自行退出。
+    ASSERT_TRUE(src.configure("cam", {{"url", sampleVideoUrl()}, {"reconnect_attempts", 0}}));
+    ASSERT_TRUE(src.start());
+    ASSERT_TRUE(waitUntil([&] { return !src.isRunning(); }, 3000));
+    src.stop();
+    EXPECT_EQ(sink->ends, 1);
 }

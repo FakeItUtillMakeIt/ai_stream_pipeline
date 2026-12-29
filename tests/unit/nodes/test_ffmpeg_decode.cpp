@@ -169,3 +169,83 @@ TEST(FFmpegDecodeTest, RebuildsConverterWhenResolutionChanges) {
         EXPECT_TRUE(ctx.toBgr(frame).empty());
     }
 }
+
+TEST(FFmpegDecodeTest, RtspSamplesDecodedFramesIncludingDelayedFrames) {
+    auto source = core::NodeFactory::instance().create("rtsp_source", {});
+    auto decoder = core::NodeFactory::instance().create("ffmpeg_decode", {});
+    ASSERT_TRUE(source && decoder);
+    ASSERT_TRUE(source->configure("cam", {
+        {"url", std::string("file://") + TEST_DATA_DIR + "/sample_5s.mp4"},
+        {"reconnect_attempts", 0}, {"skip_frames", 5}
+    }));
+    ASSERT_TRUE(decoder->configure("decode", {
+        {"decoder_backend", "ffmpeg"}, {"queue", {{"capacity", 256}}}
+    }));
+    auto sink = std::make_shared<FrameSink>();
+    source->addDownstream(decoder);
+    decoder->addDownstream(sink);
+    ASSERT_TRUE(sink->start());
+    ASSERT_TRUE(decoder->start());
+    ASSERT_TRUE(source->start());
+    ASSERT_EQ(sink->done.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    source->stop();
+    decoder->stop();
+    ASSERT_EQ(sink->ids.size(), 25u);
+    for (int i = 0; i < 25; ++i) {
+        EXPECT_EQ(sink->ids[i], 5 * (i + 1));
+        EXPECT_EQ(sink->timestamps[i], 160 + 200 * i);
+    }
+}
+
+TEST(FFmpegDecodeTest, RtspWaitsForKeyAfterGapAndDiscardsPreviousDecoder) {
+    // 样本只有第一包是关键帧。先送一包造成 B 帧延迟，模拟队列丢失第二包，
+    // 然后模拟重连时又丢失首个关键帧，最后重新送入一个完整 GOP。
+    class Relay final : public core::Node {
+    public:
+        bool start() override { return true; }
+        void stop() override {}
+        void pushData(std::shared_ptr<core::BasePacket> packet) override {
+            if (auto raw = std::dynamic_pointer_cast<core::RawVideoPacket>(packet)) {
+                packets.push_back(raw);
+                return;
+            }
+            for (uint64_t connection : {1, 2, 3}) {
+                for (const auto& input : packets) {
+                    if ((connection == 1 && input->frame_id == 2) ||
+                        (connection == 2 && input->frame_id == 1)) continue;
+                    auto copy = std::make_shared<core::RawVideoPacket>(*input);
+                    copy->connection_id = connection;
+                    copy->frame_id += (connection - 1) * packets.size();
+                    broadcast(copy);
+                }
+            }
+            broadcast(packet);
+        }
+        std::vector<std::shared_ptr<core::RawVideoPacket>> packets;
+    };
+
+    auto source = std::make_shared<FileSourceNode>();
+    ASSERT_TRUE(source->configure("source", {
+        {"url", std::string("file://") + TEST_DATA_DIR + "/sample_5s.mp4"},
+        {"loop", false}, {"realtime", false}
+    }));
+    auto relay = std::make_shared<Relay>();
+    auto decoder = core::NodeFactory::instance().create("ffmpeg_decode", {});
+    ASSERT_TRUE(decoder);
+    ASSERT_TRUE(decoder->configure("decode", {
+        {"decoder_backend", "ffmpeg"}, {"queue", {{"capacity", 512}}}
+    }));
+    auto sink = std::make_shared<FrameSink>();
+    source->addDownstream(relay);
+    relay->addDownstream(decoder);
+    decoder->addDownstream(sink);
+    ASSERT_TRUE(sink->start());
+    ASSERT_TRUE(decoder->start());
+    ASSERT_TRUE(source->start());
+    ASSERT_EQ(sink->done.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    source->stop();
+    decoder->stop();
+    ASSERT_EQ(sink->ids.size(), 125u);
+    EXPECT_EQ(sink->ids.front(), 251);
+    EXPECT_EQ(sink->ids.back(), 375);
+}

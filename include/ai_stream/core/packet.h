@@ -336,6 +336,8 @@ struct RawVideoPacket : public BasePacket {
     std::vector<uint8_t> extradata;     // 编码器 extradata (SPS/PPS/VPS)
     int width = 0;                      // 视频分辨率（用于硬件解码器初始化）
     int height = 0;
+    uint64_t connection_id = 0;         // RTSP 每次建连递增，0 表示无连接边界
+    int decode_stride = 1;              // 保留参考帧，解码后每 N 帧输出一帧
 
     std::shared_ptr<BasePacket> cloneForBranch() const override {
         return std::make_shared<RawVideoPacket>(*this);

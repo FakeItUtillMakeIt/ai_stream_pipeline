@@ -2,6 +2,8 @@
 #pragma once
 
 #include "ai_stream/nodes/i_source_node.h"
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <atomic>
 #include <string>
@@ -22,6 +24,7 @@ public:
     void setSkipFrames(int skip_frames) override;
     std::string getUrl() const override;
 
+    bool configure(const std::string& node_id, const nlohmann::json& params) override;
     bool start() override;
     void stop() override;
     bool isRunning() const override{return running_.load();}
@@ -38,6 +41,10 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<int64_t> deadline_us_{0};
     std::thread worker_;
+    std::mutex retry_mutex_;
+    std::condition_variable retry_cv_;
+    int64_t io_timeout_us_ = 10000000;
+    int reconnect_attempts_ = 10;
 
     // FFmpeg 相关
     AVFormatContext* fmt_ctx_ = nullptr;

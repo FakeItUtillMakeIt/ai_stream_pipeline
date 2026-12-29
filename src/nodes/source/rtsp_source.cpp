@@ -15,10 +15,6 @@ extern "C" {
 namespace ai_stream {
 namespace nodes {
 
-namespace {
-constexpr int64_t kIoTimeoutUs = 10 * 1000 * 1000;
-}
-
 // 静态初始化 FFmpeg 网络组件
 static struct FFmpegInitializer {
     FFmpegInitializer() {
@@ -56,6 +52,18 @@ std::string RTSPSourceNode::getUrl() const {
     return url_;
 }
 
+bool RTSPSourceNode::configure(const std::string& node_id, const nlohmann::json& params) {
+    const auto timeout = params.value("io_timeout_ms", int64_t{10000});
+    const auto attempts = params.value("reconnect_attempts", int64_t{10});
+    if (timeout < 500 || timeout > 300000 || attempts < -1 || attempts > 1000000) {
+        LOG_ERROR("[RTSPSource] Invalid io_timeout_ms or reconnect_attempts");
+        return false;
+    }
+    io_timeout_us_ = timeout * 1000;
+    reconnect_attempts_ = static_cast<int>(attempts);
+    return ISourceNode::configure(node_id, params);
+}
+
 bool RTSPSourceNode::start() {
     if (running_) {
         LOG_WARN_FMT("[RTSPSource] Already running");
@@ -89,13 +97,18 @@ bool RTSPSourceNode::start() {
     my_stream_id_ = ++global_stream_id;
     
     worker_ = std::thread(&RTSPSourceNode::workerFunc, this);
-    LOG_INFO_FMT("[RTSPSource] Started for URL: {} (stream_id={})", url_, my_stream_id_);
+    LOG_INFO_FMT("[RTSPSource] Started (stream_id={})", my_stream_id_);
     return true;
 }
 
 
 void RTSPSourceNode::stop() {
-    const bool was_running = running_.exchange(false);
+    bool was_running;
+    {
+        std::lock_guard<std::mutex> lock(retry_mutex_);
+        was_running = running_.exchange(false);
+    }
+    retry_cv_.notify_all();
     // 由 FFmpeg 中断回调退出阻塞的读/重连，等 worker 退出再释放上下文。
     stop_requested_ = true;
     if (worker_.joinable()) worker_.join();
@@ -110,33 +123,18 @@ void RTSPSourceNode::pushData(std::shared_ptr<core::BasePacket> /*packet*/) {
     // 源节点不接受输入
 }
 
-// src/nodes/source/rtsp_source.cpp
-
 bool RTSPSourceNode::openInput() {
-    LOG_INFO_FMT("[RTSPSource] Opening input: {}", url_);
-    
-    // 设置 RTSP 选项 - 明确使用客户端模式
     AVDictionary* opts = nullptr;
-    
-    // 关键：明确指定这是客户端连接，不是服务器
-    av_dict_set(&opts, "rtsp_flags", "prefer_tcp", 0);  // 优先使用 TCP
-    av_dict_set(&opts, "rtsp_transport", "tcp", 0);     // 强制使用 TCP
-    
+    av_dict_set(&opts, "rtsp_transport", "tcp", 0);
+    av_dict_set(&opts, "allowed_media_types", "video", 0);
+
     // FFmpeg 5 起 RTSP 的 socket 超时选项从 stimeout 改为 timeout。
 #if LIBAVFORMAT_VERSION_MAJOR >= 59
-    av_dict_set_int(&opts, "timeout", kIoTimeoutUs, 0);
+    av_dict_set_int(&opts, "timeout", io_timeout_us_, 0);
 #else
-    av_dict_set_int(&opts, "stimeout", kIoTimeoutUs, 0);
+    av_dict_set_int(&opts, "stimeout", io_timeout_us_, 0);
 #endif
-    
-    // 明确这是输入模式（拉流）
-    av_dict_set(&opts, "reconnect", "1", 0);            // 自动重连
-    av_dict_set(&opts, "reconnect_streamed", "1", 0);   // 重连流
-    av_dict_set(&opts, "reconnect_delay_max", "5", 0);  // 最大重连延迟 5 秒
-    
-    // 不要使用这些选项，它们会触发服务器模式
-    // av_dict_set(&opts, "listen", "0", 0);  // 这会导致服务器模式！
-    
+
     // 分配格式上下文
     fmt_ctx_ = avformat_alloc_context();
     if (!fmt_ctx_) {
@@ -153,7 +151,7 @@ bool RTSPSourceNode::openInput() {
         },
         this
     };
-    deadline_us_ = av_gettime_relative() + kIoTimeoutUs;
+    deadline_us_ = av_gettime_relative() + io_timeout_us_;
     // 设置格式上下文的标志
     fmt_ctx_->flags |= AVFMT_FLAG_NONBLOCK;  // 非阻塞模式
     
@@ -168,21 +166,23 @@ bool RTSPSourceNode::openInput() {
         av_strerror(ret, errbuf, sizeof(errbuf));
         LOG_ERROR_FMT("[RTSPSource] Failed to open input: {} ({})", errbuf, ret);
         
-        if (ret == -98) {
-            LOG_ERROR_FMT("[RTSPSource] Address already in use. This usually means:");
-            LOG_ERROR_FMT("  1. The RTSP server is not running");
-            LOG_ERROR_FMT("  2. The URL is incorrect");
-            LOG_ERROR_FMT("  3. The port is already occupied by another client");
-        }
-        
         avformat_free_context(fmt_ctx_);
         fmt_ctx_ = nullptr;
         return false;
     }
     
-    // 查找流信息（带超时保护）
-    deadline_us_ = av_gettime_relative() + kIoTimeoutUs;
+    // 只探测解码所需参数，避免为估算帧率积压额外的 GOP。
+    if (fmt_ctx_->iformat && std::string(fmt_ctx_->iformat->name) == "rtsp") {
+        fmt_ctx_->fps_probe_size = 0;
+    }
+    deadline_us_ = av_gettime_relative() + io_timeout_us_;
     ret = avformat_find_stream_info(fmt_ctx_, nullptr);
+    // FFmpeg 被中断时也可能返回已发现的轨道数，不能将超时误判为探测成功。
+    if (stop_requested_ || av_gettime_relative() >= deadline_us_.load()) {
+        if (!stop_requested_) LOG_WARN("[RTSPSource] Video probe timed out");
+        closeInput();
+        return false;
+    }
     if (ret < 0) {
         char errbuf[256];
         av_strerror(ret, errbuf, sizeof(errbuf));
@@ -262,114 +262,115 @@ void RTSPSourceNode::workerFunc() {
         return;
     }
     
-    int frame_count = 0;
-    int reconnect_count = 0;
-    const int MAX_RECONNECT_ATTEMPTS = 10;
-    
-    deadline_us_ = av_gettime_relative() + kIoTimeoutUs;
+    int64_t frame_count = 0;
+    uint64_t connection_id = 1;
+    uint64_t retries = 0;
+    bool waiting_key = true;
+    int64_t max_pts_ms = 0;
+    int64_t last_video_us = 0;
+    int64_t pts_offset_ms = 0;
+    bool have_offset = false;
+
+    deadline_us_ = av_gettime_relative() + io_timeout_us_;
     while (running_) {
-        // 如果连接断开，尝试重连
         if (!fmt_ctx_) {
-            if (reconnect_count >= MAX_RECONNECT_ATTEMPTS) {
-                LOG_ERROR_FMT("[RTSPSource] Max reconnects reached, giving up");
-                auto eos_packet = std::make_shared<core::BasePacket>();
-                eos_packet->type = core::PacketType::STREAM_END;
-                eos_packet->stream_id = my_stream_id_;
-                eos_packet->source_id = source_id_;
-                eos_packet->timestamp_ms = utils::TimeUtil::currentTimeMs();
-                broadcast(eos_packet);
+            if (reconnect_attempts_ >= 0 && retries >= static_cast<uint64_t>(reconnect_attempts_)) {
+                LOG_ERROR_FMT("[RTSPSource] Reconnect attempts exhausted ({})", retries);
+                auto eos = std::make_shared<core::BasePacket>();
+                eos->type = core::PacketType::STREAM_END;
+                eos->stream_id = my_stream_id_;
+                eos->source_id = source_id_;
+                eos->timestamp_ms = utils::TimeUtil::currentTimeMs();
+                broadcast(eos);
                 running_ = false;
-                closeInput();
                 break;
             }
-            
-            reconnect_count++;
-            LOG_INFO_FMT("[RTSPSource] Reconnecting... (attempt {}/{})", reconnect_count, MAX_RECONNECT_ATTEMPTS);
-            
-            if (openInput()) {
-                deadline_us_ = av_gettime_relative() + kIoTimeoutUs;
-            } else {
-                // 重连失败，等待后重试
-                for (int i = 0; i < 50 && running_; i++) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                }
-                continue;
+
+            // 服务器可以接受连接却不返回有效视频。只有拿到关键帧才重置退避。
+            const auto delay = std::chrono::milliseconds(
+                std::min(5000, 500 << std::min<uint64_t>(retries, 4)));
+            {
+                std::unique_lock<std::mutex> lock(retry_mutex_);
+                if (retry_cv_.wait_for(lock, delay, [this] { return !running_; })) break;
             }
+            ++retries;
+            LOG_INFO_FMT("[RTSPSource] Reconnecting (attempt {})", retries);
+            if (!openInput()) continue;
+            ++connection_id;
+            waiting_key = true;
+            have_offset = false;
+            deadline_us_ = av_gettime_relative() + io_timeout_us_;
         }
-        // 读取数据包（带超时，避免阻塞）
-        int ret = av_read_frame(fmt_ctx_, pkt);
-        
-        if (!running_) {
-            // 如果正在停止，立即退出
-            break;
-        }
-        
-        if (ret < 0) {
-            if (ret == AVERROR(EAGAIN) && av_gettime_relative() < deadline_us_.load()) {
-                // 非阻塞模式下没有数据，稍等再试
+
+        const int ret = av_read_frame(fmt_ctx_, pkt);
+        if (!running_) break;
+        const auto now = av_gettime_relative();
+        const bool timed_out = now >= deadline_us_.load();
+        if (ret < 0 || timed_out) {
+            if (ret == AVERROR(EAGAIN) && !timed_out) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
-            } else if (ret == AVERROR_EOF) {
-                LOG_WARN_FMT("[RTSPSource] End of stream reached");
-                closeInput();// 释放输入流,进行重连
-                continue;
-            } else {
-                char errbuf[256];
-                av_strerror(ret, errbuf, sizeof(errbuf));
-                LOG_WARN_FMT("[RTSPSource] Error reading frame: {} ({})", errbuf, ret);
-                closeInput();  // 关闭当前连接，触发下次循环重连
-                continue;
             }
+            char errbuf[256];
+            av_strerror(timed_out ? AVERROR(ETIMEDOUT) : ret, errbuf, sizeof(errbuf));
+            LOG_WARN_FMT("[RTSPSource] Video interrupted: {}", errbuf);
+            av_packet_unref(pkt);
+            closeInput();
+            continue;
         }
-        
-        deadline_us_ = av_gettime_relative() + kIoTimeoutUs;
-        reconnect_count = 0;
-        
-        // 只处理视频流
-        if (pkt->stream_index == video_stream_index_) {
-            frame_count++;
-            // 抽帧
-            if (frame_count % skip_frames_ != 0) {
-                // av_read_frame() 为当前 AVPacket 持有了引用；跳过该帧时
-                // 也必须释放，否则抽帧比例越高，内存增长越快。
-                av_packet_unref(pkt);
-                continue;
-            }
-            // 每 100 帧打印一次日志
-            if (frame_count % 100 == 0) {
-                LOG_INFO_FMT("[RTSPSource] Received {} frames (stream_id={})", frame_count, my_stream_id_);
-            }
-            
-            // 创建数据包
-            auto raw_pkt = std::make_shared<core::RawVideoPacket>();
-            raw_pkt->stream_id = my_stream_id_;
-            raw_pkt->source_id = source_id_;
-            raw_pkt->frame_id = frame_count;
-            
-            // 计算时间戳
-            AVRational& time_base = fmt_ctx_->streams[video_stream_index_]->time_base;
-            if (pkt->pts != AV_NOPTS_VALUE) {
-                raw_pkt->timestamp_ms = av_rescale_q(pkt->pts, time_base, AV_TIME_BASE_Q) / 1000;
-            } else if (pkt->dts != AV_NOPTS_VALUE) {
-                raw_pkt->timestamp_ms = av_rescale_q(pkt->dts, time_base, AV_TIME_BASE_Q) / 1000;
-            } else {
-                raw_pkt->timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count();
-            }
-            
-            raw_pkt->is_key_frame = (pkt->flags & AV_PKT_FLAG_KEY);
-            raw_pkt->codec_id = codec_id_;
-            raw_pkt->width = width_;
-            raw_pkt->height = height_;
-            raw_pkt->data.assign(pkt->data, pkt->data + pkt->size);
-            raw_pkt->extradata = extradata_;
 
-            broadcast(raw_pkt);
+        const bool key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        if (pkt->stream_index == video_stream_index_ && (pkt->flags & AV_PKT_FLAG_CORRUPT)) {
+            waiting_key = true;
+            av_packet_unref(pkt);
+            continue;
         }
-        
+        if (pkt->stream_index != video_stream_index_ || pkt->size <= 0 || (waiting_key && !key)) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        deadline_us_ = now + io_timeout_us_;
+        if (waiting_key && retries) {
+            LOG_INFO_FMT("[RTSPSource] Video resumed after {} attempts", retries);
+        }
+        waiting_key = false;
+        retries = 0;
+
+        auto raw = std::make_shared<core::RawVideoPacket>();
+        raw->stream_id = my_stream_id_;
+        raw->source_id = source_id_;
+        raw->connection_id = connection_id;
+        raw->frame_id = ++frame_count;
+        raw->decode_stride = skip_frames_;
+
+        // 只在连接切换时平移 PTS，保留连接内 B 帧的显示顺序和断流间隔。
+        const auto pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+        const int64_t next_ms = last_video_us
+            ? max_pts_ms + std::max<int64_t>(1, (now - last_video_us) / 1000) : 0;
+        if (pts != AV_NOPTS_VALUE) {
+            const auto time_base = fmt_ctx_->streams[video_stream_index_]->time_base;
+            const auto pts_ms = av_rescale_q(pts, time_base, AV_TIME_BASE_Q) / 1000;
+            if (!have_offset) {
+                pts_offset_ms = last_video_us ? next_ms - pts_ms : 0;
+                have_offset = true;
+            }
+            raw->timestamp_ms = pts_ms + pts_offset_ms;
+        } else {
+            raw->timestamp_ms = next_ms;
+        }
+        max_pts_ms = std::max(max_pts_ms, raw->timestamp_ms);
+        last_video_us = now;
+
+        raw->is_key_frame = key;
+        raw->codec_id = codec_id_;
+        raw->width = width_;
+        raw->height = height_;
+        raw->data.assign(pkt->data, pkt->data + pkt->size);
+        raw->extradata = extradata_;
         av_packet_unref(pkt);
+        broadcast(raw);
     }
-    
+
     av_packet_free(&pkt);
     LOG_INFO_FMT("[RTSPSource] Worker thread ended, total frames: {} (stream_id={})", 
                  frame_count, my_stream_id_);

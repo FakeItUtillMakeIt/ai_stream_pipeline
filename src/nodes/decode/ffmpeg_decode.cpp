@@ -176,8 +176,7 @@ void FFmpegDecodeNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         if (it != decoders_.end()) ctx = it->second;
     } else {
         if (!raw || raw->data.empty()) return;
-        ctx = getOrCreateDecoder(raw->stream_id, raw->codec_id, raw->extradata.data(),
-                                 static_cast<int>(raw->extradata.size()), raw->width, raw->height);
+        ctx = getOrCreateDecoder(*raw);
     }
 
     // 每个节点只有一个 worker。结束时先取完解码器中的延迟帧，再转发结束包。
@@ -193,6 +192,7 @@ void FFmpegDecodeNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
                                                         static_cast<int>(raw->data.size()), decoded);
             std::unique_ptr<uint8_t[]> owned_data(decoded.owns_data ? decoded.data : nullptr);
             if (!ok) break;
+            if (++ctx->decoded_frames % ctx->decode_stride != 0) continue;
             auto frame = makeFrame(*packet, decoded, *ctx);
             if (!frame) continue;
             broadcast(frame);
@@ -205,19 +205,32 @@ void FFmpegDecodeNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
 }
 
 std::shared_ptr<DecoderContext> FFmpegDecodeNode::getOrCreateDecoder(
-    uint32_t stream_id, int codec_id,
-    const uint8_t* extradata, int extradata_size,
-    int width, int height) {
-
+    const core::RawVideoPacket& raw) {
     std::lock_guard<std::mutex> lock(mutex_);
-
+    const auto stream_id = raw.stream_id;
     auto it = decoders_.find(stream_id);
     if (it != decoders_.end()) {
-        return it->second;
+        auto& current = *it->second;
+        if (current.connection_id == raw.connection_id) {
+            // RTSP 在解码后才抽帧。包号不连续表示队列丢包，等到关键帧再恢复。
+            if (raw.connection_id && !raw.is_key_frame &&
+                raw.frame_id != current.last_packet_id + 1) return nullptr;
+            current.last_packet_id = raw.frame_id;
+            return it->second;
+        }
+        // 断流后丢弃旧参考帧和延迟帧，保留下游使用的逻辑 stream_id。
+        decoders_.erase(it);
+        active_decoders_ = decoders_.size();
     }
+    // 即使排队时丢失了新连接的首包，也不能用 P/B 帧初始化解码器。
+    if (raw.connection_id && !raw.is_key_frame) return nullptr;
 
-    // 创建新的解码器上下文
     auto ctx = std::make_shared<DecoderContext>();
+    ctx->connection_id = raw.connection_id;
+    ctx->last_packet_id = raw.frame_id;
+    ctx->decode_stride = std::max(1, raw.decode_stride);
+    const auto* extradata = raw.extradata.data();
+    const int extradata_size = static_cast<int>(raw.extradata.size());
 
     // 通过 HAL 工厂创建视频编解码器。显式指定的后端未编入当前构建时
     // （例如 Intel 机器上的旧配置仍写着 h264_cuvid）回退 AUTO。
@@ -236,12 +249,12 @@ std::shared_ptr<DecoderContext> FFmpegDecodeNode::getOrCreateDecoder(
 
     // 初始化解码器
     std::string codec_name = "h264";
-    if (codec_id == AV_CODEC_ID_HEVC) {
+    if (raw.codec_id == AV_CODEC_ID_HEVC) {
         codec_name = "hevc";
     }
 
-    ctx->codec->setSourceResolution(width, height);
-    LOG_INFO_FMT("[FFmpegDecode] Source resolution: {}x{}", width, height);
+    ctx->codec->setSourceResolution(raw.width, raw.height);
+    LOG_INFO_FMT("[FFmpegDecode] Source resolution: {}x{}", raw.width, raw.height);
 
     if (!ctx->codec->init(codec_name, extradata, extradata_size)) {
         // AUTO 模式下硬件后端可能因驱动/权限/编码规格不支持而初始化失败，
