@@ -10,6 +10,11 @@
 #include <filesystem>
 #include <mutex>
 #include <condition_variable>
+#ifdef __linux__
+#include <netinet/in.h>
+#include <poll.h>
+#include <unistd.h>
+#endif
 #include <chrono>
 
 using namespace ai_stream;
@@ -191,4 +196,85 @@ TEST(NodeMetricsTest, OverlayMergeCountsOutputFramesOnce) {
     auto metrics = core::MetricsCollector::instance().getNodeMetrics("metrics_merge", "merge");
     EXPECT_EQ(metrics.total_packets, 5u);
     core::MetricsCollector::instance().reset("metrics_merge");
+}
+
+#ifdef __linux__
+TEST(NodeMetricsTest, RtmpStalledHandshakeDoesNotBlockEvidenceOrStop) {
+    // 接受 TCP 连接但不回答 RTMP 握手，模拟服务端卡死。
+    struct Listener {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        ~Listener() { if (fd >= 0) ::close(fd); }
+    } listener;
+    ASSERT_GE(listener.fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(::bind(listener.fd, reinterpret_cast<sockaddr*>(&addr), len), 0);
+    ASSERT_EQ(::getsockname(listener.fd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+    ASSERT_EQ(::listen(listener.fd, 2), 0);
+
+    auto pipe = makePipeline("rtmp_stall");
+    auto sink = std::make_shared<RTMPSinkNode>();
+    auto evidence = std::make_shared<CollectNode>();
+    sink->setPipeline(pipe);
+    sink->setName("sink");
+    sink->addDownstream(evidence);
+    ASSERT_TRUE(sink->configure("sink", {
+        {"output_url", "rtmp://127.0.0.1:" + std::to_string(ntohs(addr.sin_port)) + "/live/test"},
+        {"output_width", 64}, {"output_height", 64}, {"io_timeout_ms", 10000},
+        {"encoder", "libx264"}, {"queue", {{"capacity", 128}}}
+    }));
+    ASSERT_TRUE(evidence->start());
+    ASSERT_TRUE(sink->start());
+    auto send = [&](int i) {
+        auto frame = makeFrame(1, 1000 + 40 * i);
+        frame->mat = std::make_shared<cv::Mat>(64, 64, CV_8UC3, cv::Scalar(0, 0, 255));
+        frame->width = frame->height = 64;
+        sink->pushData(frame);
+    };
+    send(0);
+    pollfd connection{listener.fd, POLLIN, 0};
+    ASSERT_EQ(::poll(&connection, 1, 3000), 1);
+    for (int i = 1; i < 80; ++i) send(i);
+    ASSERT_TRUE(evidence->waitFor(80));
+    EXPECT_FALSE(sink->isConnected());
+    const auto before = std::chrono::steady_clock::now();
+    sink->stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::seconds(2));
+    auto metrics = core::MetricsCollector::instance().getNodeMetrics("rtmp_stall", "sink");
+    EXPECT_EQ(metrics.total_packets, 0u);
+    EXPECT_GT(metrics.dropped_packets, 0u);
+    core::MetricsCollector::instance().reset("rtmp_stall");
+}
+#endif
+
+TEST(NodeMetricsTest, RtmpSinkRetriesDeferredInitAndReleasesFailedEncoder) {
+    const auto dir = uniqueTestDir("sink_retry");
+    const auto out = dir / "missing" / "out.flv";
+    auto pipe = makePipeline("rtmp_retry");
+    auto sink = std::make_shared<RTMPSinkNode>();
+    sink->setPipeline(pipe);
+    sink->setName("sink");
+    ASSERT_TRUE(sink->configure("sink", {{"output_url", out.string()}, {"encoder", "libx264"}}));
+    ASSERT_TRUE(sink->start());
+    auto frame = makeFrame(1, 1000);
+    frame->mat = std::make_shared<cv::Mat>(64, 64, CV_8UC3, cv::Scalar(0, 0, 255));
+    frame->width = frame->height = 64;
+    sink->pushData(frame);
+    auto& mc = core::MetricsCollector::instance();
+    for (int i = 0; i < 300 && !mc.getNodeMetrics("rtmp_retry", "sink").dropped_packets; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(mc.getNodeMetrics("rtmp_retry", "sink").dropped_packets, 1u);
+    EXPECT_FALSE(sink->isConnected());
+    std::filesystem::create_directory(out.parent_path());
+    for (int i = 0; i < 60 && !sink->isConnected(); ++i) {
+        sink->pushData(frame);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_TRUE(sink->isConnected());
+    sink->stop();
+    EXPECT_TRUE(std::filesystem::exists(out));
+    mc.reset("rtmp_retry");
+    std::filesystem::remove_all(dir);
 }

@@ -53,6 +53,10 @@ public:
               int bitrate,
               const std::string& encoder_name = "libx264");
 
+    // 只编码并回调，不在编码线程中打开或写入容器。
+    bool initPackets(int width, int height, int bitrate, const std::string& encoder_name);
+    void requestKeyframe();
+
     // 复用已打开的编码器，切换到新的输出文件：
     // 结束上一个文件（若仍打开）→ 新建封装上下文/流 → 写文件头。
     // 编码器上下文、HAL 后端、颜色转换上下文均保持复用。
@@ -107,6 +111,7 @@ protected:
     int width_ = 0;
     int height_ = 0;
     bool initialized_ = false;   // 编码器（codec/HAL/帧缓冲）已就绪
+    bool packets_only_ = false;
     bool file_open_ = false;     // 当前封装输出已打开并写入文件头
     std::atomic<bool> keyframe_requested_{false};
     int64_t file_pts_base_ = -1; // 当前文件首个包的 dts（用于时间戳归零）

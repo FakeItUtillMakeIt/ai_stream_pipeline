@@ -55,12 +55,9 @@ bool EncoderBase::init(const std::string& output_url,
                        int width, int height,
                        int bitrate,
                        const std::string& encoder_name) {
-    width_ = width;
-    height_ = height;
-    configEncoderName_ = encoder_name;
-
-    LOG_INFO_FMT("[EncoderBase] Initializing: url={}, format={}, {}x{}, {}kbps, encoder={}",
-                 output_url, format_name, width, height, bitrate, encoder_name);
+    packets_only_ = false;
+    LOG_INFO_FMT("[EncoderBase] Initializing: format={}, {}x{}, {}kbps, encoder={}",
+                 format_name, width, height, bitrate, encoder_name);
 
     if (!openCodec(width, height, bitrate, encoder_name)) {
         close();
@@ -78,8 +75,22 @@ bool EncoderBase::init(const std::string& output_url,
     return true;
 }
 
+bool EncoderBase::initPackets(int width, int height, int bitrate, const std::string& encoder_name) {
+    if (!encoded_packet_callback_ || initialized_) return false;
+    packets_only_ = true;
+    if (!openCodec(width, height, bitrate, encoder_name)) {
+        close();
+        return false;
+    }
+    requestKeyframe();
+    return true;
+}
+
 bool EncoderBase::openCodec(int width, int height, int bitrate,
                             const std::string& encoder_name) {
+    width_ = width;
+    height_ = height;
+    configEncoderName_ = encoder_name;
     closed_ = false;
     flushed_ = false;
     legacy_codec_opened_ = false;
@@ -135,7 +146,7 @@ bool EncoderBase::openCodec(int width, int height, int bitrate,
 
 bool EncoderBase::startFile(const std::string& output_url,
                             const std::string& format_name) {
-    if (!initialized_ || !codec_ctx_) {
+    if (!initialized_ || !codec_ctx_ || packets_only_) {
         LOG_ERROR("[EncoderBase] Codec not initialized");
         return false;
     }
@@ -164,11 +175,13 @@ bool EncoderBase::startFile(const std::string& output_url,
     flushed_ = false;
     file_pts_base_ = -1;
     // 复用编码器时，每个文件首帧强制关键帧，保证片段可独立解码
-    keyframe_requested_ = true;
-    if (hal_encoder_) {
-        hal_encoder_->requestKeyframe();
-    }
+    requestKeyframe();
     return true;
+}
+
+void EncoderBase::requestKeyframe() {
+    keyframe_requested_ = true;
+    if (hal_encoder_) hal_encoder_->requestKeyframe();
 }
 
 void EncoderBase::finishFile() {
@@ -480,7 +493,7 @@ bool EncoderBase::encodeFrame(const uint8_t* data, int width, int height,
         LOG_ERROR("[EncoderBase] Invalid input size");
         return false;
     }
-    if (!initialized_) {
+    if (!initialized_ || (!file_open_ && !packets_only_)) {
         LOG_ERROR("[EncoderBase] Not initialized");
         return false;
     }
@@ -648,6 +661,10 @@ bool EncoderBase::encodeLegacy(const uint8_t* data, int width, int height,
                        pkt->pts, pkt->dts,
                        (pkt->flags & AV_PKT_FLAG_KEY) != 0,
                        codec_ctx_->time_base.num, codec_ctx_->time_base.den);
+        if (packets_only_) {
+            av_packet_unref(pkt);
+            continue;
+        }
         // 复用编码器时输入 PTS 持续递增；封装层按文件归零，避免片段 start_time 很大
         if (file_pts_base_ < 0) {
             file_pts_base_ = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
@@ -673,6 +690,9 @@ bool EncoderBase::encodeLegacy(const uint8_t* data, int width, int height,
 
 bool EncoderBase::muxPackets(const std::vector<hal::EncodedPacket>& packets, int64_t /*pts*/) {
     for (const auto& p : packets) {
+        emitEncodedTap(p.data, p.size, p.pts, p.dts, p.keyframe,
+                       codec_ctx_->time_base.num, codec_ctx_->time_base.den);
+        if (packets_only_) continue;
         AVPacket* pkt = av_packet_alloc();
         if (!pkt) return false;
         if (av_new_packet(pkt, static_cast<int>(p.size)) < 0) {
@@ -683,8 +703,6 @@ bool EncoderBase::muxPackets(const std::vector<hal::EncodedPacket>& packets, int
         pkt->pts = p.pts;
         pkt->dts = p.dts;
         if (p.keyframe) pkt->flags |= AV_PKT_FLAG_KEY;
-        emitEncodedTap(p.data, p.size, p.pts, p.dts, p.keyframe,
-                       codec_ctx_->time_base.num, codec_ctx_->time_base.den);
         // 文件内时间戳归零（编码器本身仍使用全局递增 PTS）
         if (file_pts_base_ < 0) {
             file_pts_base_ = (p.dts != AV_NOPTS_VALUE) ? p.dts : p.pts;
@@ -707,7 +725,7 @@ bool EncoderBase::muxPackets(const std::vector<hal::EncodedPacket>& packets, int
 }
 
 void EncoderBase::flush() {
-    if (!initialized_ || !fmt_ctx_ || flushed_.exchange(true)) return;
+    if (!initialized_ || (!fmt_ctx_ && !packets_only_) || flushed_.exchange(true)) return;
 
     LOG_INFO("[EncoderBase] Flushing encoder...");
 
@@ -726,6 +744,10 @@ void EncoderBase::flush() {
                                pkt->pts, pkt->dts,
                                (pkt->flags & AV_PKT_FLAG_KEY) != 0,
                                codec_ctx_->time_base.num, codec_ctx_->time_base.den);
+                if (packets_only_) {
+                    av_packet_unref(pkt);
+                    continue;
+                }
                 if (file_pts_base_ < 0) {
                     file_pts_base_ = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
                 }

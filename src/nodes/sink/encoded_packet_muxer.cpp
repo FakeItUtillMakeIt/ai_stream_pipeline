@@ -8,6 +8,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/pixfmt.h>
+#include <libavutil/time.h>
 }
 
 namespace ai_stream {
@@ -69,7 +70,23 @@ bool EncodedPacketMuxer::open(const std::string& url, const std::string& format,
         first.time_base_den > 0 ? first.time_base_den : 25};
 
     if (!(fmt_ctx_->oformat->flags & AVFMT_NOFILE)) {
-        ret = avio_open(&fmt_ctx_->pb, url.c_str(), AVIO_FLAG_WRITE);
+        AVDictionary* io_opts = nullptr;
+        if (running_) {
+            // RTMP 编码器按每帧一个时间基单位递增，保留 FLV 元数据中的帧率。
+            stream_->avg_frame_rate = av_inv_q(stream_->time_base);
+            deadline_us_ = av_gettime_relative() + timeout_us_;
+            fmt_ctx_->interrupt_callback = {
+                [](void* opaque) -> int {
+                    auto* self = static_cast<EncodedPacketMuxer*>(opaque);
+                    return !self->running_->load() || av_gettime_relative() >= self->deadline_us_;
+                }, this
+            };
+            av_dict_set_int(&io_opts, "rw_timeout", timeout_us_, 0);
+            fmt_ctx_->flags |= AVFMT_FLAG_FLUSH_PACKETS;
+        }
+        ret = avio_open2(&fmt_ctx_->pb, url.c_str(), AVIO_FLAG_WRITE,
+                         &fmt_ctx_->interrupt_callback, &io_opts);
+        av_dict_free(&io_opts);
         if (ret < 0) {
             char errbuf[256] = {0};
             av_strerror(ret, errbuf, sizeof(errbuf));
@@ -87,7 +104,8 @@ bool EncodedPacketMuxer::open(const std::string& url, const std::string& format,
     }
 
     AVDictionary* opts = nullptr;
-    av_dict_set(&opts, "movflags", "faststart", 0);
+    if (format == "mp4") av_dict_set(&opts, "movflags", "faststart", 0);
+    if (running_ && format == "flv") av_dict_set(&opts, "flvflags", "no_duration_filesize", 0);
     ret = avformat_write_header(fmt_ctx_, &opts);
     av_dict_free(&opts);
     if (ret < 0) {
@@ -96,13 +114,13 @@ bool EncodedPacketMuxer::open(const std::string& url, const std::string& format,
         LOG_ERROR_FMT("[EncodedPacketMuxer] Failed to write header: {}", errbuf);
         close();
         std::error_code ec;
-        std::filesystem::remove(url, ec);
+        if (!running_) std::filesystem::remove(url, ec);
         return false;
     }
 
     header_written_ = true;
     LOG_INFO_FMT("[EncodedPacketMuxer] Opened {} ({}x{}, base {}/{})",
-                 url, first.width, first.height,
+                 format, first.width, first.height,
                  first.time_base_num, first.time_base_den);
     return true;
 }
@@ -135,7 +153,9 @@ bool EncodedPacketMuxer::write(const core::EncodedFramePacket& packet) {
         packet.time_base_den > 0 ? packet.time_base_den : 25};
     av_packet_rescale_ts(pkt, src_tb, stream_->time_base);
 
+    if (running_) deadline_us_ = av_gettime_relative() + timeout_us_;
     int ret = av_interleaved_write_frame(fmt_ctx_, pkt);
+    if (ret >= 0 && fmt_ctx_->pb && fmt_ctx_->pb->error < 0) ret = fmt_ctx_->pb->error;
     av_packet_unref(packet_);
     if (ret < 0) {
         char errbuf[256] = {0};
