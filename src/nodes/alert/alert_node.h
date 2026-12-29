@@ -33,13 +33,12 @@ public:
     nlohmann::json getStatistics() const;
 
 private:
-    std::vector<rules::AlertResult> process_all_alerts_parallel(std::shared_ptr<core::InferenceResultPacket> packet);
-    std::vector<rules::AlertResult> process_all_alerts_sequence(std::shared_ptr<core::InferenceResultPacket> packet);
-    rules::AlertResult process_single_alert(rules::AlertRulePtr rule,
+    std::vector<rules::AlertResult> processRules(std::shared_ptr<core::InferenceResultPacket> packet);
+    rules::AlertResult process_single_alert(const rules::AlertRulePtr& rule,
                                     std::shared_ptr<core::InferenceResultPacket> packet);
     
     // 常驻规则执行线程池（替代每帧每规则 std::async，避免线程爆炸）
-    void startPool();
+    void startPool(size_t rule_count);
     void stopPool();
 
 private:

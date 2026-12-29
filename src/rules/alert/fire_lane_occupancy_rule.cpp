@@ -118,7 +118,7 @@ namespace ai_stream
             const cv::Mat &frame = *packet->source_frame->mat;
 
             FeatureVector cur_feature = FeatureExtractor::extract(frame, zone_points);
-            LOG_INFO_FMT("cur_feature.valid={}", cur_feature.valid);
+            LOG_DEBUG_FMT("cur_feature.valid={}", cur_feature.valid);
             if (!cur_feature.valid)
             {
                 return RuleStatus::RULE_STATUS_OK;
@@ -130,7 +130,7 @@ namespace ai_stream
                 if (it != reference_features_.end())
                 {
                     float similarity = FeatureExtractor::computeSimilarity(it->second, cur_feature);
-                    LOG_INFO_FMT("FireLaneOccupancyRule::rule_logic() zone={} similarity={}", zone_no, similarity);
+                    LOG_DEBUG_FMT("FireLaneOccupancyRule::rule_logic() zone={} similarity={}", zone_no, similarity);
                     if (similarity < similarity_threshold_)
                     {
                         occupy_counts_[zone_no]++;

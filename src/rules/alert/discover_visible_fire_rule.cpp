@@ -48,7 +48,7 @@ namespace ai_stream
             const std::shared_ptr<core::InferenceResultPacket> packet,
             uint8_t zone_no, ZonePoints zone_points)
         {
-            LOG_INFO_FMT("DiscoverVisibleFireRule::rule_logic()");
+            LOG_DEBUG_FMT("DiscoverVisibleFireRule::rule_logic()");
             int fire_count = 0;
             std::vector<int> fire_track_ids;
             for (const auto &box : packet->detections)

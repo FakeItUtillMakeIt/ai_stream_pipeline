@@ -65,7 +65,7 @@ namespace ai_stream
             const std::shared_ptr<core::InferenceResultPacket> packet,
             uint8_t zone_no, ZonePoints zone_points)
         {
-            LOG_INFO_FMT("AbsenceRule::rule_logic()");
+            LOG_DEBUG_FMT("AbsenceRule::rule_logic()");
             std::vector<core::InferenceResultPacket::BBox> person_boxes;
             for (const auto &detection : packet->detections)
             {

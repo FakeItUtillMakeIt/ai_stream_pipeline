@@ -49,7 +49,7 @@ namespace ai_stream
             const std::shared_ptr<core::InferenceResultPacket> packet,
             uint8_t zone_no, ZonePoints zone_points)
         {
-            LOG_INFO_FMT("DiscoverSmokeRule::rule_logic()");
+            LOG_DEBUG_FMT("DiscoverSmokeRule::rule_logic()");
             int smoke_count = 0;
             std::vector<int> smoke_track_ids;
             for (const auto &box : packet->detections)
