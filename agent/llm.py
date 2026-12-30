@@ -87,6 +87,7 @@ class LLMClient:
         self._transport = transport
         #: Token usage of the most recent successful ``chat`` call.
         self.last_usage: dict[str, Any] = {}
+        self.last_probe_error: str | None = None
 
     async def chat(
         self, messages: list[dict], tools: list[dict]
@@ -131,6 +132,7 @@ class LLMClient:
         is not usable for tool calling and returns ``False``.
         """
 
+        self.last_probe_error = None
         if not self.config.llm_configured:
             return False
         body: dict[str, Any] = {
@@ -149,6 +151,15 @@ class LLMClient:
         try:
             payload = await self._post(body)
             self._parse_turn(payload)
+        except LLMError as exc:
+            # Only a diagnostic category may reach the public health endpoint.
+            if exc.status in (400, 401, 402, 403, 404, 422, 429):
+                self.last_probe_error = f"http_{exc.status}"
+            elif exc.status and 500 <= exc.status < 600:
+                self.last_probe_error = "gateway_error"
+            elif exc.code in ("timeout", "llm_unreachable", "bad_json", "bad_response"):
+                self.last_probe_error = exc.code
+            return False
         except Exception:
             return False
         return True

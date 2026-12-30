@@ -854,7 +854,7 @@ Agent 是与主服务同容器的 Python FastAPI 服务，生产只监听 `127.0
 
 ### GET /agent/health
 
-无需登录。用于前端决定是否显示悬浮球：
+无需登录。前端根据健康结果切换对话和离线诊断。正常响应如下。
 
 ```json
 {"ok":true,"version":"0.1.0","enabled":true,"backend":"ok",
@@ -864,7 +864,8 @@ Agent 是与主服务同容器的 Python FastAPI 服务，生产只监听 `127.0
 - `backend`：`ok|unreachable`（对 C++ `/health` 的探测）；
 - `llm`：`configured|unconfigured`；
 - `tool_calling`：配置了 LLM 时为工具调用探测结果 `true/false`，未配置时为 `null`；
-- 不返回 API key、token 或配置对象。
+- `tool_error` 仅在工具探测失败时返回。可能值为 `http_400`、`http_401`、`http_402`、`http_403`、`http_404`、`http_422`、`http_429`、`gateway_error`、`timeout`、`llm_unreachable`、`bad_json`、`bad_response` 或 `probe_failed`。失败后健康检查最多每 30 秒重新探测一次，成功结果在进程内缓存。
+- 接口不返回模型网关错误正文、API key、token 或配置对象。
 
 ### POST /agent/chat
 

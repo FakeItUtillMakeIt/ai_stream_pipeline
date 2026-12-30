@@ -5,7 +5,7 @@
 
 - 生产环境与 C++ 主服务同容器运行，只监听 `127.0.0.1:8090`；浏览器统一访问
   C++ 的 `8080`，由 C++ 反向代理 `/agent/*`（见 `docs/api_reference.md`）。
-- Agent 故障不会影响主服务；前端健康检查失败时只隐藏助手入口。
+- Agent 故障不会影响主服务；前端健康检查失败时显示灰色助手球。登录后点击查看诊断和重试，恢复前暂停聊天和操作确认。
 - 所有数据查询都通过 C++ HTTP API 完成，并**透传当前用户的 `Authorization`**；
   Agent 不持有服务账号或超级 token。
 
@@ -254,7 +254,7 @@ SKIP_BUILD=1 docker/agent-smoke.sh
 | `/agent/health`、`/agent/chat`、`/agent/confirm` 返回 404 `agent_not_configured` | 未设置 `AI_STREAM_AGENT_URL`（镜像未配置代理目标）；其他 `/agent/*` 一律 404 `not_found` |
 | `/agent/*` 返回 503 `agent_unavailable` | Agent 进程未启动/端口未监听；查看 `logs/agent.log` |
 | health `llm=unconfigured` | 三项 `AGENT_LLM_*` 未配齐 |
-| health `tool_calling=false` | 模型/网关不支持 tool calling，或探测超时；换支持工具的模型。health 会限频重试，恢复后无需重启 |
+| health `tool_calling=false` | 查看 [tool_error](../docs/api_reference.md#get-agenthealth)，检查网关、密钥、模型和工具支持。失败后 30 秒内复用探测结果 |
 | chat 401 `unauthorized` | 缺少/无效 Bearer token，或角色不是 dev/impl；无鉴权部署的空 Bearer 由 C++ 视为 dev |
 | chat 429 | 会话每分钟超过 20 次或全局并发已满；稍后重试 |
 | chat 503 `model_error` | LLM 未配置/网关不可用；检查 health 与网关日志 |

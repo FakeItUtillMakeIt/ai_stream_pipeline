@@ -280,3 +280,26 @@ async def test_pooled_requests_keep_credentials_and_timeouts_separate() -> None:
         await backend.get_json("/two", "second")
         await backend.get_json("/health", "")
     assert seen == [("Bearer first", None, 1), ("Bearer second", None, 5), (None, None, 5)]
+
+
+@pytest.mark.parametrize("host, trust_env", [
+    ("127.0.0.1", False), ("localhost", False), ("[::1]", False), ("backend.test", True),
+])
+async def test_local_backend_bypasses_proxy_in_both_client_modes(
+    host: str, trust_env: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = []
+    original = httpx.AsyncClient
+
+    def make_client(**kwargs):
+        client = original(**kwargs)
+        seen.append(client.trust_env)
+        return client
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_client)
+    backend = client_with(lambda request: httpx.Response(200, json={"ok": True}),
+                          base_url=f"http://{host}:8080")
+    await backend.get_json("/health", "")
+    async with backend.pooled():
+        await backend.get_json("/health", "")
+    assert seen == [trust_env, trust_env]

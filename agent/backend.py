@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager, nullcontext
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -102,10 +102,16 @@ class BackendClient:
         self._transport = transport
         self._pool: httpx.AsyncClient | None = None
 
+    def _client(self) -> httpx.AsyncClient:
+        # The proxy may interpret loopback as its own host. Keep local bearer
+        # requests on this machine, even if the shell omitted NO_PROXY.
+        local = urlsplit(self.base_url).hostname in {"localhost", "127.0.0.1", "::1"}
+        return httpx.AsyncClient(transport=self._transport, trust_env=not local)
+
     @asynccontextmanager
     async def pooled(self):
         """Bind the pool to the ASGI lifespan and its event loop."""
-        async with httpx.AsyncClient(transport=self._transport) as client:
+        async with self._client() as client:
             self._pool = client
             try:
                 yield
@@ -158,7 +164,7 @@ class BackendClient:
             headers["Authorization"] = f"Bearer {token}"
 
         try:
-            scope = nullcontext(self._pool) if self._pool else httpx.AsyncClient(transport=self._transport)
+            scope = nullcontext(self._pool) if self._pool else self._client()
             async with scope as client:
                 request = client.build_request(
                     method, url, params=query, json=json_body, headers=headers, timeout=timeout,
