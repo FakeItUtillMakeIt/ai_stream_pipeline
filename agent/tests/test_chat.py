@@ -15,7 +15,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from agent import auth
+from agent import __version__, auth
 from agent.auth import hash_token
 from agent.backend import BackendError
 from agent.chat import (
@@ -25,7 +25,7 @@ from agent.chat import (
     SessionRateLimiter,
 )
 from agent.config import AgentConfig
-from agent.llm import AssistantTurn, ToolCall
+from agent.llm import AssistantTurn, LLMClient, ToolCall
 from agent.main import create_app
 from agent.sessions import SessionStore
 from agent.tools import READ_TOOLS, build_read_registry
@@ -359,6 +359,35 @@ def test_chat_reuses_the_session_and_llm_history() -> None:
     assert messages[1]["content"] == "第一问"
     assert messages[2]["content"] == "第一次回答"
     assert messages[3]["content"] == "第二问"
+
+
+def test_opencode_go_routes_probe_and_conversations_separately() -> None:
+    requests: list[httpx.Request] = []
+    config = make_config(llm_base_url="https://opencode.ai/inference/go/openai/v1/")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    app, _, _ = make_app(
+        config=config,
+        llm=lambda: LLMClient(config, transport=httpx.MockTransport(respond)),
+    )
+    with TestClient(app) as client:
+        assert client.get("/agent/health").json()["tool_calling"] is True
+        first = chat(client).json()["session_id"]
+        other = chat(client).json()["session_id"]
+        assert chat(client, session_id=first).json()["reply"] == "ok"
+
+    probe, one, two, followup = [
+        request.headers["x-opencode-session"] for request in requests
+    ]
+    assert one == followup
+    assert len({probe, one, two}) == 3
+    for request in requests:
+        assert request.headers["user-agent"] == f"sevnce-ai-pipe-agent/{__version__}"
+        routing_id = request.headers["x-opencode-session"]
+        assert routing_id and routing_id not in (first, other, TOKEN_DEV, LLM_SECRET)
 
 
 def test_create_app_injects_fake_dependencies_and_keeps_config_overrides() -> None:

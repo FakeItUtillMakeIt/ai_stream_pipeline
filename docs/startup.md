@@ -106,6 +106,8 @@ export AGENT_LLM_API_KEY
 .venv-agent/bin/python -m uvicorn agent.main:app --host 127.0.0.1 --port 8090
 ```
 
+使用 [OpenCode Go](https://opencode.ai/docs/console/go/) 订阅时，将 `AGENT_LLM_BASE_URL` 设为 `https://opencode.ai/inference/go/openai/v1`，`AGENT_LLM_MODEL` 填写订阅支持的模型 ID。Agent 会自动添加客户端标识和 `x-opencode-session`。健康探测使用独立标识，同一对话的多轮请求共用一个标识。切换网关或更新 Agent 代码后，重启上面的 Uvicorn 进程，再点击助手面板的 **重新检测**。
+
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `AGENT_BACKEND_URL` | `http://127.0.0.1:8080` | Agent 调用 C++ API 的地址 |
