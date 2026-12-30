@@ -441,7 +441,7 @@ function Editor() {
     const r = await api.del(settings, gone).catch(() => null);
     if (!r) { appendLog('删除失败，请检查服务连接', 'error'); return; }
     const serverGone = r.ok || r.status === 404;   // 404=服务器本就没有，允许清理本地
-    appendLog(`Delete ${gone} → ${r.status} ${JSON.stringify(r.json)}${r.status === 404 ? '（服务器无此管道，仅清理本地）' : ''}`, serverGone ? 'info' : 'error');
+    appendLog(`删除管道 ${gone} → ${r.status} ${JSON.stringify(r.json)}${r.status === 404 ? '（服务器无此管道，仅清理本地）' : ''}`, serverGone ? 'info' : 'error');
     if (serverGone) {
       setStatus('waiting');
       versions.delete(gone);
@@ -604,10 +604,10 @@ function Editor() {
         <div className="sep" />
         <div className="group">
           <span className="glabel">调试</span>
-          <button className="btn primary" onClick={doBuild}><span className="ic">🛠</span>Build</button>
-          <button className="btn ok" onClick={doStart}><span className="ic">▶</span>Start</button>
-          <button className="btn warn" onClick={doStop}><span className="ic">⏸</span>Stop</button>
-          <button className="btn danger" onClick={doDelete}><span className="ic">🗑</span>Delete</button>
+          <button className="btn primary" onClick={doBuild}><span className="ic" aria-hidden="true">🛠</span>构建</button>
+          <button className="btn ok" onClick={doStart}><span className="ic" aria-hidden="true">▶</span>启动</button>
+          <button className="btn warn" onClick={doStop}><span className="ic" aria-hidden="true">⏸</span>停止</button>
+          <button className="btn danger" onClick={doDelete}><span className="ic" aria-hidden="true">🗑</span>删除</button>
         </div>
 
         <div className="spacer" />

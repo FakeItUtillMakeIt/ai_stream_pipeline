@@ -253,14 +253,16 @@ try {
   storageOk = false;
   await page.locator('.gnav-health').getByText('告警存储异常').waitFor({timeout: 10000});
   storageOk = true;
-  recovery = { status: 'degraded', failed: 1 };
+  recovery = { status: 'degraded', failed: 15 };
   pipes[0].play_url = '/test.mp4';
   await button('监控大屏').click();
   await see('.wall-cell.recovery');
   await page.locator('.wall-batch-row').getByText('平均批量 6.50 / 8').waitFor({state:'attached'});
   assert.match(await page.locator('.wall-batch-row').textContent(), /等待均值 1.2 ms · P95 3.4 ms · 凑批上限 25 ms/);
   assert.equal(await page.locator('.wall-stat.main b').innerText(), '3');
-  await page.locator('.wall-status').getByText('1 路恢复异常').waitFor();
+  await page.locator('.wall-status').getByText('启动恢复失败 15 项').waitFor();
+  assert.match(await page.locator('.wall-status').getAttribute('title'), /已停止.*实时连接.*Recover/);
+  await snap('startup-recovery');
   recovery = { status: 'ready', failed: 0 };
   storageOk = false;
   await page.locator('.wall-status').getByText('告警存储异常').waitFor({timeout: 12000});
@@ -291,6 +293,9 @@ try {
   await button('还原').click();
   await button('纯视频').click();
   assert(!await page.locator('.wall-left').isVisible());
+  await page.mouse.move(450, 350);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  assert.equal(await page.locator('.pointer-halo.visible').count(), 0);
   await button('显示面板').click();
   await button('4').click();
   await page.locator('.wall-alarm').first().click();
@@ -336,6 +341,29 @@ try {
   await waitForCount('metrics', 1);
   await waitForCount('pipeline/list', 1);
   await button('流程编辑器').click();
+  for (const name of ['构建', '启动', '停止', '删除']) {
+    await page.locator('.topbar').getByRole('button', { name, exact: true }).waitFor();
+  }
+  const halo = page.locator('.pointer-halo');
+  const canvas = await page.locator('.canvas').boundingBox();
+  const x = Math.floor(canvas.x + canvas.width / 2);
+  const y = Math.floor(canvas.y + canvas.height / 2);
+  await page.mouse.move(x, y);
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('.pointer-halo')).opacity === '1');
+  const ring = await halo.boundingBox();
+  assert(Math.abs(ring.x + ring.width / 2 - x) < 1 && Math.abs(ring.y + ring.height / 2 - y) < 1);
+  assert(await page.evaluate(([x, y]) => !!document.elementFromPoint(x, y)?.closest('.canvas'), [x, y]));
+  await snap('editor-pointer');
+  await page.mouse.down();
+  await page.mouse.move(x + 12, y + 10);
+  assert.equal(await page.locator('.pointer-halo.visible').count(), 0);
+  await page.mouse.up();
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.mouse.move(x, y);
+  assert(!await halo.isVisible());
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.locator('.topbar input.pid').hover();
+  assert.equal(await page.locator('.pointer-halo.visible').count(), 0);
   await page.getByTitle('同步服务器（拉运行态并导入外部新建管道）').click();
   await page.locator('select.pid option[value="cam08"]').waitFor({ state: 'attached' });
   await page.locator('select.pid').selectOption('cam01');

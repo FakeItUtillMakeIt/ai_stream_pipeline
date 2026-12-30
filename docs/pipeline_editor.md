@@ -1,7 +1,6 @@
 # 流水线可视化编辑器（Pipeline Editor）
 
-浏览器里以 **DAG 拖拽连线** 的方式生成流水线配置，并可一键 **Build / Start / Stop / Delete**
-调用 `http_server` 的 API。技术栈：Vite + React + TypeScript + React Flow。
+在浏览器中拖拽节点并连线生成流水线配置。调试栏的 **构建、启动、停止、删除** 操作调用 `http_server` 的 API。编辑器使用 Vite、React、TypeScript 和 React Flow。
 
 代码位置：`web/pipeline-editor/`
 
@@ -17,12 +16,14 @@
 
 ## 2. 界面与操作
 
+移动鼠标时，指针周围会显示淡青色光环。拖拽、在输入框内移动、切换到纯视频模式或开启系统的“减少动态效果”时，光环会隐藏。
+
 ```
 ┌──────────┬───────────────────────────┬──────────────┐
 │ 节点库    │        DAG 画布            │  属性面板     │
 │(按类别分组)│ 拖拽/连线/缩放/小地图       │ 选中节点配参  │
 ├──────────┴───────────────────────────┴──────────────┤
-│ 顶栏: id · API base · Token · 导入/导出/校验/保存 · Build/Start/Stop/Delete/List │
+│ 顶栏: id · API base · Token · 导入/导出/校验/保存 · 构建/启动/停止/删除/同步服务器 │
 └──────────────────────────────────────────────────────┘
 ```
 
@@ -42,15 +43,15 @@
 
 | 编辑器按钮 | 接口 | 说明 |
 |---|---|---|
-| Build | `POST /api/v1/pipeline/build` | 提交整个 `{id, graph}`；异步模式返回 202 |
-| Start | `POST /api/v1/pipeline/start` `{id}` | |
-| Stop | `POST /api/v1/pipeline/stop` `{id}` | |
-| Delete | `DELETE /api/v1/pipeline/delete` `{id}` | |
-| List | `GET /api/v1/pipeline/list` | |
-| 状态轮询 | `POST /api/v1/pipeline/status` `{id}` | Build/Start 后自动轮询 loading/running |
+| 构建 | `POST /api/v1/pipeline/build` | 提交整个 `{id, graph}`；异步模式返回 202 |
+| 启动 | `POST /api/v1/pipeline/start` `{id}` | |
+| 停止 | `POST /api/v1/pipeline/stop` `{id}` | |
+| 删除 | `DELETE /api/v1/pipeline/delete` `{id}` | |
+| 同步服务器 | `GET /api/v1/pipeline/list` | |
+| 状态轮询 | `POST /api/v1/pipeline/status` `{id}` | 构建或启动后自动轮询 loading/running |
 | 保存到服务器 | `POST /api/v1/pipeline/save-config` | |
 
-- **异步模式**：Build/Start 后编辑器会轮询 `status` 直到 `running/stopped/load_failed`，
+- **异步模式**：构建或启动后编辑器会轮询 `status` 直到 `running/stopped/load_failed`，
   结果打在右下角日志区。
 - **鉴权**：若服务端设了 `AI_STREAM_API_TOKEN`，在顶栏 Token 填入（会存 localStorage），
   请求自动带 `Authorization: Bearer`。
@@ -117,9 +118,11 @@
 | 运行日志 | 按级别筛选、自动刷新、下载当前日志。实施角色仅可查本管道 | `#/impl?id=cam01&tab=logs` |
 | 关联告警 | 当前管道的告警记录，可跳到告警中心 | `#/impl?id=cam01&tab=alerts` |
 
-浏览器播放 HLS 需要媒体服务。将 `rtmp_sink` 输出推到 MediaMTX，在节点的 `play_url` 填入对应的 HLS 播放地址，再 Build 和 Start。未配置播放地址时仍可查看状态、指标和告警。
+浏览器播放 HLS 需要媒体服务。将 `rtmp_sink` 输出推到 MediaMTX，在节点的 `play_url` 填入对应的 HLS 播放地址，再构建并启动。未配置播放地址时仍可查看状态、指标和告警。
 
 ### 监控大屏
+
+左上角的“启动恢复失败 N 项”统计服务启动时未能恢复的历史管道，包括此前已停止的管道。悬停可查看说明。排查时，在服务启动日志中搜索 `[Recover]`，按管道 ID 核对配置文件。查看实时连接情况请打开设备列表。
 
 在 `#/wall` 选择 1、4、8、9 或 16 路布局。有多页时可按 5、10、30 或 60 秒轮巡。单击选择画面，双击放大或还原，拖动交换位置。排序只在当前大屏会话内生效。可切换纯视频或全屏。点击告警定位到对应设备，点 **告警详情** 查看记录。
 

@@ -7,7 +7,7 @@ import { gpuMemoryText, processCpuText, useRuntimeStats } from '../hooks/useRunt
 import type { NavView } from '../api/navigation';
 
 interface HealthState {
-  recovery?: string;
+  recovery?: ReturnType<typeof recoveryNotice>;
   storageFailed?: boolean;
   api: boolean;
   hls: boolean;
@@ -62,7 +62,7 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
       <ResourceTrends settings={settings} summary={resources} />
       <div className="gnav-health">
         {pill('API', health.api, '后端 /health')}
-        {health.recovery && pill(health.recovery, false, '请检查启动日志和管道配置')}
+        {health.recovery && pill(health.recovery.label, false, health.recovery.detail)}
         {health.storageFailed && pill('告警存储异常', false, '请检查磁盘空间、状态目录写入权限及服务日志')}
         {pill('HLS', health.hls, 'mediamtx HLS 127.0.0.1:8888')}
         {pill('RTMP', health.rtmp, 'mediamtx RTMP 127.0.0.1:1935')}

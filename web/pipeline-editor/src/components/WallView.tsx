@@ -253,7 +253,11 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
     document.querySelector('.wall-center')?.scrollIntoView({ block: 'nearest' });
   };
 
-  const recovery = health.alert_storage?.ok === false ? '告警存储异常' : recoveryNotice(health);
+  const notice = health.status !== 'healthy'
+    ? { label: '系统异常', detail: '请检查后端 /health 接口。' }
+    : health.alert_storage?.ok === false
+      ? { label: '告警存储异常', detail: '请检查磁盘空间、状态目录写入权限及服务日志。' }
+      : recoveryNotice(health);
   const enterFullscreen = () => {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
   };
@@ -262,8 +266,8 @@ export default function WallView({ settings, onBack, onSelectionChange }: Props)
     <div className={'wall' + (pure ? ' pure' : '')}>
       <header className="wall-top">
         <button className="wall-back" onClick={onBack}>← 实施台</button>
-        <div className={'wall-status ' + (health.status === 'healthy' && !recovery ? 'ok' : 'bad')}>
-          <i />{health.status === 'healthy' ? recovery || '系统运行中' : '系统异常'}
+        <div className={'wall-status ' + (notice ? 'bad' : 'ok')} title={notice?.detail}>
+          <i />{notice?.label ?? '系统运行中'}
         </div>
         <div className="wall-title">
           <span className="wall-title-line" />
