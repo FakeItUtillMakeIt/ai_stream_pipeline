@@ -2,6 +2,7 @@
 #pragma once
 
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -29,9 +30,10 @@ class RequestLog {
 public:
     explicit RequestLog(std::string state_dir);
 
+    std::string draftRevision(const std::string& id) const;
     std::string saveDraft(const std::string& id, const nlohmann::json& body);
     bool record(const std::string& action, const std::string& id,
-                const nlohmann::json* build_body = nullptr);
+                const nlohmann::json* build_body = nullptr, bool clear_draft = true);
     nlohmann::json configFor(const std::string& id, bool prefer_draft = false) const;
 
     struct LastRecord {
@@ -59,7 +61,7 @@ private:
     std::unordered_map<std::string, std::string> deployed_;
     std::string state_dir_;
     std::string log_path_;
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
 };
 
 }  // namespace http

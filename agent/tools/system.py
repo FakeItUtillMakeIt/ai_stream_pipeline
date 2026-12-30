@@ -81,6 +81,27 @@ def _system_summary(metrics: Any) -> dict[str, Any]:
     return summary
 
 
+def _resource_trends(metrics: Any) -> dict:
+    resources = metrics.get("resources") if isinstance(metrics, dict) else None
+    if not isinstance(resources, dict):
+        return {}
+    rows = []
+    warnings = resources.get("warnings")
+    for key, label in (("cpu", "CPU"), ("gpu", "GPU"), ("ram", "内存"),
+                       ("vram", "显存"), ("disk", "根分区")):
+        metric = resources.get(key)
+        if not isinstance(metric, dict):
+            continue
+        row = {"resource": label, "warning": isinstance(warnings, list) and key in warnings}
+        for name in ("current", "avg", "peak", "limit", "samples"):
+            value = metric.get(name)
+            if type(value) in (float, int) and 0 <= value <= 100:
+                row[name] = value
+        if row.get("samples"):
+            rows.append(row)
+    return {"resources_5min": rows} if rows else {}
+
+
 def _encoder_summary(metrics: Any) -> dict[str, Any]:
     if not isinstance(metrics, dict):
         return {}
@@ -204,6 +225,7 @@ async def _get_situation(args: dict, ctx: ToolContext) -> ToolResult:
         **overview,
         "health": _health_summary(health),
         "system": _system_summary(metrics),
+        **_resource_trends(metrics),
         "alerts_today": alerts_today,
         "alerts_by_status": alerts_by_status,
         "alerts_truncated": truncated,
@@ -235,6 +257,7 @@ async def _get_system_health(args: dict, ctx: ToolContext) -> ToolResult:
         "hls": health.get("hls"),
         "rtmp": health.get("rtmp"),
         "system": _system_summary(metrics),
+        **_resource_trends(metrics),
         "encoder": _encoder_summary(metrics),
         "warnings": warnings,
     }
@@ -263,7 +286,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="get_system_health",
         description=(
-            "查看后端服务健康状态和系统指标（CPU/GPU/内存/磁盘/编码器）。"
+            "查看后端健康、编码器、近 5 分钟资源均值、峰值、阈值和持续预警。"
         ),
         parameters={
             "type": "object",

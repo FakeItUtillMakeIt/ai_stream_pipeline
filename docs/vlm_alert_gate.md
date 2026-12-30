@@ -117,7 +117,7 @@ gate 与告警类型解耦——决策/去重/审计/附图逻辑通用，**只�
 
 ## 4. report 上报：payload 与 base64 图
 
-`report` 对**每个收到的事件** POST 一次 webhook。payload：
+每个事件生成一个独立的 webhook 请求体。重试和补发复用原始请求体。
 
 ```jsonc
 {
@@ -145,7 +145,15 @@ gate 与告警类型解耦——决策/去重/审计/附图逻辑通用，**只�
   `image_field`（默认 `snapshot_base64`）。
 - `image_max_side>0` 先下采样重编码（JPEG q=85）控体积；`0` 则原样读文件字节编码（不重编码）。
 - **缺图/读失败降级为"无图上报"**，绝不因图片问题丢掉告警本身。
-- 重试 `retries` 次仍失败只告警日志（不阻塞 worker），失败也计入 `[Report] pushed ... FAILED`。
+
+### 投递与补发
+
+`report` 先尝试写入本地告警历史，再把请求体原子写入 `<AI_STREAM_STATE_DIR>/report_outbox/<目标标识>/`。独立线程发送 HTTP 请求，慢请求不会阻塞下一条告警的本地处理。关闭上报后仍记录本地告警。
+
+- 每个目标最多暂存 **256 个请求或 64 MiB**，先达到任一上限时拒绝新投递并记录丢弃指标和日志。可用 `image_max_side` 限制图片大小。请求体可能包含截图和事件信息，需保护状态目录。URL、认证密钥和自定义请求头不会作为投递配置写入队列文件。
+- 网络错误、HTTP 408、429 和 5xx 先按 1、2、4、8、16 秒间隔快速重试，间隔上限 16 秒。启用延迟补发后，快速重试耗尽时从 30 秒开始指数退避，最长间隔 15 分钟。其他非 2xx 响应结束本次投递并记录日志。成功响应会删除队列文件。
+- 待发请求自创建起 **24 小时**内有效。节点启动时恢复同一目标的待发请求并清理已过期请求。管道 ID、节点名、来源、URL、请求头或密钥变化会隔离旧目录，停用的目标目录应纳入运维清理。重启后重试计数重新开始。
+- 投递可能重复或乱序。例如接收端已处理但响应超时时，服务会再次发送。接收端可按每次请求携带的 `X-AI-Stream-Delivery` 去重。同一告警的不同更新使用不同投递 ID。
 
 ---
 
@@ -186,7 +194,8 @@ gate 与告警类型解耦——决策/去重/审计/附图逻辑通用，**只�
 | `url` | 必填 | webhook 全地址 |
 | `api_key` | "" | 支持 `${ENV}`，转 `Authorization: Bearer` |
 | `headers` | [] | 额外请求头字符串数组 |
-| `timeout_ms`/`connect_timeout_ms`/`retries` | 3000/1500/1 | 上报调用 |
+| `timeout_ms`/`connect_timeout_ms`/`retries` | 3000/1500/1 | 单次总超时、连接超时（毫秒）、快速重试次数。次数为 0 时关闭快速重试和延迟补发 |
+| `replay` | true | 临时故障耗尽快速重试后继续延迟补发 |
 | `source` | `ai_stream` | payload 来源标识 |
 | `attach_image` | true | 是否附带 base64 图 |
 | `image_max_side` | 0 | >0 下采样；0 原样 |
@@ -248,8 +257,7 @@ python3 tools/mock/mock_alert_server.py --vlm-only
 - `config/` 与 `models/` 被 gitignore：管道配置是本地模板，不进 git；进 git 的是节点代码/接口/CMake 与 `tools/mock`。
 - 未跟踪的旧权重（sevncevision/videomae 等）是普通 blob，**别用全局 `*.pt/*.pth` LFS 规则**
   追溯它们（会产生"待迁移"的假改动）；`.gitattributes` 里对新权重用精确路径。
-- gate/report 在 QueuedNode 的单一 worker 线程里跑，libcurl 阻塞调用不卡主链；
-  高并发时靠 `queue` 背压 + `drop_newest`，或后续把 VLM 调用移出 worker。
+- gate 和 report 各有独立的输入队列。report 另有投递线程，节点耗时指标只计入本地处理与入队。
 - VLM 只做真假（不纠正类别/谓词）；谓词纠正、多帧时序是后续能力，当前不依赖。
 - `ground_truth` 字段默认 null，人工回填后即可统计漏报(应报未报)/误报，作为调 `τ` 和
   后续微调的评测集来源。

@@ -1,0 +1,17 @@
+[Unit]
+Description=AI Stream Pipeline HTTP server
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/ai-stream/server.env
+ExecStart=:/bin/sh -ec 'test -n "$AI_STREAM_API_TOKEN" && test -n "$AI_STREAM_WORKDIR" || exit 78; cd "$AI_STREAM_WORKDIR"; exec ./examples/http_server/ai_stream_server 127.0.0.1 8080'
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=5s
+TimeoutStopSec=45s
+UMask=0077
+
+[Install]
+WantedBy=default.target

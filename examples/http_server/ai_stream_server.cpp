@@ -15,8 +15,8 @@
 
 std::atomic<bool> g_running{true};
 
-void signalHandler(int signum) {
-    LOG_INFO_FMT("Interrupt signal ({}) received.", signum);
+// Logging can take locks interrupted by the signal. Leave it to the main loop.
+void signalHandler(int) {
     g_running = false;
 }
 
@@ -44,6 +44,7 @@ void applyLoggingConfigFile(LogManager::Config& config, const std::string& path)
         if (j.contains("level")) config.level = parseLevel(j["level"].get<std::string>());
         if (j.contains("max_file_size_mb")) config.max_file_size = j["max_file_size_mb"].get<size_t>() * 1024 * 1024;
         if (j.contains("max_files")) config.max_files = j["max_files"].get<size_t>();
+        if (j.contains("include_date_in_name")) config.include_date_in_name = j["include_date_in_name"].get<bool>();
         if (j.contains("console_output")) config.console_output = j["console_output"].get<bool>();
         if (j.contains("async_mode")) config.async_mode = j["async_mode"].get<bool>();
         if (j.contains("queue_size")) config.queue_size = j["queue_size"].get<size_t>();
@@ -137,13 +138,15 @@ int main(int argc, char* argv[]) {
     }
     
     // 主循环等待退出信号
-    while (g_running) {
+    while (g_running && server.isRunning()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     
+    const bool unexpected_exit = g_running.load();
+    if (unexpected_exit) LOG_ERROR("HTTP listener stopped unexpectedly");
     LOG_INFO("Shutting down...");
     server.stop();
     LogManager::get_instance().shutdown();
     
-    return 0;
+    return unexpected_exit ? 1 : 0;
 }

@@ -55,10 +55,20 @@ std::string RTSPSourceNode::getUrl() const {
 bool RTSPSourceNode::configure(const std::string& node_id, const nlohmann::json& params) {
     const auto timeout = params.value("io_timeout_ms", int64_t{10000});
     const auto attempts = params.value("reconnect_attempts", int64_t{10});
+    if (params.contains("recovery_interval_s") && !params["recovery_interval_s"].is_number_integer()) {
+        LOG_ERROR("[RTSPSource] recovery_interval_s must be an integer");
+        return false;
+    }
+    const auto recovery = params.value("recovery_interval_s", int64_t{0});
+    if (recovery < 0 || recovery > 3600) {
+        LOG_ERROR("[RTSPSource] Invalid recovery_interval_s");
+        return false;
+    }
     if (timeout < 500 || timeout > 300000 || attempts < -1 || attempts > 1000000) {
         LOG_ERROR("[RTSPSource] Invalid io_timeout_ms or reconnect_attempts");
         return false;
     }
+    recovery_interval_s_ = static_cast<int>(recovery);
     io_timeout_us_ = timeout * 1000;
     reconnect_attempts_ = static_cast<int>(attempts);
     return ISourceNode::configure(node_id, params);
@@ -87,9 +97,12 @@ bool RTSPSourceNode::start() {
     stop_requested_ = false;
     core::MetricsCollector::instance().setStreamState(pipelineId(), name_, "connecting");
     if (!openInput()) {
-        core::MetricsCollector::instance().setStreamState(pipelineId(), name_, "failed");
-        LOG_ERROR_FMT("[RTSPSource] Failed to open input");
-        return false;
+        if (!recovery_interval_s_) {
+            core::MetricsCollector::instance().setStreamState(pipelineId(), name_, "failed");
+            LOG_ERROR_FMT("[RTSPSource] Failed to open input");
+            return false;
+        }
+        LOG_WARN_FMT("[RTSPSource] Input offline, recovery every {} seconds", recovery_interval_s_);
     }
     
     running_ = true;
@@ -270,6 +283,9 @@ void RTSPSourceNode::workerFunc() {
     int64_t frame_count = 0;
     uint64_t connection_id = 1;
     uint64_t retries = 0;
+    // 初次打开失败时直接进入低频恢复，首个关键帧到达后才重置重试预算。
+    bool recovering = !fmt_ctx_;
+    if (recovering) metrics.setStreamState(pid, name_, "recovering");
     bool waiting_key = true;
     int64_t max_pts_ms = 0;
     int64_t last_video_us = 0;
@@ -279,7 +295,9 @@ void RTSPSourceNode::workerFunc() {
     deadline_us_ = av_gettime_relative() + io_timeout_us_;
     while (running_) {
         if (!fmt_ctx_) {
-            if (reconnect_attempts_ >= 0 && retries >= static_cast<uint64_t>(reconnect_attempts_)) {
+            const bool exhausted = reconnect_attempts_ >= 0 &&
+                                   retries >= static_cast<uint64_t>(reconnect_attempts_);
+            if (exhausted && !recovery_interval_s_) {
                 LOG_ERROR_FMT("[RTSPSource] Reconnect attempts exhausted ({})", retries);
                 auto eos = std::make_shared<core::BasePacket>();
                 eos->type = core::PacketType::STREAM_END;
@@ -292,17 +310,23 @@ void RTSPSourceNode::workerFunc() {
             }
 
             // 服务器可以接受连接却不返回有效视频。只有拿到关键帧才重置退避。
-            const auto delay = std::chrono::milliseconds(
-                std::min(5000, 500 << std::min<uint64_t>(retries, 4)));
+            if (exhausted && !recovering) {
+                recovering = true;
+                metrics.setStreamState(pid, name_, "recovering");
+                LOG_WARN_FMT("[RTSPSource] Retry budget exhausted, recovery every {} seconds",
+                             recovery_interval_s_);
+            }
+            const auto delay = detail::reconnectDelay(my_stream_id_, retries,
+                                                       recovering ? recovery_interval_s_ : 0);
             {
                 std::unique_lock<std::mutex> lock(retry_mutex_);
                 if (retry_cv_.wait_for(lock, delay, [this] { return !running_; })) break;
             }
             ++retries;
             metrics.recordReconnect(pid, name_);
-            LOG_INFO_FMT("[RTSPSource] Reconnecting (attempt {})", retries);
+            LOG_INFO_FMT("[RTSPSource] Reconnecting (attempt {}, delay {} ms)", retries, delay.count());
             if (!openInput()) {
-                metrics.setStreamState(pid, name_, "reconnecting");
+                metrics.setStreamState(pid, name_, recovering ? "recovering" : "reconnecting");
                 continue;
             }
             ++connection_id;
@@ -322,7 +346,7 @@ void RTSPSourceNode::workerFunc() {
             }
             char errbuf[256];
             av_strerror(timed_out ? AVERROR(ETIMEDOUT) : ret, errbuf, sizeof(errbuf));
-            metrics.setStreamState(pid, name_, "reconnecting");
+            metrics.setStreamState(pid, name_, recovering ? "recovering" : "reconnecting");
             LOG_WARN_FMT("[RTSPSource] Video interrupted: {}", errbuf);
             av_packet_unref(pkt);
             closeInput();
@@ -345,9 +369,11 @@ void RTSPSourceNode::workerFunc() {
         }
         if (waiting_key) metrics.setStreamState(pid, name_, "connected");
         waiting_key = false;
+        recovering = false;
         retries = 0;
 
         auto raw = std::make_shared<core::RawVideoPacket>();
+        raw->ingress_time = std::chrono::steady_clock::now();
         raw->stream_id = my_stream_id_;
         raw->source_id = source_id_;
         raw->connection_id = connection_id;

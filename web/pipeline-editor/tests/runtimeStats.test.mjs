@@ -12,7 +12,7 @@ await build({
 });
 
 const require = createRequire(import.meta.url);
-const { pickSinkFps, deriveEncoderBadge, mapMetrics, wallEncoderBadge, processCpuText, utilizationText, gpuMemoryText } = require('/tmp/opencode/runtimeStats.test.cjs');
+const { attainableFps, pickSinkFps, deriveEncoderBadge, mapMetrics, wallEncoderBadge, processCpuText, utilizationText, gpuMemoryText } = require('/tmp/opencode/runtimeStats.test.cjs');
 
 // 整机百分比、进程核数和显存不能互相代替。缺测也不能显示为零。
 assert.strictEqual(processCpuText(196), '2.0 核');
@@ -84,11 +84,10 @@ assert.strictEqual(wallEncoderBadge(false, rtHw), undefined);   // stopped → �
 assert.strictEqual(wallEncoderBadge(true, undefined), 'unknown');
 assert.strictEqual(wallEncoderBadge(false, undefined), undefined);
 
-// --- aiFps：AI 实际推理速率 = 调度器 actual_fps 之和（后端采样透传修复后
-// shouldRun 放行即实际执行，不再双重计数）；不用节点处理速率（含跳帧缓存路径）
+// AI FPS 只累加成功完成的推理，不包含调度放行但尚未完成的帧。
 const mt2 = {
   inference: { nodes: [
-    { pipeline: 'p1', node: 'infer1', role: 'stream', target_fps: 0, actual_fps: 24, skip_fps: 0 },
+    { pipeline: 'p1', node: 'infer1', role: 'stream', target_fps: 0, admitted_fps: 25, actual_fps: 24, skip_fps: 0 },
     { pipeline: 'p2', node: 'det', role: 'stream', target_fps: 6, actual_fps: 10, skip_fps: 0 },
     { pipeline: 'p2', node: 'pose', role: 'stream', target_fps: 0, actual_fps: 5, skip_fps: 0 },
   ] },
@@ -102,6 +101,12 @@ const mt2 = {
   },
 };
 const st2 = mapMetrics(mt2);
+assert.equal(st2.inferNodes[0].admittedFps, 25);
+assert.equal(attainableFps(st2.inferNodes[0]), 25);
+assert.equal(attainableFps({ ...st2.inferNodes[0], targetFps: 95 }), 25);
+assert.equal(attainableFps({ ...st2.inferNodes[0], targetFps: 10 }), 10);
+assert.equal(attainableFps(st2.inferNodes[1]), 6);
+assert.equal(st2.inferNodes[0].ingressP95, undefined);
 assert.strictEqual(st2.pipelines.p1.aiFps, 24);            // 调度器实际值，非节点 99
 assert.strictEqual(st2.pipelines.p2.aiFps, 15);            // 多节点求和
 assert.strictEqual(st2.pipelines.p3.aiFps, undefined);     // 无调度节点

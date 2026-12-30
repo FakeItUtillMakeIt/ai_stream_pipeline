@@ -11,20 +11,24 @@ export function streamKeyForInstance(instanceId: string): string {
 }
 
 export function rewriteRtmpOutputUrl(url: string, streamKey: string): string {
-  const match = /^(rtmp:\/\/[^/]+)(\/.*)?$/i.exec(url);
+  const match = /^(rtmp:\/\/[^/?#]+)(\/[^?#]*)?([?#].*)?$/i.exec(url);
   if (!match) return url;
 
+  const suffix = match[3] || '';
   const parts = (match[2] || '').split('/').filter(Boolean);
   if (parts.length === 0) {
-    return `${match[1]}/live/${streamKey}`;
+    return `${match[1]}/live/${streamKey}${suffix}`;
   }
   parts[parts.length - 1] = streamKey;
-  return `${match[1]}/${parts.join('/')}`;
+  return `${match[1]}/${parts.join('/')}${suffix}`;
 }
 
 export function rewritePlayUrl(url: string, streamKey: string): string {
   // 支持相对/绝对 HLS: /live/<key>/index.m3u8、http://host:8888/live/<key>/...
-  return url.replace(/(\/(?:live|hls)\/)[^/?#]+(?=\/|$)/i, `$1${streamKey}`);
+  const match = /^((?:https?:)?\/\/[^/?#]+)?(\/[^?#]*)([?#].*)?$/i.exec(url);
+  if (!match) return url;
+  const path = match[2].replace(/(\/(?:live|hls)\/)[^/]+(?=\/|$)/i, (_, prefix) => prefix + streamKey);
+  return (match[1] || '') + path + (match[3] || '');
 }
 
 // 就地修改一个 pipeline doc。调用方应传入 clone，避免污染模板/当前编辑草稿。

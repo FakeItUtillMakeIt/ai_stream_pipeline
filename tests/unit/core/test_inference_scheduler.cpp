@@ -381,3 +381,36 @@ TEST_F(InferenceSchedulerTest, NoCatchupBurstAfterStallsOrClockReset) {
     EXPECT_TRUE(scheduler().shouldRun("cam", "det", 0));
     EXPECT_FALSE(scheduler().shouldRun("cam", "det", 480));
 }
+
+TEST_F(InferenceSchedulerTest, SeparatesAdmissionCompletionFailureAndLatency) {
+    scheduler().registerNode("cam", "det", 1, 0, 1);
+    scheduler().tick(1000, 0, 0, 0, 0, 1);
+    for (int i = 0; i < 3; ++i) ASSERT_TRUE(scheduler().shouldRun("cam", "det", 1010 + i));
+    scheduler().reportInference("cam", "det", 4, 17);
+    scheduler().reportInference("cam", "det", 100, 200, false);
+    scheduler().tick(2000, 0, 0, 0, 0, 1);
+    auto row = findNode(scheduler().snapshot(), "cam", "det");
+    EXPECT_EQ(row.at("admitted_fps"), 3.0);
+    EXPECT_EQ(row.at("actual_fps"), 1.0);
+    EXPECT_EQ(row.at("failed_count"), 1);
+    EXPECT_EQ(row.at("ingress_samples"), 1);
+    EXPECT_EQ(row.at("ingress_p95_ms"), 17);
+    EXPECT_EQ(row.at("latency_ms"), 4);
+    scheduler().reportInference("cam", "det", 2);
+    scheduler().tick(2500, 0, 0, 0, 0, 1);
+    row = findNode(scheduler().snapshot(), "cam", "det");
+    EXPECT_EQ(row.at("admitted_fps"), 0);
+    EXPECT_EQ(row.at("actual_fps"), 2);
+    EXPECT_EQ(row.at("ingress_samples"), 1);
+}
+
+TEST(RecentSamplesTest, QuantileUsesOnlyLatest128Values) {
+    ai_stream::core::RecentSamples samples;
+    for (int i = 0; i < 100; ++i) samples.add(500);
+    for (int i = 1; i <= 128; ++i) samples.add(i);
+    EXPECT_EQ(samples.size(), 128u);
+    EXPECT_EQ(samples.p95(), 122);
+    EXPECT_DOUBLE_EQ(samples.mean(), 64.5);
+    samples.clear();
+    EXPECT_EQ(samples.size(), 0u);
+}

@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { startPolling } from '../api/request';
+import { useLayoutEffect, useEffect, useRef, useState } from 'react';
+import { publicAddress } from '../api/deviceHealth';
 import { ApiSettings, api } from '../api/client';
 
 const LEVELS = ['info', 'warn', 'error'] as const;
@@ -7,10 +9,10 @@ interface LogLine { ts: string; level: string; src: string; msg: string; pipelin
 interface LogData { file?: string; dir?: string; matched?: number; pipeline?: string; lines?: LogLine[]; }
 
 // 研发日志查看抽屉：按实例（子串）+ 等级过滤；自动增量刷新 3s（无新行不重绘）。
-export default function LogViewer({ settings, pipeline, onClose }: {
+export default function LogViewer({ settings, pipeline, scoped }: {
   settings: ApiSettings;
   pipeline: string;
-  onClose: () => void;
+  scoped: boolean;
 }) {
   const [enabled, setEnabled] = useState<Record<Level, boolean>>({ info: true, warn: true, error: true });
   const [onlyThis, setOnlyThis] = useState(true);
@@ -22,6 +24,8 @@ export default function LogViewer({ settings, pipeline, onClose }: {
   const stickBottom = useRef(true);
   const lastTs = useRef('');   // 增量拉取的游标（ts 字符串可直接比较）
 
+  const requestSeq = useRef(0);
+  const loading = useRef(false);
   const activeLevels = LEVELS.filter((l) => enabled[l]);
   const levelKey = activeLevels.join(',');
   const lineKey = (ln: LogLine) => `${ln.ts}|${ln.level}|${ln.src}|${ln.msg}`;
@@ -29,23 +33,33 @@ export default function LogViewer({ settings, pipeline, onClose }: {
   // mode=replace：过滤条件变化/手动刷新，整表替换
   // mode=append：自动刷新，只取 ts>=lastTs 的新行；无新行时完全不触发渲染，避免闪烁
   const fetchLogs = async (mode: 'replace' | 'append' = 'replace') => {
-    if (activeLevels.length === 0) {
-      if (mode === 'replace') {
-        lastTs.current = '';
-        setData({ lines: [], matched: 0 });
-        setErr('');
-      }
+    if (mode === 'append' && loading.current) return;
+    const seq = ++requestSeq.current;
+    if (!activeLevels.length) {
+      setBusy(false);
       return;
     }
+    loading.current = true;
     if (mode === 'replace') setBusy(true);
     const params: Record<string, string | number> = {
-      pipeline: onlyThis ? pipeline : '',
+      pipeline: scoped || onlyThis ? pipeline : '',
       levels: levelKey,
       limit: 500,
     };
     if (mode === 'append' && lastTs.current) params.since = lastTs.current;
-    const r = await api.logs(settings, params);
-    if (mode === 'replace') setBusy(false);
+    let r;
+    try {
+      r = await api.logs(settings, params);
+    } catch (error) {
+      if (seq === requestSeq.current) setErr(error instanceof Error ? error.message : '日志加载失败');
+      return;
+    } finally {
+      if (seq === requestSeq.current) {
+        loading.current = false;
+        setBusy(false);
+      }
+    }
+    if (seq !== requestSeq.current) return;
     if (!r.ok) {
       const msg = (r.json && (r.json as any).error) || `HTTP ${r.status}`;
       setErr((prev) => (prev === msg ? prev : msg));
@@ -74,24 +88,32 @@ export default function LogViewer({ settings, pipeline, onClose }: {
       setData(d);
     }
     const tail = incoming.length ? incoming[incoming.length - 1].ts : '';
-    if (tail) lastTs.current = tail;
+    lastTs.current = tail;
     setErr('');
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     lastTs.current = '';
-    fetchLogs('replace');
-    /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [settings.baseUrl, settings.token, pipeline, onlyThis, levelKey]);
+    setData(null);
+    setErr('');
+    void fetchLogs('replace');
+    return () => { ++requestSeq.current; loading.current = false; };
+  }, [settings.baseUrl, settings.token, pipeline, scoped, onlyThis, levelKey]);
 
   useEffect(() => {
-    if (!auto) return;
-    const t = setInterval(() => { fetchLogs('append'); }, 3000);
-    return () => clearInterval(t);
-    /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [auto, settings.baseUrl, settings.token, pipeline, onlyThis, levelKey]);
+    if (!auto || !levelKey) return;
+    return startPolling(() => fetchLogs('append'), 3000, false);
+  }, [auto, settings.baseUrl, settings.token, pipeline, scoped, onlyThis, levelKey]);
 
   const lines = data?.lines || [];
+  const download = () => {
+    const text = lines.map(l => [l.ts, l.level, l.src, publicAddress(l.msg)].join(' ')).join('\n');
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+    link.download = (onlyThis ? pipeline : 'server') + '.log';
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
   useEffect(() => {
     // 仅在用户停留在底部时自动跟随，避免打断向上翻查
     if (auto && stickBottom.current && listRef.current) {
@@ -101,20 +123,14 @@ export default function LogViewer({ settings, pipeline, onClose }: {
 
   const toggle = (l: Level) => setEnabled((v) => ({ ...v, [l]: !v[l] }));
 
-  // Esc 关闭（抽屉不阻塞页面其余操作）
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
   return (
-    <aside className="log-drawer" role="dialog" aria-label={`日志 ${pipeline}`}>
+    <section className="log-drawer inline-logs" aria-label={`日志 ${pipeline}`}>
         <div className="log-head">
           <span className="log-title">日志 · {pipeline}</span>
           <div className="spacer" />
+          <button className="btn sm" onClick={download} disabled={!lines.length}>下载当前日志</button>
           <span className="log-file" title={data?.dir}>{data?.file || '—'} · {lines.length} 行</span>
-          <button className="btn sm ghost" onClick={onClose}>✕</button>
+
         </div>
         <div className="log-bar">
           {LEVELS.map((l) => (
@@ -124,14 +140,14 @@ export default function LogViewer({ settings, pipeline, onClose }: {
             </button>
           ))}
           <label className="log-chk" title="按实例 ID / 节点名子串过滤日志行">
-            <input type="checkbox" checked={onlyThis} onChange={(e) => setOnlyThis(e.target.checked)} /> 仅本实例
+            <input type="checkbox" disabled={scoped} checked={onlyThis} onChange={(e) => setOnlyThis(e.target.checked)} /> 仅本实例
           </label>
           <label className="log-chk">
             <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> 自动刷新 3s
           </label>
           <button className="btn sm" onClick={() => fetchLogs('replace')} disabled={busy}>{busy ? '刷新中…' : '刷新'}</button>
           <span className="spacer" />
-          <span className="log-hint">节点日志不一定含实例名；看不到时可取消「仅本实例」</span>
+          {!scoped && <span className="log-hint">部分节点未记录实例名，可取消「仅本实例」查看</span>}
         </div>
         {err && <div className="err log-err">{err}</div>}
         <div className="log-list" ref={listRef}
@@ -145,10 +161,10 @@ export default function LogViewer({ settings, pipeline, onClose }: {
               <span className="log-ts">{ln.ts}</span>
               <span className={'log-badge ' + ln.level}>{ln.level}</span>
               <span className="log-src" title={ln.src}>{ln.node && <b className="log-node">{ln.node}</b>}{ln.src}</span>
-              <span className="log-msg">{ln.msg}</span>
+              <span className="log-msg">{publicAddress(ln.msg)}</span>
             </div>
           ))}
         </div>
-    </aside>
+    </section>
   );
 }

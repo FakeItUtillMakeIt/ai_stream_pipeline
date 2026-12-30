@@ -2,12 +2,14 @@
 
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from agent import main as main_module
 from agent.backend import BackendError
 from agent.config import AgentConfig, load_config
+from agent.llm import LLMClient
 from agent.main import create_app
 
 SECRET = "sk-test-DO-NOT-LEAK-0123456789"
@@ -334,3 +336,34 @@ def test_health_skips_the_probe_when_llm_is_unconfigured() -> None:
     assert body["llm"] == "unconfigured"
     assert body["tool_calling"] is None
     assert llm.probe_calls == 0
+
+
+@pytest.mark.parametrize("status, category", [
+    (400, "http_400"), (401, "http_401"), (404, "http_404"), (429, "http_429"),
+    (503, "gateway_error"), (200, "bad_response"),
+])
+def test_probe_failure_reports_only_safe_category_and_clears_on_recovery(
+    status: int, category: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replies = iter([
+        httpx.Response(status, json={"error": f"internal info {SECRET}"}),
+        httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}),
+    ])
+    config = make_config()
+    llm = LLMClient(config, transport=httpx.MockTransport(lambda request: next(replies)))
+    app = create_app(config, backend=FakeHealthBackend(), llm=llm)
+    with TestClient(app) as client:
+        result = client.get("/agent/health")
+        assert result.json()["tool_calling"] is False
+        assert result.json()["tool_error"] == category
+        assert SECRET not in result.text and "internal info" not in result.text
+        monkeypatch.setattr(main_module, "TOOL_PROBE_RETRY_S", 0.0)
+        healthy = client.get("/agent/health").json()
+        assert healthy["tool_calling"] is True
+        assert "tool_error" not in healthy
+
+
+def test_timeout_is_distinct_from_unsupported_tools() -> None:
+    body = health_body(make_app(llm=FakeProbeLLM(error=TimeoutError(SECRET))))
+    assert body["tool_error"] == "timeout"
+    assert SECRET not in str(body)

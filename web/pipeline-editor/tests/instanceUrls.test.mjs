@@ -55,4 +55,14 @@ const untouched = ensureInstanceSinkUrls(structuredClone(manual), 'p1');
 assert.equal(untouched.graph.nodes[0].params.output_url, 's3://bucket/out.mp4');
 assert.equal(untouched.graph.nodes[0].params.play_url, 'https://cdn.example/video.mp4');
 
+const signed = structuredClone(base);
+signed.graph.nodes[0].params.url = 'rtsp://template1:pass@template1/camera';
+signed.graph.nodes[1].params = {
+  output_url: 'rtmp://template1/live/template1?key=template1',
+  play_url: 'https://live/live/template1/index.m3u8?key=template1',
+};
+const copy = ensureInstanceSinkUrls(signed, 'template1_copy');
+assert.equal(copy.graph.nodes[0].params.url, 'rtsp://template1:pass@template1/camera');
+assert.equal(copy.graph.nodes[1].params.output_url, 'rtmp://template1/live/template1_copy?key=template1');
+assert.equal(copy.graph.nodes[1].params.play_url, 'https://live/live/template1_copy/index.m3u8?key=template1');
 console.log('instanceUrls tests passed');

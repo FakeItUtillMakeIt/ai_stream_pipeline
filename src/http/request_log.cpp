@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <unistd.h>
+#include <sys/stat.h>
 
 namespace fs = std::filesystem;
 
@@ -94,17 +95,28 @@ RequestLog::RequestLog(std::string state_dir) : state_dir_(std::move(state_dir))
         fs::create_directories(fs::path(state_dir_) / subdir, ec);
         if (ec) LOG_WARN_FMT("[RequestLog] Cannot create {}: {}", subdir, ec.message());
     }
-    for (const auto& state : finalStates()) deployed_[state.id] = state.config;
+    for (const auto& state : finalStates())
+        if (state.action != "delete") deployed_[state.id] = state.config;
+}
+
+std::string RequestLog::draftRevision(const std::string& id) const {
+    // 草稿由 writeConfig 原子替换。使用文件身份和纳秒时间，重启后仍可核对版本。
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const auto path = fs::path(state_dir_) / "drafts" / (encodedName(id) + ".json");
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) return {};
+    return std::to_string(st.st_ino) + "-" + std::to_string(st.st_mtim.tv_sec) +
+           "-" + std::to_string(st.st_mtim.tv_nsec);
 }
 
 std::string RequestLog::saveDraft(const std::string& id, const nlohmann::json& body) {
     const auto path = fs::path(state_dir_) / "drafts" / (encodedName(id) + ".json");
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::shared_mutex> lock(mutex_);
     return writeConfig(path, body) ? path.string() : std::string();
 }
 
 nlohmann::json RequestLog::configFor(const std::string& id, bool prefer_draft) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     if (prefer_draft) {
         auto draft = readConfig(fs::path(state_dir_) / "drafts" / (encodedName(id) + ".json"), id);
         if (!draft.is_null()) return draft;
@@ -117,8 +129,8 @@ nlohmann::json RequestLog::configFor(const std::string& id, bool prefer_draft) c
 }
 
 bool RequestLog::record(const std::string& action, const std::string& id,
-                        const nlohmann::json* build_body) {
-    std::lock_guard<std::mutex> lock(mutex_);
+                        const nlohmann::json* build_body, bool clear_draft) {
+    std::lock_guard<std::shared_mutex> lock(mutex_);
     const auto it = deployed_.find(id);
     std::string path = it == deployed_.end() ? std::string() : it->second;
     const auto name = encodedName(id);
@@ -137,8 +149,9 @@ bool RequestLog::record(const std::string& action, const std::string& id,
     out << rec.dump() << "\n";
     out.close();
     if (!out) return false;
-    if (build_body) {
-        deployed_[id] = path;
+    if (action == "delete") deployed_.erase(id);
+    if (build_body) deployed_[id] = path;
+    if (build_body && clear_draft) {
         std::error_code ec;
         fs::remove(fs::path(state_dir_) / "drafts" / (name + ".json"), ec);
     }
@@ -148,7 +161,7 @@ bool RequestLog::record(const std::string& action, const std::string& id,
 RequestLog::LastRecord RequestLog::last() const
 {
     LastRecord r;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     std::ifstream in(log_path_);
     if (!in) return r;   // 无历史文件
 
@@ -175,7 +188,7 @@ RequestLog::LastRecord RequestLog::last() const
 std::vector<RequestLog::PipelineState> RequestLog::finalStates() const
 {
     std::vector<RequestLog::PipelineState> out;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     std::ifstream in(log_path_);
     if (!in) return out;
 

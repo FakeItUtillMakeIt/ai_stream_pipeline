@@ -724,6 +724,7 @@ async def test_chat_posts_openai_compatible_request_and_parses_response() -> Non
     ]
 
     def handler(request: httpx.Request) -> httpx.Response:
+        assert "x-opencode-session" not in request.headers
         seen["method"] = request.method
         seen["url"] = str(request.url)
         seen["auth"] = request.headers.get("Authorization")

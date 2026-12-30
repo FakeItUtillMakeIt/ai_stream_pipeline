@@ -11,9 +11,12 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import httpx
 
+from . import __version__
 from .config import AgentConfig
 
 DEFAULT_TEMPERATURE = 0.2
@@ -87,9 +90,10 @@ class LLMClient:
         self._transport = transport
         #: Token usage of the most recent successful ``chat`` call.
         self.last_usage: dict[str, Any] = {}
+        self.last_probe_error: str | None = None
 
     async def chat(
-        self, messages: list[dict], tools: list[dict]
+        self, messages: list[dict], tools: list[dict], *, session_id: str | None = None
     ) -> AssistantTurn:
         """Run one model turn and parse content/tool calls/usage."""
 
@@ -110,7 +114,7 @@ class LLMClient:
             body["tools"] = tools
             body["tool_choice"] = "auto"
 
-        payload = await self._post(body)
+        payload = await self._post(body, session_id=session_id)
         usage = payload.get("usage")
         if isinstance(usage, dict):
             self.last_usage = {
@@ -131,6 +135,7 @@ class LLMClient:
         is not usable for tool calling and returns ``False``.
         """
 
+        self.last_probe_error = None
         if not self.config.llm_configured:
             return False
         body: dict[str, Any] = {
@@ -149,16 +154,34 @@ class LLMClient:
         try:
             payload = await self._post(body)
             self._parse_turn(payload)
+        except LLMError as exc:
+            # Only a diagnostic category may reach the public health endpoint.
+            if exc.status in (400, 401, 402, 403, 404, 422, 429):
+                self.last_probe_error = f"http_{exc.status}"
+            elif exc.status and 500 <= exc.status < 600:
+                self.last_probe_error = "gateway_error"
+            elif exc.code in ("timeout", "llm_unreachable", "bad_json", "bad_response"):
+                self.last_probe_error = exc.code
+            return False
         except Exception:
             return False
         return True
 
-    async def _post(self, body: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self, body: dict[str, Any], *, session_id: str | None = None
+    ) -> dict[str, Any]:
         url = f"{self.base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.config.llm_api_key}",
             "Content-Type": "application/json",
         }
+        endpoint = urlsplit(url)
+        if endpoint.hostname == "opencode.ai" and endpoint.path.startswith("/inference/go/"):
+            # Keep routing stable across turns without exposing the local session ID.
+            # Standalone probes have no conversation and get their own routing ID.
+            routing_id = uuid5(NAMESPACE_URL, f"sevnce-agent:{session_id}") if session_id else uuid4()
+            headers["x-opencode-session"] = str(routing_id)
+            headers["User-Agent"] = f"sevnce-ai-pipe-agent/{__version__}"
         try:
             async with httpx.AsyncClient(
                 timeout=self.config.llm_timeout_s,

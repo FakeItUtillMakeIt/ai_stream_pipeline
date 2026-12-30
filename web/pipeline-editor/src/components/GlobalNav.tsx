@@ -1,10 +1,14 @@
+import { startPolling } from '../api/request';
+import ResourceTrends from './ResourceTrends';
 import { useEffect, useState } from 'react';
-import { api, ApiSettings } from '../api/client';
+import { api, ApiSettings, recoveryNotice } from '../api/client';
 import { gpuMemoryText, processCpuText, useRuntimeStats } from '../hooks/useRuntimeStats';
 
-export type NavView = 'editor' | 'impl' | 'wall' | 'preview' | 'alerts';
+import type { NavView } from '../api/navigation';
 
 interface HealthState {
+  recovery?: ReturnType<typeof recoveryNotice>;
+  storageFailed?: boolean;
   api: boolean;
   hls: boolean;
   rtmp: boolean;
@@ -17,7 +21,7 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
   onNavigate: (view: NavView) => void;
 }) {
   const [health, setHealth] = useState<HealthState>({ api: false, hls: false, rtmp: false });
-  const { system, error } = useRuntimeStats(settings, view === 'impl' ? 2000 : 5000);
+  const { system, resources, error } = useRuntimeStats(settings, view === 'impl' ? 2000 : 5000);
 
   useEffect(() => {
     let alive = true;
@@ -27,17 +31,14 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
       const checks = h?.ok ? (h.json?.checks || {}) : {};
       setHealth({
         api: !!h?.ok,
+        recovery: recoveryNotice(h?.json),
+        storageFailed: h?.json?.alert_storage?.ok === false,
         hls: !!checks.mediamtx_hls,
         rtmp: !!checks.mediamtx_rtmp,
       });
     };
-    let timer: number;
-    const poll = async () => {
-      await load();
-      if (alive) timer = window.setTimeout(poll, 5000);
-    };
-    void poll();
-    return () => { alive = false; window.clearTimeout(timer); };
+    const stop = startPolling(load, 5000);
+    return () => { alive = false; stop(); };
   }, [settings.baseUrl, settings.token]);
 
   const pill = (label: string, ok: boolean, title: string) => (
@@ -51,16 +52,18 @@ export default function GlobalNav({ settings, view, role, onNavigate }: {
       <div className="gnav-brand">AI Stream</div>
       <div className="gnav-tabs">
         {role === 'dev' && (
-          <button className={view === 'editor' ? 'on' : ''} onClick={() => onNavigate('editor')}>编辑器</button>
+          <button className={view === 'editor' ? 'on' : ''} onClick={() => onNavigate('editor')}>流程编辑器</button>
         )}
         <button className={view === 'impl' ? 'on' : ''} onClick={() => onNavigate('impl')}>实施台</button>
-        <button className={view === 'wall' ? 'on' : ''} onClick={() => onNavigate('wall')}>大屏</button>
-        <button className={view === 'preview' ? 'on' : ''} onClick={() => onNavigate('preview')}>预览</button>
-        <button className={view === 'alerts' ? 'on' : ''} onClick={() => onNavigate('alerts')}>告警</button>
+        <button className={view === 'wall' ? 'on' : ''} onClick={() => onNavigate('wall')}>监控大屏</button>
+        <button className={view === 'alerts' ? 'on' : ''} onClick={() => onNavigate('alerts')}>告警中心</button>
       </div>
       <div className="spacer" />
+      <ResourceTrends settings={settings} summary={resources} />
       <div className="gnav-health">
         {pill('API', health.api, '后端 /health')}
+        {health.recovery && pill(health.recovery.label, false, health.recovery.detail)}
+        {health.storageFailed && pill('告警存储异常', false, '请检查磁盘空间、状态目录写入权限及服务日志')}
         {pill('HLS', health.hls, 'mediamtx HLS 127.0.0.1:8888')}
         {pill('RTMP', health.rtmp, 'mediamtx RTMP 127.0.0.1:1935')}
         <span className="gnav-metric" title="后端进程 CPU 占用">进程 CPU {error ? '—' : processCpuText(system?.process_cpu_percent)}</span>

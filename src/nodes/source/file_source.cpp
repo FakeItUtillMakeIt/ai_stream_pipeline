@@ -267,6 +267,7 @@ void FileSourceNode::workerFunc() {
         }
 
         auto raw_pkt = std::make_shared<core::RawVideoPacket>();
+        raw_pkt->ingress_time = std::chrono::steady_clock::now();
         raw_pkt->stream_id = my_stream_id_;
         raw_pkt->source_id = source_id_;
         raw_pkt->frame_id = frame_count;

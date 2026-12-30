@@ -47,7 +47,7 @@ private:
     std::thread worker_;
     std::mutex mutex_;
     std::condition_variable cv_;
-    size_t deleted_count_ = 0;
+    std::atomic<size_t> deleted_count_{0};
 };
 
 } // namespace nodes

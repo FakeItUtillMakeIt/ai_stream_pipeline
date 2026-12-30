@@ -79,16 +79,18 @@ async def _backend_status(backend: Any) -> str:
     return "ok"
 
 
-async def _probe_tool_calling(llm_factory: Callable[[], Any]) -> bool:
-    """Run the tiny gateway/tool-acceptance probe; failures mean ``False``."""
-
+async def _probe_tool_calling(state: Any, llm_factory: Callable[[], Any]) -> None:
+    """Publish the result and safe diagnostic together after the probe finishes."""
     try:
         llm = llm_factory()
-        return bool(
-            await asyncio.wait_for(llm.probe_tools(), timeout=PROBE_TIMEOUT_S)
-        )
+        ok = bool(await asyncio.wait_for(llm.probe_tools(), timeout=PROBE_TIMEOUT_S))
+        reason = llm.last_probe_error if isinstance(llm, LLMClient) else None
+    except asyncio.TimeoutError:
+        ok, reason = False, "timeout"
     except Exception:
-        return False
+        ok, reason = False, None
+    state.tool_calling = ok
+    state.tool_error = None if ok else (reason or "probe_failed")
 
 
 async def _tool_calling_status(
@@ -122,7 +124,7 @@ async def _tool_calling_status(
         if now - state.tool_probe_at < TOOL_PROBE_RETRY_S:
             return state.tool_calling
         state.tool_probe_at = now
-        state.tool_calling = await _probe_tool_calling(llm_factory)
+        await _probe_tool_calling(state, llm_factory)
         return state.tool_calling
 
 
@@ -203,7 +205,7 @@ def create_app(
         # never a startup failure. Health retries a non-true result later.
         if config.llm_configured:
             app.state.tool_probe_at = time.monotonic()
-            app.state.tool_calling = await _probe_tool_calling(llm_factory)
+            await _probe_tool_calling(app.state, llm_factory)
         async with backend.pooled() if owns_backend else nullcontext():
             yield
 
@@ -223,6 +225,7 @@ def create_app(
     app.state.concurrency = concurrency
     app.state.session_locks = SessionLocks()
     app.state.tool_calling = None
+    app.state.tool_error = None
     app.state.tool_probe_at = 0.0
     app.state.tool_probe_lock = asyncio.Lock()
 
@@ -245,6 +248,7 @@ def create_app(
             "tool_calling": await _tool_calling_status(
                 app, llm_factory, config
             ),
+            **({"tool_error": app.state.tool_error} if app.state.tool_error else {}),
         }
 
     app.include_router(chat_router)

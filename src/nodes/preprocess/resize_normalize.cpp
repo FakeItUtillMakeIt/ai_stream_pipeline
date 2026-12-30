@@ -309,6 +309,7 @@ bool ResizeNormalizeNode::processCpuFrame(const std::shared_ptr<core::VideoFrame
     new_packet->stream_id = frame->stream_id;
     new_packet->source_id = frame->source_id;
     new_packet->timestamp_ms = frame->timestamp_ms;
+    new_packet->ingress_time = frame->ingress_time;
     new_packet->mat = processed_mat;
     new_packet->source_mat = frame->source_mat ? frame->source_mat : frame->mat;
     // 透传 AI 采样决策：丢失会让 detection 重复 shouldRun（调度器双重计数）
@@ -507,6 +508,7 @@ bool ResizeNormalizeNode::processGpuFrame(const std::shared_ptr<core::VideoFrame
     new_packet->stream_id = frame->stream_id;
     new_packet->source_id = frame->source_id;
     new_packet->timestamp_ms = frame->timestamp_ms;
+    new_packet->ingress_time = frame->ingress_time;
     new_packet->width = dst_width;
     new_packet->height = dst_height;
     new_packet->channels = 3;

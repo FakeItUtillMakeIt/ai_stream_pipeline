@@ -283,3 +283,101 @@ TEST_F(AlertStoreDisk, StaleAcknowledgementPreservesResolution) {
     EXPECT_EQ(store.updateProc("a", "ack", "", "second", "new"), Result::Conflict);
     EXPECT_EQ(items(store).at(0).at("proc"), "resolve");
 }
+
+TEST_F(AlertStoreDisk, FailedWritesLeaveCacheAndSummaryUnchanged) {
+    const auto path = dir / (base + ".jsonl");
+    {
+        AlertStore store(dir.string());
+        ASSERT_TRUE(store.append({{"uid","u"},{"pipeline","A"},{"type","old"}}));
+        fs::rename(path, dir / "saved");
+        fs::create_directory(path);
+        EXPECT_FALSE(store.patchExisting("u", {{"type","lost"}}));
+        EXPECT_FALSE(store.append({{"uid","lost"},{"pipeline","A"}}));
+        EXPECT_EQ(store.storageHealth().at("ok"), false);
+        EXPECT_EQ(store.storageHealth().at("errors"), 2);
+        EXPECT_EQ(items(store).size(), 1u);
+        EXPECT_EQ(items(store).at(0).at("type"), "old");
+        EXPECT_EQ(store.recent().at("A").at("count24h"), 1);
+        fs::remove(path);
+        fs::rename(dir / "saved", path);
+        std::ofstream(path, std::ios::app) << R"({"uid":"partial)";
+        EXPECT_TRUE(store.append({{"uid","next"},{"pipeline","B"}}));
+        EXPECT_EQ(store.storageHealth().at("ok"), true);
+    }
+    AlertStore reopened(dir.string());
+    EXPECT_EQ(items(reopened).size(), 2u);
+    EXPECT_EQ(reopened.recent().at("A").at("type"), "old");
+    EXPECT_EQ(reopened.recent().at("B").at("count24h"), 1);
+}
+
+TEST_F(AlertStoreDisk, RollingCountsDeduplicateAndIgnoreExpiredRowsAfterRestart) {
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto verify = [](AlertStore& store) {
+        auto recent = store.recent();
+        ASSERT_EQ(recent.at("A").at("count24h"), 101);
+        EXPECT_EQ(recent.at("B").at("count24h"), 500);
+        EXPECT_EQ(recent.at("A").at("type"), "patched");
+        EXPECT_LE(recent.at("A").at("countToday").get<int>(), 101);
+        EXPECT_EQ(store.stats("").at("total"), 500);
+    };
+    {
+        AlertStore store(dir.string());
+        for (int i = 0; i < 601; ++i) {
+            ASSERT_TRUE(store.append({{"uid",std::to_string(i)},{"pipeline",i<101?"A":"B"},
+                                      {"ts",now-1000+i}}));
+        }
+        ASSERT_TRUE(store.append({{"uid","100"},{"pipeline","A"},{"type","patched"},{"ts",now-900}}));
+        ASSERT_TRUE(store.append({{"uid","old"},{"pipeline","A"},{"ts",now-86400001}}));
+        verify(store);
+    }
+    AlertStore reopened(dir.string());
+    verify(reopened);
+}
+
+TEST_F(AlertStoreDisk, CompactionPreservesReferencedAndRecentStatuses) {
+    std::ofstream(dir / (base + ".jsonl")) << R"({"uid":"active","ts":1})" << '\n';
+    std::ofstream(dir / "alert_proc.json") << json{
+        {"expired", {{"ts",1},{"proc","ack"}}},
+        {"active", {{"ts",1},{"proc","resolve"}}},
+        {"legacy", {{"proc","ack"}}}};
+    AlertStore store(dir.string());
+    json states;
+    std::ifstream(dir / "alert_proc.json") >> states;
+    EXPECT_FALSE(states.contains("expired"));
+    EXPECT_TRUE(states.contains("legacy"));
+    EXPECT_EQ(items(store).at(0).at("proc"), "resolve");
+}
+
+TEST_F(AlertStoreDisk, ReplaysSparsePatchesWithoutTimestampAcrossSlices) {
+    std::ofstream(dir / (base + ".jsonl"))
+        << R"({"uid":"s","ts":12,"pipeline":"p","alert":{"a":1,"b":2}})" << '\n';
+    std::ofstream(dir / (base + ".1.jsonl"))
+        << R"({"uid":"s","alert":{"a":3}})" << '\n';
+    AlertStore store(dir.string());
+    EXPECT_EQ(items(store).at(0).at("alert"), (json{{"a",3},{"b",2}}));
+}
+
+TEST_F(AlertStoreDisk, MaintenanceWhileRunningOnlyRemovesExpiredSlices) {
+    AlertStore store(dir.string());
+    ASSERT_TRUE(store.append({{"uid","live"},{"pipeline","A"}}));
+    ASSERT_TRUE(store.setProc("live", "ack", "", "test"));
+    std::ofstream(dir / "alerts-20000101.2.jsonl") << "{}";
+    std::ofstream(dir / "alerts-20000101.jsonl.bak") << "backup";
+    store.maintain();
+    EXPECT_FALSE(fs::exists(dir / "alerts-20000101.2.jsonl"));
+    EXPECT_TRUE(fs::exists(dir / "alerts-20000101.jsonl.bak"));
+    EXPECT_EQ(items(store).at(0).at("proc"), "ack");
+    EXPECT_EQ(store.recent().at("A").at("count24h"), 1);
+}
+
+TEST_F(AlertStoreDisk, DamagedStatusFileIsNotOverwrittenOnAcknowledgement) {
+    std::ofstream(dir / "alert_proc.json") << "{broken";
+    AlertStore store(dir.string());
+    ASSERT_TRUE(store.append({{"uid","a"}}));
+    EXPECT_FALSE(store.setProc("a","ack","","test"));
+    EXPECT_EQ(store.storageHealth().at("ok"), false);
+    std::string original;
+    std::ifstream(dir / "alert_proc.json") >> original;
+    EXPECT_EQ(original, "{broken");
+}

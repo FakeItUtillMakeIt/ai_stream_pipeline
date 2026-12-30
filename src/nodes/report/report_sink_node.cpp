@@ -74,8 +74,15 @@ bool ReportSinkNode::onStartup()
         LOG_ERROR("[Report] enabled but url empty");
         return false;
     }
-    LOG_INFO_FMT("[Report] ready url={} source={}", cfg_.url, cfg_.source);
+    if (cfg_.enabled && !outbox_.start(cfg_, pipelineId(), name_)) {
+        LOG_ERROR("[Report] Outbox unavailable, check state directory and node identity");
+        return false;
+    }
     return true;
+}
+
+void ReportSinkNode::onShutdown() {
+    outbox_.stop();
 }
 
 void ReportSinkNode::processPacket(std::shared_ptr<core::BasePacket> packet)
@@ -83,6 +90,7 @@ void ReportSinkNode::processPacket(std::shared_ptr<core::BasePacket> packet)
     if (!packet)
         return;
     if (packet->type == core::PacketType::STREAM_END) {
+        outbox_.drainReady();
         broadcast(packet);   // 终端节点也需把 STREAM_END 透传（本无下游则空转）
         return;
     }
@@ -93,11 +101,8 @@ void ReportSinkNode::processPacket(std::shared_ptr<core::BasePacket> packet)
     if (!infer)
         return;
 
-    const std::string pid = pipeline_.lock() ? pipeline_.lock()->getId() : name_;
-
-    std::vector<std::string> headers = cfg_.headers;
-    if (!cfg_.api_key.empty())
-        headers.push_back("Authorization: Bearer " + cfg_.api_key);
+    auto pid = pipelineId();
+    if (pid.empty()) pid = name_;
 
     for (const auto& result : infer->alert_result) {
         for (const auto& ev : result.alert_events) {
@@ -136,49 +141,21 @@ void ReportSinkNode::processPacket(std::shared_ptr<core::BasePacket> packet)
             const std::string snap = ev.extra_data.is_object()
                                          ? ev.extra_data.value("snapshot_path", "")
                                          : std::string();
-            std::string img_state = cfg_.attach_image ? "no_snapshot" : "disabled";
             std::string img_b64;
-            size_t img_bytes = 0;
             if (cfg_.attach_image) {
                 if (loadImageBase64(snap, cfg_.image_max_side, img_b64)) {
                     payload[cfg_.image_field] = img_b64;
                     payload["image_mime"] = "image/jpeg";
-                    img_bytes = img_b64.size();
-                    img_state = "attached";
                 } else if (!snap.empty()) {
-                    img_state = "encode_failed";
                     LOG_WARN_FMT("[Report] snapshot 无法编码为 base64，改为无图上报: {}", snap);
                 } else {
                     LOG_WARN("[Report] 告警无 snapshot_path，改为无图上报");
                 }
             }
 
-            utils::http::Response resp;
-            const int attempts = 1 + std::max(0, cfg_.retries);
-            int tries = 0;
-            for (int i = 0; i < attempts; ++i) {
-                ++tries;
-                resp = utils::http::postJson(cfg_.url, payload.dump(), headers,
-                                      cfg_.timeout_ms, cfg_.connect_timeout_ms);
-                if (resp.ok())
-                    break;
-            }
-
-            const std::string type_name =
-                rules::alertTypeMap.count(ev.alert_type) ? rules::alertTypeMap.at(ev.alert_type) : "unknown";
-            if (resp.ok()) {
-                LOG_INFO_FMT("[Report] pushed alert '{}' type={} id={} url={} "
-                             "image={} snapshot='{}' payload={}B (http {})",
-                             ev.alert_name, type_name, ev.alert_id, cfg_.url,
-                             img_state, snap, payload.dump().size(), resp.status);
-            } else {
-                // 便于排查：明确是哪个快照文件、发往哪个 URL、为何失败（不打印响应 body）
-                LOG_WARN_FMT("[Report] push FAILED alert '{}' type={} id={} url={} "
-                             "image={} snapshot='{}' err='{}' status={} tries={} "
-                             "timeout={}ms connect_timeout={}ms payload={}B",
-                             ev.alert_name, type_name, ev.alert_id, cfg_.url,
-                             img_state, snap, resp.err, resp.status, tries,
-                             cfg_.timeout_ms, cfg_.connect_timeout_ms, payload.dump().size());
+            if (!outbox_.enqueue(payload.dump())) {
+                recordDropped();
+                LOG_ERROR("[Report] Cannot enqueue delivery, check outbox capacity and storage");
             }
           } catch (const std::exception& e) {
             LOG_ERROR_FMT("[Report] 处理告警异常，跳过: {}", e.what());
@@ -188,7 +165,7 @@ void ReportSinkNode::processPacket(std::shared_ptr<core::BasePacket> packet)
         }
     }
 
-    // 终端节点不向数据面广播，主动上报处理指标（含 HTTP 重试耗时）
+    // 终端节点只统计本地处理和入队耗时，网络投递在独立线程完成。
     recordProcessedLatency();
 }
 

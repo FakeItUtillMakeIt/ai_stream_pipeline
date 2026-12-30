@@ -169,3 +169,15 @@ body {
 .dot.ok { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
 .dot.warn { background: var(--warn); }
 .dot.err { background: var(--danger); box-shadow: 0 0 6px var(--danger); }
+
+/* Preserve the native cursor, hit testing and drag handles. */
+.pointer-light {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 1000;
+  pointer-events: none;
+  width: 42px;
+  height: 42px;
+  background: radial-gradient(circle closest-side, rgba(68, 206, 245, .32), rgba(44, 187, 228, .13) 42%, rgba(44, 187, 228, 0));
+}

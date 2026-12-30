@@ -3,6 +3,7 @@
 // 给各推理节点下发 target FPS；节点通过 shouldRun() 做墙钟时间门控。
 #pragma once
 
+#include "recent_samples.h"
 #include <cstdint>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -37,7 +38,7 @@ public:
 
     // 真实推理完成后回报单帧耗时（批总耗时 / 批内帧数）
     void reportInference(const std::string& pipeline_id, const std::string& node_id,
-                         double latency_ms);
+                         double latency_ms, double ingress_ms = -1, bool success = true);
 
     // 资源监控线程每 500ms 调用；gpu_util_percent < 0 表示不可读。
     void tick(int64_t now_ms, int gpu_used_mb, int gpu_total_mb,
@@ -82,6 +83,11 @@ private:
         double ewma_latency_ms = 0.0;
         double measured_fps = 0.0;    // 最近调度周期的真实推理 FPS
         double measured_skip_fps = 0.0;
+        double admitted_fps = 0.0;
+        uint64_t completed_count = 0;
+        uint64_t tick_completed = 0;
+        uint64_t failed_count = 0;
+        RecentSamples ingress_latency;
         int64_t last_run_ms = 0;
         double late_ms = 0.0;         // 上次采样落在帧间隙时的有限补偿
         int64_t last_seen_ms = 0;     // 包含被限频跳过的帧

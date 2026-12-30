@@ -23,3 +23,14 @@ docker/Dockerfile.*
 docker/README.md
 docker/run-jp72.sh
 docker/build-jp72.sh
+
+# 本地运行状态与开发环境
+agent_state
+alerts
+**/.env
+**/.env.*
+**/.venv*
+**/.pytest_cache
+**/.ruff_cache
+**/__pycache__
+**/*.pyc

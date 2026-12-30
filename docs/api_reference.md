@@ -90,12 +90,15 @@
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `io_timeout_ms` | 10000 | 连接、探测、等待视频分别计时，范围 500 至 300000 毫秒。建议大于关键帧间隔，并留出网络抖动余量。 |
-| `reconnect_attempts` | 10 | 断流后最多重试次数，支持 0 至 1000000。0 表示断流即结束，-1 表示持续重试。 |
+| `reconnect_attempts` | 10 | 断流后最多重试次数，支持 0 至 1000000。0 跳过常规重试，-1 持续重试。 |
+| `recovery_interval_s` | 0 | 0 关闭自动恢复。设为 1 至 3600 的整数，首次打开失败或常规重试耗尽后每隔指定秒数重新拉流。 |
 | `skip_frames` | 1 | 配合 `ffmpeg_decode` 每解码 N 帧输出一帧。仍拉取并解码完整参考帧，降低下游推理和绘制负载。 |
 
-断流后依次等待 0.5、1、2、4 秒，之后每次等待 5 秒。收到新连接的有效关键帧后重置次数。
+断流后的常规重试按 0.5、1、2、4、5 秒退避，之后保持 5 秒上限。每路根据流编号和重试轮次提前 0～20% 发起连接，分散同时掉线后的请求。低频自动恢复在配置间隔上增加 0～20% 的错峰时间，最多增加 1 秒。收到新连接的有效关键帧后重置次数。
 重连保留原有的 `stream_id`，帧号继续递增，时间戳保留断流间隔。解码器丢弃旧连接的延迟帧，使用新连接的编码参数重新初始化。
-用尽重试次数后发送 `STREAM_END`。手动停止可以中断等待。
+默认情况下，首次打开失败会导致启动失败，断流后用尽重试次数会发送 `STREAM_END`。
+启用自动恢复时，上述两种情况会进入 `recovering`，管道的 `running` 可以为真，表示后台仍在等待。每次尝试结束后重新计时。手动停止可中断等待。
+若 `reconnect_attempts=-1`，成功启动后断流会一直走常规重试。
 
 ### NVDEC 解码和画面叠加
 
@@ -218,7 +221,8 @@ decode → ai_sampler → resize_normalize → detection_infer
 - `ring_seconds`：编码包 ring 长度，必须 ≥ `pre_seconds`；配置小于时会自动
   抬到 `pre_seconds`。`max_ring_packets` 默认 1024，防止时间戳异常导致内存增长。
 - `retention_hours`：证据保留小时数，默认 24；`0` 表示不清理。
-  `check_interval_min` 控制清理周期，复用 `VideoRollover`。
+  `check_interval_min` 控制清理周期。旧 `evidence` 节点使用 `rollover.retention_hours`，设为 0 或关闭 `rollover.enabled` 都会停用清理。
+  启用时在启动和周期检查中清理视频目录的过期 `.mp4` 和快照目录的过期 `.jpg`。仅处理本层普通文件，跳过符号链接。请为证据使用专用目录，避免混放同扩展名的其他文件。
 - 事件触发后从最近的 IDR 开始写 pre-roll + post-roll，输出 MP4。文件名使用
   `<alert_name>_YYYYMMDD_HHMMSS_mmm.mp4`（无告警名时用 `filename_prefix`），
   与既有证据 UI 解析一致；同毫秒冲突时时间戳递增 1ms，避免覆盖历史证据。
@@ -308,7 +312,7 @@ decode → ai_sampler → resize_normalize → detection_infer
 {"pipelines": [{"id": "my_pipeline", "state": "running", "running": true, "play_url": "...", "evidence_dirs": ["evidence"]}]}
 ```
 
-`play_url` / `evidence_dirs` 由 build 时从管道图抽取（预览页使用），详见"证据与预览"：
+`play_url` / `evidence_dirs` 由 build 时从管道图抽取，供管道详情、大屏和证据库使用。
 - `play_url`：输出侧 sink 节点（`rtmp_sink`/`mp4_save`/`hls_sink`）`params.play_url`，即媒体服务器转出的 HLS(.m3u8)/WebRTC 播放地址；未配置为空串。
 - `evidence_dirs`：`evidence` 节点 `video.output_dir` 与 `snapshot.output_dir` 之和（相对程序运行目录）。
 
@@ -330,30 +334,63 @@ decode → ai_sampler → resize_normalize → detection_infer
 > - 节点收到 STREAM_END（如文件播放完毕）会级联自停，此时 `running` 以节点实际状态为准
 > - 自停后的管道可直接再次调用 start 重启，无需先 stop
 
-## GET /health — 健康检查
+## GET /health 与 GET /ready
 
-返回 `{status, mode, timestamp, checks}`；`checks.mediamtx_hls`/`checks.mediamtx_rtmp` 为 127.0.0.1 上 8888/1935 的 TCP 可达性。
+`/health` 用于确认 API 存活。原有的 `status`、`mode`、`timestamp` 和 `checks` 保持兼容。`checks.mediamtx_hls` 和 `checks.mediamtx_rtmp` 分别检查本机 8888、1935 端口。新增的 `recovery` 与 `/ready` 返回相同的启动恢复摘要。两个接口均可匿名读取，摘要只给计数，不列出设备名称或路径。
+
+| `/ready` 状态 | HTTP | 含义 |
+|---|---|---|
+| `starting` | 503 | 正在读取恢复记录，或异步加载、启动仍有任务待完成 |
+| `degraded` | 503 | 恢复已结束，存在配置缺失、构建失败或启动失败的管道 |
+| `ready` | 200 | 启动恢复完成，包括首次启动没有历史管道的情况 |
+
+例如有一路配置文件缺失时，`/health` 仍可返回 `status=healthy`，`/ready` 返回以下内容。
 
 ```json
-{"status": "healthy", "mode": "sync|async", "timestamp": 1787023825}
+{"status":"degraded","pending":0,"failed":1}
 ```
+
+在服务日志中搜索 `[Recover]` 排查失败项。补齐配置后重启，或重新构建对应管道。成功的人工操作会更新该管道的恢复目标。最后记录是删除操作的管道无需恢复。就绪检查只针对启动恢复，持续运行中的断流、帧率和推理状态请查询 `/api/v1/metrics`。
 
 ## GET /metrics — Prometheus 指标
 
 返回 `text/plain` Prometheus 格式：各节点处理量/丢包/延迟/FPS + 系统 GPU 显存/GPU 利用率/进程内存/CPU/管道数 + 推理调度目标/实际 FPS + 共享批量推理 worker 指标（`ai_stream_batch_worker_frames_total`、`ai_stream_batch_worker_batches_total`、`ai_stream_batch_worker_avg_batch`、`ai_stream_batch_worker_avg_wait_ms`、`ai_stream_batch_worker_avg_infer_ms`）。worker 指标只在同一组 `HELP/TYPE` 下输出一次，多个 worker 以 `model` 标签区分；未启用合批时只保留空指标元数据。
 
+### 资源历史与预警
+
+`GET /api/v1/metrics/history?minutes=15` 使用与全量指标相同的鉴权。时间范围为 1 至 60 的整数分钟，默认 15，越界或格式错误返回 400。以最新一次采样为窗口终点，按时间升序返回最近的样本。同步和异步模式均每 5 秒采样，内存最多保留 720 个点，服务重启或系统时钟回拨后重新积累。
+
+```json
+{"interval_seconds":5,"samples":[{"timestamp_ms":1798531853686,"cpu":37,"ram":49,"disk":32}]}
+```
+
+`timestamp_ms` 是 Unix 毫秒时间戳。资源值为百分比。缺测时省略对应字段，均值、峰值只统计有效样本。显存沿用系统指标的数据源，Jetson 可用 NvMap 时优先统计进程占用。
+
+| 资源 | 字段 | 环境变量 | 默认阈值 |
+|---|---|---|---|
+| 系统 CPU | `cpu` | `AI_STREAM_WARN_CPU` | 95 |
+| GPU 利用率 | `gpu` | `AI_STREAM_WARN_GPU` | 98 |
+| 系统内存 | `ram` | `AI_STREAM_WARN_RAM` | 90 |
+| 显存 | `vram` | `AI_STREAM_WARN_VRAM` | 95 |
+| 根分区 | `disk` | `AI_STREAM_WARN_DISK` | 90 |
+
+启动时读取阈值，0 关闭对应预警，1 至 100 生效，非法值沿用默认值。连续 3 个样本达到阈值触发，连续 2 个样本回落到阈值减 5 个百分点或更低时解除，解除线最低为 0%。缺测会清除该项预警并重新计数。
+`GET /metrics` 对当前可测的资源输出 `ai_stream_resource_warning{resource="ram"}` 等 Prometheus 指标，1 表示预警，0 表示无预警。
+
 ## GET /api/v1/metrics — 全量 JSON 指标
+
+`resources` 包含最新采样时间 `timestamp_ms`、采样间隔 `interval_seconds`、摘要窗口 `window_seconds`（300 秒）和当前预警字段名列表 `warnings`。各资源包含 `limit`、有效样本数 `samples`，有数据时附带 `current`、`avg` 和 `peak`。预警中附带触发时间 `since_ms`。
 
 节点连续 3 秒没有处理主数据包时，查询返回的 `fps` 归零。低帧率输入可能短暂显示无数据，判断断线时还应查看连接状态。单路指标接口也返回以下字段。
 
 | 字段 | 含义 |
 |---|---|
 | `last_packet_age_ms` | 距最近一次处理主数据包的毫秒数，尚无记录时为 -1 |
-| `stream_state` | RTSP 源或 RTMP 网络推流的状态，可为 `connecting`、`connected`、`reconnecting`、`stalled`、`failed`、`stopped`。其他节点为空字符串 |
+| `stream_state` | RTSP 源或 RTMP 网络推流的状态，可为 `connecting`、`connected`、`reconnecting`、`recovering`、`stalled`、`failed`、`stopped`。其他节点为空字符串 |
 | `reconnect_attempts` | 本次启动以来实际发起的重连次数 |
 | `consecutive_failures` | 当前连续失败次数，流恢复后清零 |
 
-`stalled` 表示已连接但连续 3 秒无数据。重连期间 FPS 立即归零。预览页用 `dropped_packets / (total_packets + dropped_packets)` 估算累计丢弃比例。
+`stalled` 表示已连接但连续 3 秒无数据。重连期间 FPS 立即归零。性能指标页用 `dropped_packets / (total_packets + dropped_packets)` 估算累计丢弃比例。
 
 节点 `total_packets` / `fps` 统计的是该节点的**主数据流**，不是所有输入旁路：
 
@@ -387,7 +424,9 @@ decode → ai_sampler → resize_normalize → detection_infer
       {
         "pipeline": "my_pipeline", "node": "infer_yolov8",
         "min_fps": 2, "max_fps": 0, "priority": 1,
-        "target_fps": 0, "actual_fps": 24.8, "skip_fps": 0,
+        "target_fps": 0, "admitted_fps": 24.8, "actual_fps": 24.8, "skip_fps": 0,
+        "completed_count": 100, "failed_count": 0,
+        "ingress_samples": 100, "ingress_avg_ms": 16.1, "ingress_p95_ms": 19.2,
         "latency_ms": 12.4, "infer_count": 100, "skip_count": 0
       }
     ],
@@ -399,7 +438,10 @@ decode → ai_sampler → resize_normalize → detection_infer
         "active_clients": 4, "effective_wait_ms": 20,
         "effective_max_batch": 4, "capacity_fps": 83.7,
         "scheduling_capacity_fps": 227.5, "max_throughput_fps": 242.2,
-        "batches": 12, "frames": 34,
+        "batches": 12, "frames": 34, "failed_batches": 0,
+        "recent_batches": 12, "recent_avg_batch": 2.83,
+        "recent_avg_wait_ms": 3.2, "recent_p95_wait_ms": 5.6,
+        "recent_avg_infer_ms": 11.7, "recent_p95_infer_ms": 14.6,
         "avg_batch": 2.83, "avg_wait_ms": 3.2, "avg_infer_ms": 11.7
       }
     ]
@@ -407,15 +449,30 @@ decode → ai_sampler → resize_normalize → detection_infer
 }
 ```
 
-`target_fps=0` 表示不限速。检测节点根据帧到达时刻决定是否执行推理。
+`target_fps` 是调度预算，0 表示不限速。预算可能高于输入帧率。例如 25 FPS 视频分到 95 FPS 预算时，持续完成 25 FPS 说明已处理全部输入。
+检测节点默认按帧到达时刻采样。启用 `ai_sampler` 时，按媒体时间和单调到达时间推进采样时钟。遇到 B 帧导致的短暂 PTS 回退时，只累计超出此前最大 PTS 的增量。
 当采样时刻落在两帧之间时，调度器会在下一个周期补偿最多半个周期的误差。
 例如，25 FPS 输入采样到 2 FPS 时可以交替间隔 13 帧和 12 帧。
 跳过推理的帧仍会送往绘制和输出节点，调度跳帧与队列丢包分开统计。
+
+每个 `inference.nodes` 条目按管道和检测节点分开计数。
+
+| 字段 | 含义 |
+|---|---|
+| `admitted_fps`、`infer_count` | 当前采样周期的调度放行速率、累计放行帧数 |
+| `actual_fps`、`completed_count` | 成功完成推理的速率和累计帧数。空检测结果计入，失败与跳帧复用的结果不计入。旧版 `actual_fps` 的放行语义移至 `admitted_fps` |
+| `failed_count` | 已提交检测但推理失败或未取到结果的累计帧数 |
+| `skip_fps`、`skip_count` | 调度器主动跳过的速率和累计帧数 |
+| `ingress_avg_ms`、`ingress_p95_ms` | 最近最多 128 个有效样本的平均耗时和第 95 百分位耗时，单位为毫秒。计时从源节点读出并交付编码包到检测结果返回，包含解码、预处理和排队。按解码器返回的帧号匹配，不含摄像头采集、上游网络和浏览器播放 |
+| `ingress_samples` | 以上计时样本数。0 表示无有效样本。延迟样本会保留到被新样本替换或节点停止 |
 
 `inference.batch_workers` 为共享批量推理 worker 快照，未启用合批时为空数组。
 `label` 由模型路径和配置哈希组成，用于 Prometheus series 区分；`avg_batch`
 为每批平均帧数，`avg_wait_ms` 为请求平均排队等待（按请求统计），`avg_infer_ms`
 为每批平均推理耗时，`queue_depth` 为当前排队请求数。
+`recent_avg_batch`、`recent_avg_infer_ms` 和 `recent_p95_infer_ms` 统计最近最多 128 个已返回的批次，`recent_batches` 为样本数。`recent_avg_wait_ms` 与 `recent_p95_wait_ms` 按最近最多 128 个请求计算。全部客户端退出后再次启动会清空这些短期样本。`failed_batches` 累计失败或结果不完整的批次。
+
+Prometheus 可采集 `ai_stream_inference_ingress_p95_ms`、`ai_stream_batch_worker_recent_p95_wait_ms`、`ai_stream_batch_worker_recent_p95_infer_ms` 和 `ai_stream_batch_worker_failed_batches_total`。
 
 `wait_ms` 是配置上限，`effective_wait_ms` 是当前凑批窗口。从首个请求入队开始计时，
 前一批推理占用的时间也计入窗口。若前一批推理时间已经超过窗口，线程处理完前一批后
@@ -594,12 +651,24 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 默认优先返回 `save-config` 保存的编辑稿，没有编辑稿时返回上次构建成功的配置。
 使用 `?id=<id>&deployed=1` 可只取已部署配置。实施台、Agent 管线详情和自检使用已部署配置。
 - 无配置：`404 {"error":"config not found","id":"..."}`。
-> 编辑器"同步服务器"按钮 + 每 6s 静默轮询：拉 `list` 刷新运行态，并把"服务器有、本地无"的管道用本接口导入。预览页在上一次请求完成 5 秒后再轮询 `list`。
+> 编辑器"同步服务器"按钮 + 每 6s 静默轮询：拉 `list` 刷新运行态，并把"服务器有、本地无"的管道用本接口导入。实施台通过 `list` 同步设备列表，按配置版本更新设备信息。
 
 ## POST /api/v1/pipeline/save-config — 保存编辑稿
 
 仅研发角色可用。请求体包含 `id` 和 `graph`。保存不会构建或启停管道，也不改变重启恢复配置。
-同一 ID 的下一次成功构建会清除编辑稿。
+### 多人编辑与版本冲突
+
+在读取配置时加 `with_revision=1`，响应会附带 `config_revision` 和 `draft_revision`。空字符串表示对应版本不存在。版本号只用于相等比较，服务重启或重新构建后请重新读取部署版本。
+
+| 提交来源 | `build` 或 `save-config` 请求字段 | 草稿处理 |
+|---|---|---|
+| 实施台 | 读取 `deployed=1` 后将 `config_revision` 作为 `expected_revision` | 重建时保留研发草稿 |
+| 流程编辑器 | 传入 `expected_revision` 和 `expected_draft_revision` | 保存时更新草稿，构建成功后清除已核对的草稿 |
+| 旧版调用方 | 可省略版本字段 | 省略的字段不参与比较，研发角色旧版构建成功后沿用原有的草稿清除行为 |
+
+版本不符时返回 HTTP 409 和 `code=revision_conflict`，保留当前配置和草稿。客户端应先备份本地编辑，再读取并核对新版本。请勿自动重试覆盖。首次创建可传入空字符串，明确要求尚无对应版本。版本检查与 `replace` 独立，替换已有管道仍需要 `replace=true`。
+
+构建响应中的 `config_revision` 表示本次候选版本。异步模式需等 `status` 确认成功后再采用。仅保存草稿的响应会同时返回两个版本。默认不带 `with_revision` 的配置读取保持原有结构。
 
 ## GET /api/v1/selfcheck?id=<id>
 实施页环境自检：后端真实探测该管道健康度，返回结构化 `checks`（每项 `key/label/level/detail`，`level ∈ ok|warn|err|idle`）。
@@ -609,11 +678,11 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 - `model` 引擎/模型：递归扫描节点参数里的 `.engine/.onnx/.pth/.npz` 路径，按服务器 CWD 解析后查存在
 - `push` RTMP 推流：解析 `rtmp_sink.output_url` 的 host:port 做 TCP 探测（mediamtx 是否可达）
 - `play` 播放地址：对 `play_url` 发 HTTP(HEAD)，200→可播、404→无 publisher、连不上→err（CORS 属浏览器侧，服务端探不出）
-- `evidence` 证据目录：解析绝对路径 + 统计文件数（不存在→err，空→warn）
+- `evidence` 检查每个证据目录所在的文件系统，显示可用 MiB 和已用比例。每个目录最多检查 1000 个条目，超过时标注“部分统计”。目录全部不可用或任一分区可用空间为零时返回 `err`。目录为空、部分不可用或达到 `AI_STREAM_WARN_DISK` 时返回 `warn`。该阈值默认 90%，设为 0 关闭比例预警。自检只报告当前情况，不触发清理。
 ```json
 {"id":"p1","checks":[{"key":"play","label":"播放地址","level":"warn","detail":"404 无 publisher（流没推上/路径不对）：http://…"}]}
 ```
-> 探测含网络超时（TCP 1.5s、HTTP 3s），故编辑器仅在载入/手动"服务器同步"/"重新自检"时调用，6s 自动轮询只刷新状态不调用本接口。
+> 自检包含网络探测。实施台每 6 秒的常规刷新会跳过自检，批量操作结束后统一刷新列表和自检，最多同时检查 4 台设备。
 
 ## 模板系统（研发发布 / 实施选用）
 模板存于 `<AI_STREAM_STATE_DIR>/templates/<name>.json`，结构：
@@ -643,8 +712,10 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 
 事件按天追加到 `<state>/alerts-YYYYMMDD[.N].jsonl`，处理状态保存在 `<state>/alert_proc.json`。
 同一天的文件超过 `AI_STREAM_ALERT_MAX_FILE_MB` 后切片。重启时按日期和切片编号从小到大合并记录，继续写入当天最后一个切片。
-启动清理只删除超过 `AI_STREAM_ALERT_RETENTION_DAYS` 天、符合事件文件命名规则的普通文件。
-启动时从最近 `AI_STREAM_ALERT_LOAD_DAYS` 个有记录的日期恢复数据，内存保留时间戳最新的 **500 条**告警。
+服务启动时及运行期间每小时清理超过 `AI_STREAM_ALERT_RETENTION_DAYS` 天、符合事件文件命名规则的普通文件。处理状态按 UID 同步清理，保留仍有事件引用的状态。缩短加载天数时，无法判定归属的旧状态会保留。
+写入失败时会尝试恢复目录并重试一次。若仍失败，内存保留上一次成功写入的版本，失败事件不会进入统计。文件写入成功表示操作系统接受了数据，未提供断电持久性保证。
+`/health` 和 `/api/v1/metrics` 返回 `alert_storage`，`ok` 为当前存储状态，`errors` 为进程累计错误数。若提示异常，请检查磁盘空间、目录权限和服务日志。若启动时处理状态文件损坏，请先备份并修复 `alert_proc.json`，再重启服务。
+启动时从最近 `AI_STREAM_ALERT_LOAD_DAYS` 个有记录的日期恢复明细。第一遍为每个 UID 记录时间和文件位置，第二遍只合并最新 **500 条**的完整内容。明细列表、确认和 `/alerts/stats` 都使用这 500 条全局缓存。
 `uid/pipeline/ts/type/level/description/proc/pre_gate/post_gate/snapshot/vlm/alert` 为主要记录字段。
 
 > 环境变量：`AI_STREAM_ALERT_RETENTION_DAYS`(默认90)、`AI_STREAM_ALERT_MAX_FILE_MB`(默认50)、`AI_STREAM_ALERT_LOAD_DAYS`(默认90)。
@@ -652,6 +723,7 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 - `GET /api/v1/alerts?pipeline=&type=&proc=&decision=&from=&to=&q=&limit=&offset=` → `{total, items[]}`（新→旧）
   - `proc ∈ all|new|ack|dismiss|resolve`；`decision ∈ all|PUSH|HOLD|DROP|PASSTHROUGH|none`（`none`=无 post_gate）；`from/to` epoch 毫秒；`q` 匹配 描述/类型/管道；`limit/offset` 分页。
 - `POST /api/v1/alerts/ack` 接收 `{uid, proc, note?, by?, expected_proc?}`。建议携带上次读到的 `expected_proc`（`new`、`ack`、`resolve` 或 `dismiss`）。若当前状态已改变，服务端返回 `409` 并保留已有结果，请刷新后重新判断。省略该字段时兼容旧客户端。字段类型错误或处理状态无效时返回 `400`，缓存中找不到该告警时返回 `404`。状态文件写入失败时返回 `500`，保留原处理状态。
+- `GET /api/v1/alerts/recent` 以管道 ID 为键，返回最近告警的 `ts/type/level`、滚动 24 小时数量 `count24h` 和服务器本地当天数量 `countToday`。独立的时间窗口按 UID 去重，重复回填同一 UID 时采用最后写入的时间戳。即使明细只加载一天，仍会读取统计窗口覆盖的前一天切片。
 - `GET /api/v1/alerts/stats?pipeline=` → `{new,ack,dismiss,resolve,total,types,decisions,daily}`（`daily` 为最近 7 天日期/数量，`types` 为告警类型分布）
 - `GET /api/v1/alerts/file?path=` → 取告警快照（限服务器运行目录内，越界 `403`；Range 由 httplib 处理）
 
@@ -696,9 +768,9 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 > 与 `GET /api/v1/alerts/stats` 的区别：后者统计当前内存中的告警缓存，适合 UI 当前
 > 状态；历史总数/31 天报告必须用本接口，避免内存裁剪导致静默少算。
 
-## 证据与预览（预览页专用）
+## 证据与预览
 
-实时预览（方案 A）：浏览器不能直接播 RTMP。`rtmp_sink` 推到外部媒体服务器（mediamtx / nginx-rtmp），由其转成 **HLS(.m3u8) 或 WebRTC**；把该播放地址填进 sink 节点的 `play_url`，前端预览页用 hls.js 播放。后端不转码，仅提供播放地址来源与证据文件。
+浏览器通过媒体服务器播放视频。将 `rtmp_sink` 推送的流交给 MediaMTX 等服务转成 HLS，再把对应的 `.m3u8` 地址填入节点的 `play_url`。实施台、管道详情和监控大屏使用该地址播放。告警中心的证据库按管道查询证据文件。C++ 后端无需为页面转码。
 
 ### GET /api/v1/evidence/list?pipeline=<id>&limit=&offset=&kind=&q=&from=&to=
 分页列出该管道 `evidence_dirs` 内的证据文件（快照图 / 录像片段），按 `mtime_ms` 新→旧：
@@ -710,7 +782,9 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 ]}
 ```
 - `limit=0`/缺省返回全部；前端默认每页 60。
-- `kind ∈ image|video|other`；`q` 匹配文件名；`from/to` 为 mtime epoch 毫秒。
+- `category` 可选 `event`、`snapshot`、`video` 或 `all`，表示目录来源。`kind` 可选 `image`、`video`、`other` 或 `all`，表示文件类型。
+- `q` 支持文件名和中文告警名称，例如“人员入侵”匹配 `person_intrusion_` 开头的文件。`from/to` 为修改时间的毫秒时间戳，包含边界。
+- 所有筛选先于分页执行，`total` 为筛选后的总数。修改时间相同时按目录索引、文件名升序排列。无效的来源、时间区间或分页参数返回 HTTP 400。
 - `retention_hours` 取自 evidence rollover 配置；`0` 表示未配置/不清理。
 - `files` 为空也可能是当前筛选无结果。
 
@@ -780,7 +854,7 @@ Agent 是与主服务同容器的 Python FastAPI 服务，生产只监听 `127.0
 
 ### GET /agent/health
 
-无需登录。用于前端决定是否显示悬浮球：
+无需登录。前端根据健康结果切换对话和离线诊断。正常响应如下。
 
 ```json
 {"ok":true,"version":"0.1.0","enabled":true,"backend":"ok",
@@ -790,7 +864,8 @@ Agent 是与主服务同容器的 Python FastAPI 服务，生产只监听 `127.0
 - `backend`：`ok|unreachable`（对 C++ `/health` 的探测）；
 - `llm`：`configured|unconfigured`；
 - `tool_calling`：配置了 LLM 时为工具调用探测结果 `true/false`，未配置时为 `null`；
-- 不返回 API key、token 或配置对象。
+- `tool_error` 仅在工具探测失败时返回。可能值为 `http_400`、`http_401`、`http_402`、`http_403`、`http_404`、`http_422`、`http_429`、`gateway_error`、`timeout`、`llm_unreachable`、`bad_json`、`bad_response` 或 `probe_failed`。失败后健康检查最多每 30 秒重新探测一次，成功结果在进程内缓存。
+- 接口不返回模型网关错误正文、API key、token 或配置对象。
 
 ### POST /agent/chat
 

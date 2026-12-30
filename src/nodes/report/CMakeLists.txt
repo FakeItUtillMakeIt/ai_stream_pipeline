@@ -2,6 +2,7 @@
 
 set(REPORT_SOURCES
     report_sink_node.cpp
+    report_outbox.cpp
 )
 
 add_library(report_node OBJECT ${REPORT_SOURCES})
@@ -28,6 +29,7 @@ target_link_libraries(report_node
         opencv_imgproc
         opencv_imgcodecs
         CURL::libcurl
+        FFmpeg::FFmpeg
 )
 
 target_compile_features(report_node PRIVATE cxx_std_17)

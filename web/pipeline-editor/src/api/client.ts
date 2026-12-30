@@ -24,6 +24,25 @@ async function req(s: ApiSettings, method: string, path: string, body?: unknown,
   return { ok: res.ok, status: res.status, json, text };
 }
 
+export interface Versions { expected_revision?: string; expected_draft_revision?: string }
+export class ConfigConflict extends Error {}
+export function editVersions(data: any): Versions {
+  return { expected_revision: data.config_revision, expected_draft_revision: data.draft_revision };
+}
+
+export function recoveryNotice(data: any) {
+  const state = data?.recovery;
+  if (state?.failed) return {
+    label: `启动恢复失败 ${state.failed} 项`,
+    detail: '历史管道恢复失败，统计包含已停止的管道。实时连接状态请查看设备列表。请检查服务启动日志中的 [Recover] 记录和对应配置。',
+  };
+  if (state?.status === 'starting') return {
+    label: '启动恢复中',
+    detail: '服务正在加载上次保存的管道配置。',
+  };
+  return null;
+}
+
 export interface PipelineInfo { config_revision?: string; id: string; running: boolean; state: string; play_url: string; evidence_dirs: string[]; evidence_dir_kinds: string[]; last_error?: string; }
 
 // whoami 结果 → 界面角色。5xx/status 0 说明后端不可达（dev 代理在后端没启动时
@@ -36,7 +55,7 @@ export function resolveWhoami(r: { ok: boolean; status: number; json: any }): {
   return { role, authEnabled: !!(r.ok && r.json?.auth_enabled) };
 }
 
-// 导航栏、实施台和预览页可能同时请求同一份指标。仅共享在途请求。
+// 导航栏、实施台和管道详情可能同时请求同一份指标。仅共享在途请求。
 const metricsRequests = new Map<string, ReturnType<typeof req>>();
 function getMetrics(s: ApiSettings) {
   const key = JSON.stringify([s.baseUrl, s.token]);
@@ -48,19 +67,23 @@ function getMetrics(s: ApiSettings) {
 }
 
 export const api = {
-  build: (s: ApiSettings, doc: PipelineDoc, replace = false) => req(s, 'POST', '/api/v1/pipeline/build', { ...doc, replace }),
+  build: (s: ApiSettings, doc: PipelineDoc, replace = false, versions?: Versions) =>
+    req(s, 'POST', '/api/v1/pipeline/build', { ...doc, replace, ...versions }),
   start: (s: ApiSettings, id: string) => req(s, 'POST', '/api/v1/pipeline/start', { id }),
   stop: (s: ApiSettings, id: string) => req(s, 'POST', '/api/v1/pipeline/stop', { id }),
   del: (s: ApiSettings, id: string) => req(s, 'DELETE', '/api/v1/pipeline/delete', { id }),
   list: (s: ApiSettings) => req(s, 'GET', '/api/v1/pipeline/list'),
   status: (s: ApiSettings, id: string, timeoutMs = 15000) => req(s, 'POST', '/api/v1/pipeline/status', { id }, timeoutMs),
-  saveConfig: (s: ApiSettings, doc: PipelineDoc) => req(s, 'POST', '/api/v1/pipeline/save-config', doc),
+  saveConfig: (s: ApiSettings, doc: PipelineDoc, versions?: Versions) =>
+    req(s, 'POST', '/api/v1/pipeline/save-config', { ...doc, ...versions }),
   getConfig: (s: ApiSettings, id: string, deployed = false) =>
-    req(s, 'GET', '/api/v1/pipeline/get-config?id=' + encodeURIComponent(id) + (deployed ? '&deployed=1' : '')),
+    req(s, 'GET', '/api/v1/pipeline/get-config?id=' + encodeURIComponent(id) + '&with_revision=1' + (deployed ? '&deployed=1' : '')),
   metrics: getMetrics,
+  resourceHistory: (s: ApiSettings, minutes: number) =>
+    req(s, 'GET', '/api/v1/metrics/history?minutes=' + minutes),
   health: (s: ApiSettings) => req(s, 'GET', '/health'),
   evidenceList: (s: ApiSettings, pipeline: string, params: {
-    limit?: number; offset?: number; kind?: string; q?: string; from?: number; to?: number;
+    limit?: number; offset?: number; category?: string; kind?: string; q?: string; from?: number; to?: number;
   } = {}) => {
     const qs = new URLSearchParams({ pipeline });
     for (const [key, value] of Object.entries(params)) {
@@ -151,13 +174,15 @@ export async function waitState(
   throw new Error(`等待管道 ${id} 状态超时，请刷新确认`);
 }
 
-export async function buildPipeline(s: ApiSettings, doc: PipelineDoc, replace: boolean) {
-  const r = await api.build(s, doc, replace);
+export async function buildPipeline(s: ApiSettings, doc: PipelineDoc, replace: boolean, versions?: Versions) {
+  const r = await api.build(s, doc, replace, versions);
   if (!r.ok) {
+    if (r.json?.code === 'revision_conflict') throw new ConfigConflict(r.json.error);
     if (r.status === 409) throw new Error('管道已存在或仍在处理其他请求，请刷新后重试');
     throw new Error(r.json?.detail || r.json?.error || `构建失败 (HTTP ${r.status})`);
   }
   if (r.status === 202) await waitState(s, doc.id, ['stopped']);
+  return r.json?.config_revision as string | undefined;
 }
 
 export async function startPipeline(s: ApiSettings, id: string) {

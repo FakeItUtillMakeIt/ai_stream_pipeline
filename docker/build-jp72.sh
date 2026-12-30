@@ -14,7 +14,11 @@ DOCKERFILE="${DOCKERFILE:-$REPO_ROOT/docker/Dockerfile.jp72}"
 # 暂存模型/mediamtx/测试视频到 docker/assets（不提交 git）
 "$REPO_ROOT/docker/stage-assets.sh"
 
-args=(build -f "$DOCKERFILE" -t "$IMAGE")
+revision=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+version=$(git -C "$REPO_ROOT" describe --tags --always --dirty 2>/dev/null || echo unknown)
+args=(build -f "$DOCKERFILE" -t "$IMAGE"
+      --label "org.opencontainers.image.revision=$revision"
+      --label "org.opencontainers.image.version=$version")
 [ -n "${JOBS:-}" ] && args+=(--build-arg "JOBS=$JOBS")
 [ -n "${CMAKE_ARGS:-}" ] && args+=(--build-arg "CMAKE_ARGS=$CMAKE_ARGS")
 [ -n "${NPM_REGISTRY:-}" ] && args+=(--build-arg "NPM_REGISTRY=$NPM_REGISTRY")

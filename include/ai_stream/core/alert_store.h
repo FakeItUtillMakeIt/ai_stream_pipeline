@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <nlohmann/json.hpp>
 
@@ -31,7 +32,11 @@ public:
     void init(const std::string& state_dir);
 
     // 追加/更新一条告警（record 需含 uid 或由本函数生成；proc 字段由确认接口维护）
-    void append(nlohmann::json record);
+    bool append(nlohmann::json record);
+
+    // 低频维护线程调用。清理过期切片和对应处理状态。
+    void maintain();
+    nlohmann::json storageHealth();
 
     // 仅合并已存在记录（uid 不存在返回 false，不创建 stub）——
     // 用于事件片段等回填，避免 cap 逐出后产生无 pipeline/type 的残记录。
@@ -56,22 +61,40 @@ public:
                               const std::string& pipeline, const std::string& type,
                               bool& truncated, size_t max_records = 200000);
 
-    // 每管道最近一条告警摘要：{ pipeline: {ts,type,level,count24h} }
+    // 每管道最近一条告警摘要：{ pipeline: {ts,type,level,count24h,countToday} }
     nlohmann::json recent();
 
 private:
     AlertStore() = default;
     void loadLocked();
+    void trackRecentLocked(const std::string& uid, const nlohmann::json& row, int64_t cutoff);
+    void compactProcLocked(const std::string& cutoff);
+    void trimCacheLocked();
+    bool writeProcLocked(const nlohmann::json& all);
+    void storageFailureLocked(const char* operation);
     bool persistProcLocked(const std::string& uid, const nlohmann::json& status);
     bool upsertLocked(const std::string& uid, const nlohmann::json& patch, bool existing_only);
     std::string uidOf(const nlohmann::json& r);
     std::string todayStr() const;                 // 本地 YYYYMMDD
     std::string currentEventsFileLocked();        // 当天文件(必要时按量切片 .N)，必要时轮转
-    void pruneOldLocked();                        // 删除超过保留天数的旧文件
+    std::string pruneOldLocked();                        // 删除超过保留天数的旧文件
 
     std::mutex m_;
     std::vector<nlohmann::json> recs_;          // 新→旧
     std::map<std::string, nlohmann::json> proc_;// uid -> {proc,note,by,ts}
+    struct Summary {
+        int64_t ts = 0;
+        std::string pipeline, type, level;
+    };
+    std::unordered_map<std::string, Summary> window_;
+    // 仅跟踪详情缓存和已处理告警实际所在的最新切片日期。
+    std::unordered_map<std::string, std::string> last_file_day_;
+    nlohmann::json recent_cache_;
+    int64_t recent_at_ = 0;
+    int64_t recent_until_ = 0;
+    bool proc_read_failed_ = false;
+    uint64_t storage_errors_ = 0;
+    bool event_failed_ = false, proc_failed_ = false, cleanup_failed_ = false;
     std::string state_dir_, proc_path_;
     std::string cur_date_;                       // 当前写入的日期串
     int64_t cur_slice_ = 0;                      // 当天第几个切片

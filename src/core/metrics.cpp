@@ -1,5 +1,6 @@
 // src/core/metrics.cpp
 #include "ai_stream/core/metrics.h"
+#include "metrics_json.h"
 #include "ai_stream/core/inference_scheduler.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 #include <algorithm>
@@ -12,7 +13,6 @@
 #include <sstream>
 #include <iomanip>
 #include <vector>
-#include <nlohmann/json.hpp>
 #if defined(__linux__)
 #include <dlfcn.h>
 #include <unistd.h>
@@ -360,14 +360,17 @@ void MetricsCollector::setStreamState(const std::string& pipeline_id, const std:
     auto& m = metrics_[makeKey(pipeline_id, node_name)];
     m.pipeline_id = pipeline_id;
     m.node_name = node_name;
-    if (state == "connecting") {
+    // 从连接成功开始计算新窗口，避免把离线等待时间计入首秒吞吐量。
+    if (state == "connecting" || (state == "connected" && m.stream_state != state)) {
         m.last_packet = {};
         m.last_fps_check = std::chrono::steady_clock::now();
         m.fps = 0;
         m.window_packets = 0;
+    }
+    if (state == "connecting") {
         m.reconnect_attempts = 0;
     }
-    if (state == "reconnecting") {
+    if (state == "reconnecting" || (state == "recovering" && m.stream_state != "reconnecting")) {
         ++m.consecutive_failures;
     } else if (state == "connecting" || state == "connected") {
         m.consecutive_failures = 0;
@@ -502,18 +505,33 @@ std::unordered_map<std::string, std::vector<NodeMetrics>> MetricsCollector::getA
 }
 
 MetricsCollector::SystemMetrics MetricsCollector::getSystemMetrics() const {
+    // 并发读取 JSON、Prometheus 和历史数据时，共用一秒内的主机采样。
+    // 与节点、推理和管道状态分开，启停和断流仍然立即可见。
+    using Clock = std::chrono::steady_clock;
+    static std::mutex hostMutex;
+    static Clock::time_point nextSample;
+    static SystemMetrics host;
+    static const auto model = readDeviceModel();
     SystemMetrics s;
+    {
+        std::lock_guard<std::mutex> lock(hostMutex);
+        const auto now = Clock::now();
+        if (now >= nextSample) {
+            readSystemMemory(host.memory_total_mb, host.memory_used_mb);
+            readDiskUsage(host.disk_total_gb, host.disk_used_gb);
+            host.cpu_cores = readCpuCores();
+            host.uptime_s = readUptimeSeconds();
+            nextSample = now + std::chrono::seconds(1);
+        }
+        s = host;
+    }
+    s.device_model = model;
     s.gpu_memory_mb = gpu_memory_mb_.load();
     s.gpu_memory_total_mb = gpu_memory_total_mb_.load();
     s.gpu_util_percent = gpu_util_percent_.load();
     s.cpu_usage_percent = cpu_usage_percent_.load();
     s.process_cpu_percent = process_cpu_percent_.load();
     s.memory_mb = memory_mb_.load();
-    readSystemMemory(s.memory_total_mb, s.memory_used_mb);
-    readDiskUsage(s.disk_total_gb, s.disk_used_gb);
-    s.cpu_cores = readCpuCores();
-    s.uptime_s = readUptimeSeconds();
-    s.device_model = readDeviceModel();
     s.active_pipelines = active_pipelines_.load();
     s.total_pipelines = total_pipelines_.load();
     return s;
@@ -536,9 +554,13 @@ void MetricsCollector::resetAll() {
 }
 
 std::string MetricsCollector::formatJson() const {
+    return metricsSnapshot(*this).dump(2);
+}
+
+nlohmann::json metricsSnapshot(const MetricsCollector& collector) {
     nlohmann::json j;
-    auto all = getAllMetrics();
-    auto sys = getSystemMetrics();
+    auto all = collector.getAllMetrics();
+    auto sys = collector.getSystemMetrics();
 
     nlohmann::json pipelines_json = nlohmann::json::object();
     for (const auto& [pid, nodes] : all) {
@@ -565,10 +587,10 @@ std::string MetricsCollector::formatJson() const {
                 {"consecutive_failures", m.consecutive_failures}
             });
         }
-        pipelines_json[pid] = nodes_json;
+        pipelines_json[pid] = std::move(nodes_json);
     }
 
-    j["pipelines"] = pipelines_json;
+    j["pipelines"] = std::move(pipelines_json);
     j["system"] = {
         {"gpu_memory_mb", sys.gpu_memory_mb},
         {"gpu_memory_total_mb", sys.gpu_memory_total_mb},
@@ -588,7 +610,7 @@ std::string MetricsCollector::formatJson() const {
     };
     j["inference"] = InferenceScheduler::instance().snapshot();
 
-    return j.dump(2);
+    return j;
 }
 
 std::string MetricsCollector::formatPrometheus() const {
@@ -672,6 +694,14 @@ std::string MetricsCollector::formatPrometheus() const {
             oss << "ai_stream_inference_actual_fps{pipeline=\"" << epid
                 << "\",node=\"" << enode << "\"} "
                 << n.value("actual_fps", 0.0) << "\n";
+        }
+        oss << "\n# HELP ai_stream_inference_ingress_p95_ms Recent source to inference completion P95 (ms)\n"
+            << "# TYPE ai_stream_inference_ingress_p95_ms gauge\n";
+        for (const auto& n : sched.at("nodes")) {
+            if (!n.value("ingress_samples", 0ULL)) continue;
+            oss << "ai_stream_inference_ingress_p95_ms{pipeline=\"" << escapePromLabel(n.value("pipeline", ""))
+                << "\",node=\"" << escapePromLabel(n.value("node", "")) << "\"} "
+                << n.value("ingress_p95_ms", 0.0) << "\n";
         }
         oss << "\n# HELP ai_stream_inference_skipped_total Total frames skipped by inference scheduler\n";
         oss << "# TYPE ai_stream_inference_skipped_total counter\n";

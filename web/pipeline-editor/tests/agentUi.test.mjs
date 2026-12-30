@@ -21,7 +21,7 @@ const theme = read('styles/theme.css');
 assert.match(
   css,
   /\.agent-ball\s*\{\s*position:\s*fixed;\s*right:\s*24px;\s*bottom:\s*24px;/,
-  '悬浮球必须固定在右下角 24px',
+  '悬浮球默认位置应距离右下角 24px',
 );
 assert.match(
   css,
@@ -56,15 +56,8 @@ for (const [name, source] of [
 
 // ===== 标题 / 角色 / 会话 / 上下文 / 快捷提示 =====
 assert.ok(panel.includes('Sevnce AI Pipe 助手'), '抽屉标题必须精确');
-assert.ok(panel.includes('localStorage'), '会话历史必须持久化到 localStorage');
-assert.match(panel, /localStorage\.setItem\(CHAT_KEY/, '会话历史必须写入 localStorage');
-assert.match(panel, /localStorage\.removeItem\(CHAT_KEY\)/, '新对话必须清除 localStorage 历史');
-assert.ok(panel.includes('CHAT_MAX_MESSAGES'), '持久化历史必须有条数上限');
-assert.match(
-  panel,
-  /persistChat\(fingerprint, sessionId, messages\)/,
-  '消息变化时必须自动持久化',
-);
+assert.ok(panel.includes('历史会话'), '助手必须提供会话切换入口');
+assert.match(panel, /persistHistory\(fingerprint, role, history\)/, '会话列表必须按账户和角色保存');
 assert.ok(panel.includes('QUICK_PROMPTS'), '缺少角色化快捷提示');
 assert.ok(panel.includes('contextForView'), '必须用 contextForView 生成上下文');
 assert.ok(panel.includes('expires_at'), '确认卡必须按 expires_at 计时');
@@ -81,8 +74,8 @@ assert.ok(ball.includes("role === 'anon'"), '匿名角色不得渲染悬浮球')
 assert.ok(app.includes('const agentBall'), 'App 必须共享一个 agentBall');
 assert.equal(
   (app.match(/\{agentBall\}/g) || []).length,
-  5,
-  '悬浮球必须挂载到 wall/impl/alerts/preview/editor 五个业务视图',
+  3,
+  '悬浮球必须挂载到 大屏、实施台与告警中心共用外壳、编辑器三个挂载点',
 );
 const loginReturn = app.slice(app.indexOf('authEnabled && role'));
 assert.ok(
@@ -124,7 +117,7 @@ assert.ok(cards.includes('evidence_expired'), '报告卡必须展示证据过期
 assert.ok(cards.includes('evidence_expired_reason'), '报告卡必须展示证据过期原因');
 assert.ok(cards.includes('evidence'), '报告卡必须展示证据摘要');
 assert.ok(cards.includes('models_endpoint_unavailable'), '算法卡必须展示模型目录降级');
-assert.ok(cards.includes('tab=evidence'), '证据行必须链接到预览证据页');
+assert.ok(cards.includes('tab=evidence'), '证据行必须链接到告警中心证据库');
 assert.ok(!cards.includes('dangerouslySetInnerHTML'));
 
 // 未知类型必须有安全兜底
@@ -184,6 +177,53 @@ const require = createRequire(import.meta.url);
 const state = require('/tmp/opencode/agentUiState.test.cjs');
 const cardsMod = require('/tmp/opencode/agentUiCards.test.cjs');
 
+// Exercise the old single-chat cache, role isolation and storage bounds without a browser.
+const bundle = await build({
+  entryPoints: ['src/components/agentHistory.ts'], bundle: true,
+  platform: 'node', format: 'esm', write: false,
+});
+const { readHistory, persistHistory, appendMessage, chatFingerprint } = await import(
+  'data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64')
+);
+const storage = new Map();
+globalThis.localStorage = {
+  getItem: key => storage.get(key) ?? null,
+  setItem: (key, value) => storage.set(key, value),
+  removeItem: key => storage.delete(key),
+};
+const fp = chatFingerprint({ baseUrl: '/demo', token: 'private-user-token' });
+const firstMessage = { role: 'user', text: '查询在线态势' };
+storage.set('agentChat', JSON.stringify({
+  version: 1, fingerprint: fp, sessionId: 'legacy', messages: [null, firstMessage],
+}));
+assert.equal(readHistory('other', 'dev').chats.length, 0);
+const migrated = readHistory(fp, 'dev');
+assert.equal(migrated.chats[0].sessionId, 'legacy');
+assert.equal(migrated.chats[0].title, firstMessage.text);
+persistHistory(fp, 'dev', migrated);
+assert.equal(storage.has('agentChat'), false);
+assert.equal(readHistory(fp, 'impl').chats.length, 0);
+assert.equal(readHistory(fp, 'dev').active, migrated.active);
+let log = migrated;
+for (let i = 0; i < 22; i++) {
+  log = appendMessage({ ...log, active: 0 }, firstMessage, 10, 's' + i);
+}
+assert.equal(log.chats.length, 20);
+assert.equal(new Set(log.chats.map(chat => chat.id)).size, 20);
+for (let i = 0; i < 62; i++) log = appendMessage(log, firstMessage, 20);
+assert.equal(log.chats[0].messages.length, 60);
+log = appendMessage(log, { role: 'assistant', text: '结果', cards: [
+  { type: 'report', data: '测'.repeat(200000) },
+] }, 21);
+persistHistory(fp, 'dev', log);
+const stored = [...storage.values()][0];
+assert(Buffer.byteLength(stored) <= 512 * 1024 && !stored.includes('private-user-token'));
+assert.equal(readHistory(fp, 'dev').chats[0].messages.at(-1).text, '结果');
+assert.equal(log.chats[0].messages.at(-1).cards.length, 1);
+persistHistory(fp, 'dev', { active: 0, chats: [] });
+assert.equal(readHistory(fp, 'dev').chats.length, 0);
+delete globalThis.localStorage;
+
 // healthUsable：必须同时 ok/enabled/tool_calling，缺失/未知一律失败关闭。
 const usable = (over = {}) => ({
   ok: true,
@@ -196,6 +236,8 @@ const usable = (over = {}) => ({
   ...over,
 });
 assert.equal(state.healthUsable(usable()), true);
+assert.equal(state.healthUsable(usable({ backend: 'unreachable' })), false);
+assert.equal(state.healthUsable(usable({ llm: 'unconfigured' })), false);
 assert.equal(state.healthUsable(null), false);
 assert.equal(state.healthUsable(undefined), false);
 assert.equal(state.healthUsable(usable({ ok: false })), false);
@@ -446,8 +488,8 @@ assert.ok(rendered.includes('证据已过期：查询范围超出证据保留期
 assert.ok(rendered.includes('证据摘要'), '报告卡必须渲染证据摘要');
 assert.ok(rendered.includes('模型目录接口不可用'), '算法卡必须渲染模型目录降级提示');
 assert.ok(
-  rendered.includes('href="#/preview?id=p%201&amp;tab=evidence"'),
-  '证据行必须链接到编码后的预览证据页',
+  rendered.includes('href="#/alerts?pipeline=p%201&amp;tab=evidence"'),
+  '证据行必须链接到编码后的告警中心证据库',
 );
 assert.ok(
   !rendered.includes('href="javascript:'),

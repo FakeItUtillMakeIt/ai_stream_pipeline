@@ -31,6 +31,7 @@ export default defineConfig(({ mode }) => {
         '/api': apiTarget,
         '/agent': apiTarget,   // 走 C++ /agent 代理，与生产同路径
         '/health': apiTarget,
+        '/ready': apiTarget,
         '/live': liveTarget,
       },
     },

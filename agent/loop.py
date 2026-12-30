@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 from .audit import summarize_args, summarize_tool_result
 from .backend import BackendClient
 from .config import AgentConfig
-from .llm import LLMError, ToolCall
+from .llm import LLMClient, LLMError, ToolCall
 from .prompts import build_system_prompt
 from .redact import redact_obj, redact_tool_name
 from .sessions import Session
@@ -169,7 +169,10 @@ class AgentLoop:
             model_turns += 1
 
             try:
-                turn = await self.llm.chat(messages, tools)
+                if isinstance(self.llm, LLMClient):
+                    turn = await self.llm.chat(messages, tools, session_id=session.session_id)
+                else:
+                    turn = await self.llm.chat(messages, tools)
             except LLMError as exc:
                 reply = (
                     LLM_TIMEOUT_REPLY

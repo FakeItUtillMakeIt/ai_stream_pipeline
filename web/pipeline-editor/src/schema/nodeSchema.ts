@@ -48,7 +48,8 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       url: { type: 'string', label: 'RTSP地址', required: true, hint: 'rtsp://...' },
       skip_frames: { type: 'int', label: '抽帧间隔', default: 1, min: 1, hint: '解码后每 N 帧输出一帧，1 表示全帧输出。' },
       io_timeout_ms: { type: 'int', label: '视频超时 (ms)', default: 10000, min: 500, max: 300000, hint: '连接、探测或等待有效视频的超时。建议大于摄像头的关键帧间隔。' },
-      reconnect_attempts: { type: 'int', label: '断流重试次数', default: 10, min: -1, max: 1000000, hint: '启动成功后生效。-1 持续重试，0 断流即结束。收到关键帧后重置次数。' },
+      reconnect_attempts: { type: 'int', label: '断流重试次数', default: 10, min: -1, max: 1000000, hint: '启动成功后生效。-1 持续重试，0 跳过常规重试。收到关键帧后重置次数。' },
+      recovery_interval_s: { type: 'int', label: '自动恢复间隔 (秒)', default: 0, min: 0, max: 3600, hint: '0 关闭。开启后即使启动时离线或重试耗尽，也保持管道运行并定期尝试拉流。建议 30 秒。' },
     },
   },
   file_source: {
@@ -269,7 +270,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
     label: 'RTMP推流', category: 'sink', color: '#e80',
     fields: {
       output_url: { type: 'string', label: '推流地址', required: true, hint: 'rtmp://...' },
-      play_url: { type: 'string', label: '播放地址(HLS)', hint: '示例 mediamtx HLS: http://<IP>:8888/live/<stream>/index.m3u8 ｜ 预览页当前支持 HLS(.m3u8) 与 mp4；WHEP/WebRTC 暂未接入' },
+      play_url: { type: 'string', label: '播放地址(HLS)', hint: '示例 mediamtx HLS: http://<IP>:8888/live/<stream>/index.m3u8 ｜ 管道详情支持 HLS(.m3u8) 与 mp4；WHEP/WebRTC 暂未接入' },
       io_timeout_ms: { type: 'int', label: '推流超时 (ms)', default: 5000, min: 500, max: 300000, hint: '限制 RTMP 连接和单次写入的等待时间。超时后自动重连，本地录像继续接收编码帧。' },
       encoder: { type: 'enum', label: '编码器', values: ['libx264', 'h264_nvenc', 'auto'] },
       bitrate: { type: 'int', label: '码率(kbps)', default: 4000 },
@@ -320,6 +321,8 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       image_field: { type: 'string', label: '图片字段名', default: 'snapshot_base64' },
       image_max_side: { type: 'int', label: '图片下采样(0=原样)', default: 0 },
       timeout_ms: { type: 'int', label: '超时(ms)', default: 3000 },
+      retries: { type: 'int', label: '快速重试次数', default: 1, min: 0, hint: '0 表示只发送一次，同时关闭延迟补发。' },
+      replay: { type: 'bool', label: '失败后延迟补发', default: true, hint: '网络异常、HTTP 408、429 或 5xx 时自动补发，最长保留 24 小时。' },
       source: { type: 'string', label: '来源标识', default: 'ai_stream' },
     },
   },

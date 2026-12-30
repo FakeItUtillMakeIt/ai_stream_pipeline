@@ -329,7 +329,7 @@ void DetectionInferNode::flushBatch() {
         for (size_t idx : run_indices) run_frames.push_back(batch_[idx].frame);
 
         std::vector<std::shared_ptr<core::InferenceResultPacket>> run_results;
-        auto t0 = std::chrono::high_resolution_clock::now();
+        auto t0 = std::chrono::steady_clock::now();
         try {
             if (batch_worker_) {
                 run_results = batch_worker_->submit(std::move(run_frames));
@@ -340,16 +340,24 @@ void DetectionInferNode::flushBatch() {
             // submit 超时或 worker 内推理异常：本轮结果不可用，保留上一轮缓存。
             LOG_ERROR_FMT("[DetectionInfer] Shared batch inference failed: {}", e.what());
         }
-        auto t1 = std::chrono::high_resolution_clock::now();
+        auto t1 = std::chrono::steady_clock::now();
         batch_infer_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
 
         const size_t mapped = std::min(run_indices.size(), run_results.size());
         for (size_t i = 0; i < mapped; ++i) {
             ordered[run_indices[i]] = std::move(run_results[i]);
         }
-        core::InferenceScheduler::instance().reportInference(
-            pid, name_,
-            static_cast<double>(batch_infer_ms) / static_cast<double>(run_indices.size()));
+        if (scheduler_registered_) {
+            const double per_frame_ms = batch_infer_ms / run_indices.size();
+            for (const size_t idx : run_indices) {
+                const auto& result = ordered[idx];
+                const bool success = result && !result->inference_failed && !result->inference_skipped;
+                const auto ingress = batch_[idx].frame->ingress_time;
+                const auto age = ingress == std::chrono::steady_clock::time_point{} ? -1.0
+                    : std::chrono::duration<double, std::milli>(t1 - ingress).count();
+                core::InferenceScheduler::instance().reportInference(pid, name_, per_frame_ms, age, success);
+            }
+        }
     }
 
     if (batch_worker_ && scheduler_registered_) {
@@ -418,6 +426,7 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
         if (propagate_failure) {
             throw std::runtime_error(message);
         }
+        for (auto& result : results) result->inference_failed = true;
         return results;
     };
 
@@ -490,6 +499,7 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
                     (frames[b]->mat && !frames[b]->mat->empty() && frames[b]->mat->type() == CV_32FC3)) {
                     cpu_indices.push_back(b);
                 } else {
+                    results[b]->inference_failed = true;
                     LOG_WARN_FMT("[DetectionInfer] Frame[{}] invalid for CPU path", b);
                 }
             }
@@ -730,6 +740,7 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
                         ++slot;
                         continue;
                     }
+                    results[b]->inference_failed = true;
                     LOG_WARN_FMT("[DetectionInfer] NV12 infer failed for frame {}", b);
                     if (propagate_failure) {
                         return batchFailure("NV12 infer failed for frame " +
@@ -740,10 +751,12 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
             }
             if (!(frames[b]->mat && !frames[b]->mat->empty() &&
                   frames[b]->mat->type() == CV_32FC3)) {
+                results[b]->inference_failed = true;
                 continue;
             }
             const cv::Mat& m = *frames[b]->mat;
             if (m.cols != input_width_ || m.rows != input_height_) {
+                results[b]->inference_failed = true;
                 LOG_WARN_FMT("[DetectionInfer] Frame[{}] size {}x{} != model input {}x{}, skip",
                              b, m.cols, m.rows, input_width_, input_height_);
                 continue;
@@ -827,6 +840,7 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
             // 保留原始异常类型/消息，让 SharedBatchWorker 失败整批请求。
             throw;
         }
+        for (auto& result : results) result->inference_failed = true;
         LOG_ERROR_FMT("[DetectionInfer] Batch inference exception: {}", e.what());
     }
 

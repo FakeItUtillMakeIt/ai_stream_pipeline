@@ -1,3 +1,5 @@
+import { startPolling } from '../api/request';
+import type { ResourceSummary } from '../api/resources';
 import { streamHealth } from '../api/streamHealth';
 import { useEffect, useState } from 'react';
 import { ApiSettings, api } from '../api/client';
@@ -25,15 +27,29 @@ export interface InferNodeStat {
   role: string;
   targetFps: number;
   actualFps: number;
+  admittedFps?: number;
+  failedCount?: number;
+  ingressP95?: number;
   skipFps: number;
+}
+
+/** 可达目标同时受输入量与调度预算限制。旧服务只提供预算。 */
+export function attainableFps(node: InferNodeStat): number {
+  if (node.admittedFps == null) return node.targetFps;
+  const input = node.admittedFps + node.skipFps;
+  return Math.min(node.targetFps || input, input);
 }
 
 export interface PipelineRuntime {
   /** rtmp_sink 节点 FPS；无 sink 节点（纯分析管线）时为 undefined */
   mediaFps?: number;
   stream?: ReturnType<typeof streamHealth>;
-  /** AI 实际推理 FPS：调度器各节点 actual_fps 之和（shouldRun 放行=实际
-   *  执行；采样决策透传修复后无双重计数）；无调度节点 undefined */
+  sourceOnline?: boolean;
+  sourceFps?: number;
+  retries?: number;
+  loss?: number;
+  latency?: number;
+  /** 各调度节点成功完成的推理帧率之和。 */
   aiFps?: number;
   /** 该管线全部受调度节点（检测/姿态/行为…）的调度状态 */
   ai: InferNodeStat[];
@@ -45,6 +61,7 @@ export interface PipelineRuntime {
 export interface RuntimeStats {
   encoder?: EncoderState;
   system?: any;
+  resources?: ResourceSummary;
   pipelines: Record<string, PipelineRuntime>;
   inferNodes: InferNodeStat[];
   batchWorkers: any[];
@@ -113,6 +130,7 @@ export function mapMetrics(mt: any): RuntimeStats {
   const out: RuntimeStats = { pipelines: {}, inferNodes: [], batchWorkers: [] };
   if (!mt || typeof mt !== 'object') return out;
   out.system = mt.system;
+  out.resources = mt.resources;
   if (mt.encoder && typeof mt.encoder === 'object') {
     out.encoder = {
       hw_used: num(mt.encoder.hw_used),
@@ -129,6 +147,9 @@ export function mapMetrics(mt: any): RuntimeStats {
     role: String(n.role ?? 'stream'),
     targetFps: num(n.target_fps),
     actualFps: num(n.actual_fps),
+    admittedFps: validMetric(n.admitted_fps) ? n.admitted_fps : undefined,
+    failedCount: validMetric(n.failed_count) ? n.failed_count : undefined,
+    ingressP95: n.ingress_samples > 0 && validMetric(n.ingress_p95_ms) ? n.ingress_p95_ms : undefined,
     skipFps: num(n.skip_fps),
   }));
   out.inferNodes = nodes;
@@ -137,11 +158,22 @@ export function mapMetrics(mt: any): RuntimeStats {
   const pipes = mt.pipelines && typeof mt.pipelines === 'object' ? mt.pipelines : {};
   for (const [id, list] of Object.entries(pipes)) {
     const ai = nodes.filter((n) => n.pipeline === id);
+    const rows = Array.isArray(list) ? list.filter(Boolean) : [];
+    const streams = rows.filter(n => n.type === 'rtsp_source' || n.type === 'rtmp_sink');
+    const source = streams.find(n => n.type === 'rtsp_source');
+    const total = streams.reduce((s, n) => s + num(n.total_packets), 0);
+    const drops = streams.reduce((s, n) => s + num(n.dropped_packets), 0);
+    const latencies = rows.map(n => n.avg_latency_ms ?? n.latency_ms?.avg).filter(validMetric);
     out.pipelines[id] = {
+      sourceFps: validMetric(source?.fps) ? source.fps : undefined,
+      retries: streams.some(n => validMetric(n.reconnect_attempts))
+        ? streams.reduce((s, n) => s + num(n.reconnect_attempts), 0) : undefined,
+      loss: total + drops > 0 ? 100 * drops / (total + drops) : undefined,
+      latency: latencies.length ? Math.max(...latencies) : undefined,
       stream: streamHealth(list),
+      sourceOnline: Array.isArray(list)
+        ? streamHealth(list.filter(n => n?.type === 'rtsp_source'))?.ok : undefined,
       mediaFps: pickSinkFps(list as any[]),
-      // AI 实际推理速率 = 调度器各节点 actual_fps 之和（shouldRun 放行即
-      // 实际执行；采样决策透传修复后不再双重计数）。无调度节点 → undefined。
       aiFps: ai.length ? ai.reduce((s, n) => s + n.actualFps, 0) : undefined,
       ai,
       encoder: deriveEncoderBadge(id, true, out.encoder),
@@ -155,24 +187,17 @@ export function mapMetrics(mt: any): RuntimeStats {
 
 // 模块级共享轮询：多个组件挂载同一 settings 时只开一个定时器。
 type Listener = (s: RuntimeStats) => void;
-interface SharedPoll { timer: number; pending: boolean; subs: Set<Listener>; last: RuntimeStats }
+interface SharedPoll { stop: () => void; subs: Set<Listener>; last: RuntimeStats }
 const pollers = new Map<string, SharedPoll>();
 
-function fetchInto(key: string, settings: ApiSettings) {
-  const poll = pollers.get(key);
-  if (!poll || poll.pending) return;
-  poll.pending = true;
-  api.metrics(settings)
-    .then((r) => {
-      const stats = r.ok ? mapMetrics(r.json) : { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求失败' };
-      poll.last = stats;
-      poll.subs.forEach((fn) => fn(stats));
-    })
-    .catch(() => {
-      poll.last = { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求异常' };
-      poll.subs.forEach((fn) => fn(poll.last));
-    })
-    .finally(() => { poll.pending = false; });
+async function fetchInto(poll: SharedPoll, settings: ApiSettings) {
+  try {
+    const r = await api.metrics(settings);
+    poll.last = r.ok ? mapMetrics(r.json) : { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求失败' };
+  } catch {
+    poll.last = { pipelines: {}, inferNodes: [], batchWorkers: [], error: 'metrics 请求异常' };
+  }
+  poll.subs.forEach(fn => fn(poll.last));
 }
 
 export function useRuntimeStats(s: ApiSettings, intervalMs = 2000): RuntimeStats {
@@ -182,9 +207,10 @@ export function useRuntimeStats(s: ApiSettings, intervalMs = 2000): RuntimeStats
   useEffect(() => {
     let poll = pollers.get(key);
     if (!poll) {
-      poll = { pending: false, timer: window.setInterval(() => fetchInto(key, s), intervalMs), subs: new Set(), last: { pipelines: {}, inferNodes: [], batchWorkers: [] } };
+      const shared: SharedPoll = { stop: () => {}, subs: new Set(), last: { pipelines: {}, inferNodes: [], batchWorkers: [] } };
+      shared.stop = startPolling(() => fetchInto(shared, s), intervalMs);
+      poll = shared;
       pollers.set(key, poll);
-      fetchInto(key, s);
     }
     poll.subs.add(setStats);
     setStats(poll.last);
@@ -192,7 +218,7 @@ export function useRuntimeStats(s: ApiSettings, intervalMs = 2000): RuntimeStats
     return () => {
       p.subs.delete(setStats);
       if (p.subs.size === 0) {
-        window.clearInterval(p.timer);
+        p.stop();
         pollers.delete(key);
       }
     };

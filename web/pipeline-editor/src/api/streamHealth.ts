@@ -1,5 +1,5 @@
 const labels = {
-  failed: '连接失败', reconnecting: '重连中', stalled: '无数据',
+  failed: '连接失败', recovering: '等待恢复', reconnecting: '重连中', stalled: '无数据',
   stopped: '已停止', connecting: '连接中', connected: '已连接',
 };
 const priority = Object.keys(labels);
@@ -23,5 +23,5 @@ export function streamHealth(nodes: unknown) {
   const first = streams[0];
   const ok = first.stream_state === 'connected';
   const label = ok && streams.length > 1 ? '流已连接' : describe(first);
-  return { label, detail, ok };
+  return { label, detail, ok, state: first.stream_state as string };
 }

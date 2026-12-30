@@ -314,6 +314,11 @@ TEST(SharedBatchWorkerTest, SnapshotReportsAverages) {
     EXPECT_EQ(snap.value("batches", 0ULL), 1ULL);
     EXPECT_EQ(snap.value("frames", 0ULL), 2ULL);
     EXPECT_DOUBLE_EQ(snap.value("avg_batch", 0.0), 2.0);
+    EXPECT_EQ(snap.at("recent_batches"), 1);
+    EXPECT_EQ(snap.at("recent_avg_batch"), 2);
+    EXPECT_EQ(snap.at("recent_p95_wait_ms"), snap.at("avg_wait_ms"));
+    EXPECT_EQ(snap.at("recent_p95_infer_ms"), snap.at("avg_infer_ms"));
+    EXPECT_EQ(snap.at("failed_batches"), 0);
     EXPECT_GE(snap.value("avg_wait_ms", -1.0), 0.0);
     EXPECT_GE(snap.value("avg_infer_ms", -1.0), 0.0);
 }
@@ -479,7 +484,10 @@ TEST(SharedBatchWorkerTest, PrometheusUsesModelLabel) {
         EXPECT_EQ(line.rfind("ai_stream_batch_worker_", 0), 0u) << line;
         ++lines;
     }
-    EXPECT_EQ(lines, 5u);
+    EXPECT_EQ(lines, 8u);
+    EXPECT_NE(text.find("ai_stream_batch_worker_recent_p95_wait_ms{" + label + "}"), std::string::npos);
+    EXPECT_NE(text.find("ai_stream_batch_worker_recent_p95_infer_ms{" + label + "}"), std::string::npos);
+    EXPECT_NE(text.find("ai_stream_batch_worker_failed_batches_total{" + label + "} 0"), std::string::npos);
 }
 
 // ============================================================
@@ -574,6 +582,9 @@ TEST(SharedBatchWorkerPoolTest, PrometheusMetadataEmittedOnceWithoutWorkers) {
              "ai_stream_batch_worker_avg_batch",
              "ai_stream_batch_worker_avg_wait_ms",
              "ai_stream_batch_worker_avg_infer_ms",
+             "ai_stream_batch_worker_recent_p95_wait_ms",
+             "ai_stream_batch_worker_recent_p95_infer_ms",
+             "ai_stream_batch_worker_failed_batches_total",
          }) {
         const std::string name(metric);
         EXPECT_EQ(countOccurrences(text, "# HELP " + name + " "), 1u) << name;

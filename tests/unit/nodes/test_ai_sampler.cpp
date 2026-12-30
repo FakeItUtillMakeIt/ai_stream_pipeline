@@ -120,6 +120,7 @@ TEST(AiSamplerTest, PreprocessBypassesDecidedSkipForCpuBgr) {
     auto sampled = makeFrame(1);
     sampled->ai_sample_decided = true;
     sampled->ai_sample = true;
+    sampled->ingress_time = std::chrono::steady_clock::now();
     sampled->mat = std::make_shared<cv::Mat>(128, 128, CV_8UC3, cv::Scalar(0, 0, 0));
     sampled->width = 128;
     sampled->height = 128;
@@ -132,6 +133,7 @@ TEST(AiSamplerTest, PreprocessBypassesDecidedSkipForCpuBgr) {
     EXPECT_EQ(out->width, 640);
     EXPECT_EQ(out->height, 640);
     EXPECT_EQ(out->source_mat, sampled->mat);
+    EXPECT_EQ(out->ingress_time, sampled->ingress_time);
     if (out->is_gpu) {
         // NPP 将缩放后的张量写入显存，mat 保留输入的 BGR 原图。
         EXPECT_EQ(out->mat, sampled->mat);
@@ -199,5 +201,43 @@ TEST(AiSamplerTest, RepeatedZeroTimestampsStillRespectSamplingInterval) {
     EXPECT_FALSE(sample());
     EXPECT_FALSE(sample(50040));
     EXPECT_TRUE(sample(50140));
+    scheduler.reset();
+}
+
+TEST(AiSamplerTest, AdvancingPtsAfterAStallKeepsSampling) {
+    auto& scheduler = core::InferenceScheduler::instance();
+    scheduler.reset();
+    scheduler.registerNode("", "det", 1, 50, 1);
+    scheduler.tick(1000, 100, 8000, 10, 100, 16);
+    struct Sampler : AiSamplerNode { using AiSamplerNode::processPacket; };
+    Sampler sampler;
+    ASSERT_TRUE(sampler.configure("sampler", {{"detector_node", "det"}}));
+    for (auto pts : {1000, 1000, 1001}) {
+        auto frame = makeFrame(0);
+        frame->timestamp_ms = pts;
+        sampler.processPacket(frame);
+        EXPECT_TRUE(frame->ai_sample);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    scheduler.reset();
+}
+
+TEST(AiSamplerTest, ReorderedBFrameTimestampsDoNotInflateSamplingRate) {
+    auto& scheduler = core::InferenceScheduler::instance();
+    scheduler.reset();
+    scheduler.registerNode("", "det", 1, 2, 1);
+    scheduler.tick(1000, 100, 8000, 10, 100, 16);
+    struct Sampler : AiSamplerNode { using AiSamplerNode::processPacket; };
+    Sampler sampler;
+    ASSERT_TRUE(sampler.configure("sampler", {{"detector_node", "det"}}));
+    int admitted = 0;
+    for (int group = 0; group < 25; ++group) {
+        for (int offset : {0, 3, 1, 2}) {
+            auto frame = makeFrame(group * 4 + offset);
+            sampler.processPacket(frame);
+            if (frame->ai_sample) ++admitted;
+        }
+    }
+    EXPECT_EQ(admitted, 8);
     scheduler.reset();
 }

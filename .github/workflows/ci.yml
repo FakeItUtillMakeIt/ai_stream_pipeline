@@ -90,3 +90,26 @@ jobs:
           pip install -e "./agent[dev]"
       - name: Test
         run: pytest agent/tests -v
+      - name: Check runtime inspection and GPU soak test logic
+        run: python3 tests/smoke/test_production_tools.py
+      - name: Check JP72 deployment and rollback with a simulated Docker CLI
+        run: python3 tests/smoke/deploy_jp72.py
+
+  web:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: web/pipeline-editor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/pipeline-editor/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test:unit
+      - run: npm run build
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run test:browser

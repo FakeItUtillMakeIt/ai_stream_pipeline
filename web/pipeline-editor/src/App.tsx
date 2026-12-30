@@ -8,12 +8,11 @@ import '@xyflow/react/dist/style.css';
 import Palette from './components/Palette';
 import PropertyPanel from './components/PropertyPanel';
 import PipelineNode from './components/PipelineNode';
-import PreviewView from './components/PreviewView';
-import type { PreviewTab } from './components/PreviewView';
+import AlertCenter from './components/AlertCenter';
+import { startPolling } from './api/request';
+import { detailsLink, parseRoute, type NavView } from './api/navigation';
 import GlobalNav from './components/GlobalNav';
-import type { NavView } from './components/GlobalNav';
 import ImplConsole from './components/ImplConsole';
-import AlertsView from './components/AlertsView';
 import WallView from './components/WallView';
 import LoginView from './components/LoginView';
 import AgentBall from './components/AgentBall';
@@ -23,7 +22,7 @@ import { toFlow, fromFlow } from './graph/flow';
 import { layoutDAG } from './graph/layout';
 import { validate, hasErrors, Issue } from './graph/validation';
 import { PipelineDoc, NodeDef, detectOverrides, Overrides, TemplateDef } from './types';
-import { api, ApiSettings, buildPipeline, startPipeline, stopPipeline, listPipelines, resolveWhoami } from './api/client';
+import { api, ApiSettings, ConfigConflict, editVersions, Versions, buildPipeline, startPipeline, stopPipeline, listPipelines, resolveWhoami } from './api/client';
 
 const nodeTypes = { pipelineNode: PipelineNode };
 
@@ -33,25 +32,6 @@ interface LogEntry { ts: string; level: LogLevel; msg: string; }
 interface SrvInfo { running: boolean; state: string; }
 
 const sig = (d: unknown) => JSON.stringify(d);
-
-// URL(hash) 入口：#/impl=实施台，#/preview=预览，#/alerts=告警记录，其余=研发编辑器
-type ViewName = 'editor' | 'preview' | 'impl' | 'wall' | 'alerts';
-function hashPath(): string {
-  const raw = (location.hash || '').replace(/^#\/?/, '');
-  return raw.split('?')[0].toLowerCase();
-}
-function hashParams(): URLSearchParams {
-  const raw = (location.hash || '').replace(/^#\/?/, '');
-  return new URLSearchParams(raw.split('?')[1] || '');
-}
-function viewFromHash(): ViewName {
-  const h = hashPath();
-  if (h.includes('impl')) return 'impl';
-  if (h.includes('wall')) return 'wall';
-  if (h.includes('preview')) return 'preview';
-  if (h.includes('alert')) return 'alerts';
-  return 'editor';
-}
 
 // 深替换：把所有等于 oldId 的字符串值/对象键改成 newId（节点改名后修正引用）
 function replaceRefs(v: any, oldId: string, newId: string): any {
@@ -90,19 +70,17 @@ function Editor() {
   const logRef = useRef<HTMLDivElement>(null);
 
   const [status, setStatus] = useState<Status>('waiting');
-  const [view, setView] = useState<ViewName>(viewFromHash);
-  const [previewId, setPreviewId] = useState('');
-  const [previewTab, setPreviewTab] = useState<PreviewTab | undefined>(undefined);
-  const [previewFrom, setPreviewFrom] = useState<'editor' | 'impl'>('editor');
-  // 子视图（预览/告警）回传的实时选中项；URL 查询串用 replaceState 更新，
-  // 父组件收不到 hashchange，因此需要显式回调。每次切换视图换一个 token，
-  // 防止上次访问残留的选中项覆盖本次导航目标/深链接。
-  const agentViewToken = useMemo(() => Symbol('agent-view'), [view]);
-  const agentViewTokenRef = useRef(agentViewToken);
-  agentViewTokenRef.current = agentViewToken;
-  const [agentSelection, setAgentSelection] = useState<{
-    token: symbol | null; view: string; pipelineId: string; alertUid: string;
-  }>({ token: null, view: '', pipelineId: '', alertUid: '' });
+  // 告警筛选通过 replaceState 保存。再次导航到原地址时也要恢复该地址的筛选。
+  const [{ hash, visit }, setNavigation] = useState(() => ({ hash: location.hash, visit: 0 }));
+  const route = useMemo(() => parseRoute(hash), [hash]);
+  const { view } = route;
+  const [selection, setSelection] = useState({ hash: '', pipelineId: '', alertUid: '' });
+  const selectTarget = useCallback((pipelineId: string, alertUid = '') => {
+    setSelection(prev => prev.hash === hash && prev.pipelineId === pipelineId && prev.alertUid === alertUid
+      ? prev : { hash, pipelineId, alertUid });
+  }, [hash]);
+  const [diagnose, setDiagnose] = useState<(() => void) | null>(null);
+  const onLauncher = useCallback((launch: (() => void) | null) => setDiagnose(() => launch), []);
   const [role, setRole] = useState<'dev' | 'impl' | 'anon' | 'unknown'>('unknown');
   const [authEnabled, setAuthEnabled] = useState(false);
   const [checked, setChecked] = useState(false);
@@ -119,25 +97,16 @@ function Editor() {
   useEffect(() => { localStorage.setItem('editorStore', JSON.stringify(store)); }, [store]);
   useEffect(() => { localStorage.setItem('editorSavedSig', JSON.stringify(savedSig)); }, [savedSig]);
   useEffect(() => { localStorage.setItem('editorOverwrite', JSON.stringify(overwrite)); }, [overwrite]);
-  // view ↔ URL 双向同步：#/editor #/impl #/preview 可直达/收藏/前进后退
-  // 预览/告警的查询参数由各自组件维护；这里只在 path 不匹配时改写，避免把 ?tab= 冲掉
   useEffect(() => {
-    if (viewFromHash() !== view) location.hash = '#/' + view;
-  }, [view]);
-  useEffect(() => {
-    const onHash = () => {
-      const next = viewFromHash();
-      const params = hashParams();
-      // 从地址栏/前进后退进入带参数的预览或告警：让组件以 URL 为准
-      if (next === 'preview' && (params.has('id') || params.has('tab'))) {
-        setPreviewId('');
-        setPreviewTab(undefined);
-      }
-      if (next === 'alerts' && Array.from(params.keys()).length > 0) setPreviewId('');
-      setView(next);
+    const sync = () => {
+      const { redirect } = parseRoute(location.hash);
+      if (redirect) history.replaceState(null, '', redirect);
+      const hash = location.hash;
+      setNavigation(prev => ({ hash, visit: prev.visit + 1 }));
     };
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
+    sync();
+    window.addEventListener('hashchange', sync);
+    return () => window.removeEventListener('hashchange', sync);
   }, []);
   // 角色探测：非 dev 锁在实施台（后端对 dev-only 接口另有 403 兜底）
   useEffect(() => {
@@ -151,7 +120,7 @@ function Editor() {
     }).catch(() => { if (alive) { setRole('dev'); setAuthEnabled(false); setChecked(true); } });   // 服务不可达：不锁（离线开发）
     return () => { alive = false; };
   }, [settings.baseUrl, settings.token]);
-  useEffect(() => { if ((role === 'impl' || role === 'anon') && view === 'editor') setView('impl'); }, [role, view]);
+  useEffect(() => { if ((role === 'impl' || role === 'anon') && view === 'editor') location.hash = '#/impl'; }, [role, view]);
   useEffect(() => { setNodes((ns) => ns.map((n) => ({ ...n, data: { ...n.data, status } }))); }, [status, setNodes]);
   useEffect(() => { if (autoScroll && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight; }, [log, autoScroll, logOpen]);
 
@@ -166,7 +135,11 @@ function Editor() {
   const genPipelineId = () => { let n = 1; while (store[`pipeline_${n}`]) n++; return `pipeline_${n}`; };
 
   // ===== 当前编辑态 ↔ store =====
-  const buildDoc = (id: string): PipelineDoc => fromFlow(id, nodes, edges, paramsById);
+  const buildDoc = (id: string): PipelineDoc => {
+    const doc = fromFlow(id, nodes, edges, paramsById);
+    const template = store[activeId]?.template_name;
+    return template ? { ...doc, template_name: template } : doc;
+  };
   const currentDoc = (): PipelineDoc => buildDoc(activeId);
 
   const loadDoc = (doc: PipelineDoc, lay = false) => {
@@ -193,46 +166,16 @@ function Editor() {
   const commitActive = () => { if (!activeId) return; const doc = buildDoc(activeId); setStore((s) => ({ ...s, [activeId]: doc })); };
 
   const navigate = (next: NavView) => {
-    if (next === 'preview') {
-      if (view === 'editor') commitActive();
-      setPreviewId(activeId);
-      setPreviewTab('preview');
-      setPreviewFrom(view === 'impl' ? 'impl' : 'editor');
-    } else if (next === 'alerts') {
-      setPreviewId('');
-      setPreviewFrom(view === 'impl' ? 'impl' : 'editor');
-    } else if (next === 'impl' && view === 'editor') {
-      commitActive();
-    } else if (next === 'wall' && view === 'editor') {
-      commitActive();
-    }
-    setView(next);
+    if (view === 'editor') commitActive();
+    location.hash = '#/' + next;
   };
-
-  const onPreviewSelection = useCallback((id: string) => {
-    const token = agentViewTokenRef.current;
-    setAgentSelection((prev) => (
-      prev.token === token && prev.view === 'preview'
-        && prev.pipelineId === id && prev.alertUid === ''
-        ? prev
-        : { token, view: 'preview', pipelineId: id, alertUid: '' }
-    ));
-  }, []);
-  const onAlertsSelection = useCallback((pipelineId: string, uid: string) => {
-    const token = agentViewTokenRef.current;
-    setAgentSelection((prev) => (
-      prev.token === token && prev.view === 'alerts'
-        && prev.pipelineId === pipelineId && prev.alertUid === uid
-        ? prev
-        : { token, view: 'alerts', pipelineId, alertUid: uid }
-    ));
-  }, []);
 
   const switchTo = (id: string) => { if (id === activeId) return; commitActive(); const doc = store[id]; if (doc) loadDoc(doc); };
 
   const newPipeline = () => {
     commitActive();
     const key = genPipelineId();
+    versions.delete(key);
     const doc: PipelineDoc = { id: key, graph: { nodes: [], edges: [] } };
     setStore((s) => ({ ...s, [key]: doc }));
     loadDoc(doc);
@@ -248,6 +191,8 @@ function Editor() {
     }
     if (!next || next === activeId) { setIdDraft(activeId); return; }
     if (store[next]) { appendLog(`管道 ${next} 已存在，未改名`, 'warn'); setIdDraft(activeId); return; }
+    versions.delete(activeId);
+    versions.delete(next);
     const doc = buildDoc(next);
     setStore((s) => { const n = { ...s }; delete n[activeId]; n[next] = doc; return n; });
     if (savedSig[activeId]) setSavedSig((s) => { const n = { ...s }; n[next] = n[activeId]; delete n[activeId]; return n; });
@@ -372,6 +317,7 @@ function Editor() {
         if (!doc.id) doc.id = file.name.replace(/\.json$/i, '');
         if (store[doc.id] && !window.confirm(`管道 ${doc.id} 已存在，覆盖？`)) return;
         commitActive();
+        versions.delete(doc.id);
         setStore((s) => ({ ...s, [doc.id]: doc }));
         loadDoc(doc, true);
         appendLog(`导入 ${doc.id}：${doc.graph.nodes.length} 节点 / ${doc.graph.edges.length} 边（已自动布局）`);
@@ -382,6 +328,24 @@ function Editor() {
   // ===== 服务器交互 =====
   const guard = (): boolean => { if (!activeId) { appendLog('未选择管道', 'error'); return false; } const iss = validate(currentDoc()); setIssues(iss); return !hasErrors(iss); };
   const markSaved = (id: string) => { const doc = id === activeId ? currentDoc() : store[id]; if (doc) setSavedSig((s) => ({ ...s, [id]: sig(doc) })); };
+
+  // 只记录编辑时实际读取的版本。后台刷新运行状态不能推进这个基线。
+  const versions = useMemo(() => new Map<string, Versions>(), [settings.baseUrl, settings.token]);
+  const versionForWrite = async (id: string) => {
+    const known = versions.get(id);
+    if (known) return known;
+    const r = await api.getConfig(settings, id);
+    if (r.status === 404) return { expected_revision: '', expected_draft_revision: '' };
+    if (!r.ok || !r.json?.graph) throw new Error('无法读取服务器版本，请重试');
+    if (!window.confirm(`服务器已有管道 ${id}，本地编辑没有对应的版本记录。确认用本地内容覆盖服务器上的同名配置？`)) return null;
+    return editVersions(r.json);
+  };
+  const reportConflict = (id: string, error: string) => {
+    versions.delete(id);
+    const message = `${id} · ${error}。本次未写入，本地编辑已保留。可导出备份或另存为新名称，重新提交前请核对服务器配置。`;
+    appendLog(message, 'error');
+    window.alert(message);
+  };
 
   const syncVersion = useRef(0);
   const syncFromServer = async (silent = false, importMissing = true) => {
@@ -401,7 +365,8 @@ function Editor() {
         const c = await api.getConfig(settings, id);
         if (version !== syncVersion.current) return;
         if (c.ok && c.json?.graph) {
-          setStore(s => s[id] ? s : { ...s, [id]: { id, graph: c.json.graph } });
+          versions.set(id, editVersions(c.json));
+          setStore(s => s[id] ? s : { ...s, [id]: { id, graph: c.json.graph, template_name: c.json.template_name } });
           imported++;
         }
       }
@@ -417,17 +382,10 @@ function Editor() {
   syncRef.current = syncFromServer;
   useEffect(() => {
     if (!checked || role !== 'dev' || view !== 'editor') return;
-    let alive = true;
-    let timer: number;
-    const poll = async () => {
-      await syncRef.current(true);
-      if (alive) timer = window.setTimeout(poll, 6000);
-    };
-    timer = window.setTimeout(poll, 6000);
+    const stop = startPolling(() => syncRef.current(true), 6000, false);
     return () => {
-      alive = false;
       syncVersion.current++;
-      window.clearTimeout(timer);
+      stop();
     };
   }, [checked, role, view, settings.baseUrl, settings.token]);
 
@@ -435,13 +393,17 @@ function Editor() {
     if (!guard()) return;
     commitActive(); setStatus('waiting');
     try {
-      await buildPipeline(settings, currentDoc(), overwrite);
+      const expected = await versionForWrite(activeId);
+      if (!expected) return;
+      const revision = await buildPipeline(settings, currentDoc(), overwrite, expected);
+      versions.set(activeId, { expected_revision: revision, expected_draft_revision: '' });
       markSaved(activeId);
       appendLog(`管道 ${activeId} 构建完成，配置已保存`);
       setStatus('waiting');
     } catch (e: any) {
       setStatus('error');
-      appendLog(`构建失败 ${activeId} · ${e.message}`, 'error');
+      if (e instanceof ConfigConflict) reportConflict(activeId, e.message);
+      else appendLog(`构建失败 ${activeId} · ${e.message}`, 'error');
     }
     refreshStatus();
   };
@@ -452,7 +414,8 @@ function Editor() {
       await startPipeline(settings, activeId);
       appendLog(`管道 ${activeId} 已启动`);
       setStatus('running');
-      setPreviewId(activeId); setPreviewTab('preview'); setPreviewFrom('editor'); setView('preview');
+      commitActive();
+      location.hash = detailsLink(activeId, 'overview', true);
     } catch (e: any) {
       setStatus('error');
       appendLog(`启动失败 ${activeId} · ${e.message}`, 'error');
@@ -478,9 +441,10 @@ function Editor() {
     const r = await api.del(settings, gone).catch(() => null);
     if (!r) { appendLog('删除失败，请检查服务连接', 'error'); return; }
     const serverGone = r.ok || r.status === 404;   // 404=服务器本就没有，允许清理本地
-    appendLog(`Delete ${gone} → ${r.status} ${JSON.stringify(r.json)}${r.status === 404 ? '（服务器无此管道，仅清理本地）' : ''}`, serverGone ? 'info' : 'error');
+    appendLog(`删除管道 ${gone} → ${r.status} ${JSON.stringify(r.json)}${r.status === 404 ? '（服务器无此管道，仅清理本地）' : ''}`, serverGone ? 'info' : 'error');
     if (serverGone) {
       setStatus('waiting');
+      versions.delete(gone);
       setStore((s) => { const n = { ...s }; delete n[gone]; return n; });
       setSavedSig((s) => { const n = { ...s }; delete n[gone]; return n; });
       const rest = Object.keys(store).filter((k) => k !== gone);
@@ -491,10 +455,18 @@ function Editor() {
   const doSave = async () => {
     if (!guard()) return;
     commitActive();
-    const r = await api.saveConfig(settings, currentDoc()).catch(() => null);
-    if (!r) { appendLog('保存失败，请检查服务连接', 'error'); return; }
-    appendLog(`保存到服务器 ${activeId} → ${r.status} ${JSON.stringify(r.json)}`, r.ok ? 'info' : 'error');
-    if (r.ok) markSaved(activeId);
+    try {
+      const expected = await versionForWrite(activeId);
+      if (!expected) return;
+      const r = await api.saveConfig(settings, currentDoc(), expected);
+      if (r.json?.code === 'revision_conflict') return reportConflict(activeId, r.json.error);
+      if (!r.ok) throw new Error(r.json?.error || `HTTP ${r.status}`);
+      versions.set(activeId, editVersions(r.json));
+      markSaved(activeId);
+      appendLog(`已保存服务器草稿 ${activeId}`);
+    } catch (error: any) {
+      appendLog(`保存失败 ${activeId} · ${error.message}`, 'error');
+    }
   };
 
   const openPublish = () => {
@@ -563,24 +535,13 @@ function Editor() {
 
   const shownLog = log.filter((l) => levels[l.level]);
 
-  // 悬浮助手：共享一个节点挂到所有业务视图；登录/校验页不渲染。
-  // 预览/告警优先用子视图回传的实时选中项，其次用导航目标，最后用 hash
-  // 兜底（覆盖 #/preview?id= / #/alerts?pipeline=&uid= 深链接）。
-  const liveSelection =
-    agentSelection.token === agentViewToken && agentSelection.view === view
-      ? agentSelection
-      : null;
-  const fallbackPipeline = view === 'preview' || view === 'alerts' ? previewId : activeId;
-  const agentTarget = agentTargetFromContext(
-    view,
-    location.hash,
-    liveSelection?.pipelineId || '',
-    liveSelection?.alertUid || '',
-    fallbackPipeline,
-  );
+  // 页面变化时先丢弃旧选择，避免助手误用上一个设备或告警。
+  const live = selection.hash === hash ? selection : null;
+  const target = agentTargetFromContext(view, live ? '' : hash, live?.pipelineId, live?.alertUid,
+    view === 'editor' ? activeId : view === 'impl' ? route.id : '');
   const agentBall = (
-    <AgentBall settings={settings} role={role} view={view}
-      activeId={agentTarget.pipelineId} alertUid={agentTarget.alertUid} />
+    <AgentBall settings={settings} role={role} view={view} onLauncher={onLauncher}
+      activeId={target.pipelineId} alertUid={target.alertUid} />
   );
 
   // 登录 gate：未校验完不渲染任何业务界面；服务启用鉴权且未登录 → 登录页
@@ -591,46 +552,20 @@ function Editor() {
   if (view === 'wall') {
     return (
       <>
-        <WallView settings={settings} onBack={() => { setView('impl'); refreshStatus(); }} />
+        <WallView settings={settings} onBack={() => navigate('impl')} onSelectionChange={selectTarget} />
         {agentBall}
       </>
     );
   }
 
-  if (view === 'impl') {
+  if (view === 'impl' || view === 'alerts') {
     return (
       <div className="app">
-        <GlobalNav settings={settings} view="impl" role={role} onNavigate={navigate} />
-        <ImplConsole settings={settings} setSettings={setSettings} role={role}
-          onOpenPreview={(id, tab) => { setPreviewId(id); setPreviewTab(tab || 'preview'); setPreviewFrom('impl'); setView('preview'); }}
-          onOpenAlerts={(id) => { setPreviewId(id || ''); setPreviewFrom('impl'); setView('alerts'); }}
-          onBackToDev={() => { setView('editor'); refreshStatus(); }} />
-        {agentBall}
-      </div>
-    );
-  }
-
-  if (view === 'alerts') {
-    return (
-      <div className="app">
-        <GlobalNav settings={settings} view="alerts" role={role} onNavigate={navigate} />
-        <AlertsView settings={settings} initialPipeline={previewId}
-          onSelectionChange={onAlertsSelection}
-          backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
-          onBack={() => { setView(previewFrom); refreshStatus(); }} />
-        {agentBall}
-      </div>
-    );
-  }
-
-  if (view === 'preview') {
-    return (
-      <div className="app">
-        <GlobalNav settings={settings} view="preview" role={role} onNavigate={navigate} />
-        <PreviewView settings={settings} initialId={previewId} initialTab={previewTab}
-          onSelectionChange={onPreviewSelection}
-          backLabel={previewFrom === 'impl' ? '← 返回实施' : '← 返回编辑'}
-          onBack={() => { setView(previewFrom); setPreviewId(''); setPreviewTab(undefined); refreshStatus(); }} />
+        <GlobalNav settings={settings} view={view} role={role} onNavigate={navigate} />
+        {view === 'impl'
+          ? <ImplConsole settings={settings} setSettings={setSettings} role={role} route={route}
+              onDiagnose={diagnose} onSelectionChange={selectTarget} />
+          : <AlertCenter key={visit} settings={settings} route={route} onSelectionChange={selectTarget} />}
         {agentBall}
       </div>
     );
@@ -669,14 +604,14 @@ function Editor() {
         <div className="sep" />
         <div className="group">
           <span className="glabel">调试</span>
-          <button className="btn primary" onClick={doBuild}><span className="ic">🛠</span>Build</button>
-          <button className="btn ok" onClick={doStart}><span className="ic">▶</span>Start</button>
-          <button className="btn warn" onClick={doStop}><span className="ic">⏸</span>Stop</button>
-          <button className="btn danger" onClick={doDelete}><span className="ic">🗑</span>Delete</button>
+          <button className="btn primary" onClick={doBuild}><span className="ic" aria-hidden="true">🛠</span>构建</button>
+          <button className="btn ok" onClick={doStart}><span className="ic" aria-hidden="true">▶</span>启动</button>
+          <button className="btn warn" onClick={doStop}><span className="ic" aria-hidden="true">⏸</span>停止</button>
+          <button className="btn danger" onClick={doDelete}><span className="ic" aria-hidden="true">🗑</span>删除</button>
         </div>
 
         <div className="spacer" />
-        <label className={'switch' + (overwrite ? ' on' : '')} onClick={() => setOverwrite(!overwrite)} title="已存在同 id 时先停止销毁再重建"><span className="track" />覆盖重建</label>
+        <label className={'switch' + (overwrite ? ' on' : '')} onClick={() => setOverwrite(!overwrite)} title="版本匹配且新图构建成功后替换同名管道"><span className="track" />覆盖重建</label>
         <button className="btn ghost icon" onClick={() => syncFromServer()} title="同步服务器（拉运行态并导入外部新建管道）">⟳</button>
         {authEnabled && <button className="btn ghost icon" onClick={() => setSettings({ ...settings, token: '' })} title="退出登录">⏻</button>}
       </div>

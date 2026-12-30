@@ -2,13 +2,13 @@
 
 基于 C++ 的多路视频分析框架。通过 Web 编辑器或 HTTP API 组合节点、启停管道，完成视频解码、AI 推理、告警、取证和推流。可选的 Python Agent 支持用自然语言查询运行状态、诊断断流和请求执行操作。
 
-[手动启动](#手动启动) · [首次构建](#首次构建) · [架构详解](./docs/architecture.md) · [启动与排障](./docs/startup.md) · [文档目录](#文档目录)
+[手动启动](#手动启动) · [首次构建](#首次构建) · [生产运维](#生产运维) · [架构详解](./docs/architecture.md) · [启动与排障](./docs/startup.md) · [文档目录](#文档目录)
 
 ## 总体架构图
 
 ```mermaid
 flowchart TB
-    UI["Web 编辑器 / 实施台 / 大屏"]
+    UI["流程编辑器 / 实施台 / 监控大屏 / 告警中心"]
     Dev["Vite 开发服务器 · 5173"]
     API["ai_stream_server · 8080"]
     Agent["Python Agent · 8090"]
@@ -19,11 +19,13 @@ flowchart TB
 
     UI -->|开发模式| Dev
     UI -->|静态部署| API
-    Dev -->|"/api、/health、/agent"| API
+    Dev -->|"/api、/health、/ready、/agent"| API
     API -->|"/agent/*"| Agent
     Agent -->|按登录角色调用 API| API
     Agent -->|对话与工具选择| LLM
     API -->|构建和启停| Pipe
+    API -->|每 5 秒采样| History["资源历史与预警 · 内存保留 1 小时"]
+    History -->|趋势和近 5 分钟摘要| API
     Pipe -->|运行指标| API
     API -->|读写配置和告警| Store
     Pipe -->|告警与取证| Store
@@ -71,6 +73,8 @@ AI_STREAM_BATCH_WAIT_MS=25 \
 
 这组参数默认开启跨路检测合批，每批最多 8 帧，等待上限为 25 毫秒。实际批量还受模型和输入速率限制。按此目录启动时，默认运行状态保存在 `build/api_state/`。
 
+开启跨路合批后，从监控大屏查看实际批量和等待时间，从实施台的“设备详情 → 性能指标”查看每路完成 FPS、入流至检测 P95 和失败数。建议等默认 10 秒预热结束后再比较 8 路吞吐。详见[指标说明](./docs/api_reference.md)。
+
 ### 终端 2 · Web 前端
 
 ```bash
@@ -106,15 +110,48 @@ export AGENT_LLM_API_KEY
 
 ### 检查启动结果
 
-在另一个终端执行。第二条检查开发页面的代理，若使用静态页面请将 5173 改为 8080。最后一条只在启用助手时使用。
+在另一个终端执行。第三条检查开发页面的代理，若使用静态页面请将 5173 改为 8080。最后一条只在启用助手时使用。
 
 ```bash
 curl -fsS http://127.0.0.1:8080/health
+curl -sS http://127.0.0.1:8080/ready
 curl -fsS -H 'Authorization: Bearer yanfa' http://127.0.0.1:5173/api/v1/whoami
 curl -fsS http://127.0.0.1:8080/agent/health | python3 -m json.tool
 ```
 
-助手可用时，`ok`、`enabled`、`tool_calling` 都应为 `true`，`backend` 应为 `"ok"`。如果助手没有出现，按[启动指南](./docs/startup.md)检查代理、模型和端口。各终端按 `Ctrl+C` 可停止对应服务。
+助手可用时，`ok`、`enabled`、`tool_calling` 都应为 `true`，`backend` 应为 `"ok"`。登录后若右下角助手球为灰色，点击查看故障原因和排查建议，修复后点击 **重新检测**。详见[助手连接诊断](./docs/startup.md#检查-agent)。各终端按 `Ctrl+C` 可停止对应服务。
+
+## Web 页面
+
+- **流程编辑器** 供研发用户编排管道、发布模板。启动成功后打开该管道的运行概览。
+- **实施台** 管理设备。点 **详情** 查看单路视频、状态、性能指标、日志和关联告警。
+- **监控大屏** 支持 1、4、8、9、16 路布局和多页轮巡，点击告警可定位对应画面。
+- **告警中心** 集中处理告警、查找证据和查看统计分析。
+
+旧预览链接仍可使用。各标签的直达链接、筛选范围和播放配置见[页面导航与运行排查](./docs/pipeline_editor.md#7-页面导航与运行排查)。
+
+## 生产运维
+
+用 `python3 scripts/check_runtime.py` 巡检本机服务。可选检查设备推理进度、日志与证据目录容量。开启鉴权时先在当前终端设置 `AI_STREAM_API_TOKEN`。Linux 用户服务、日志轮转、8 路与 16 路 GPU 压测及故障恢复命令见[生产巡检与多路稳定性验证](./docs/production_checks.md)。
+
+- `/health` 中的 `alert_storage.ok` 表示本地告警存储状态。异常时检查磁盘、状态目录权限和日志。详见[告警历史](./docs/api_reference.md#告警历史记录--检索--确认)和 [Webhook 投递与补发](./docs/vlm_alert_gate.md#投递与补发)。
+- `/health` 检查 API 存活，`/ready` 检查历史管道的启动恢复结果。`starting` 表示仍在恢复，`degraded` 时检查服务器日志中的 `[Recover]` 记录。部署验证以 `ready` 为准。
+- 多人编辑时，版本冲突会保留本地修改并阻止本次写入。外部调用方请按[版本冲突说明](./docs/api_reference.md#多人编辑与版本冲突)传入版本字段。
+- 在 Web 顶栏或大屏点击 **资源趋势**，可查看最近 5、15 或 60 分钟的 CPU、GPU、内存、显存和根分区使用率。服务端独立采样，刷新页面后仍能查看。服务重启后重新积累。预警阈值和 Prometheus 指标见 [API 文档](./docs/api_reference.md#资源历史与预警)。
+- 需要在摄像头离线时保持管道运行，可将 `rtsp_source` 的 **自动恢复间隔** 设为 30 秒。默认值 0 关闭此功能。进入 `recovering` 后先检查网络和账号，收到关键帧后恢复。手动停止会取消等待。
+- 启用 Agent 后可问“最近五分钟哪些资源有预警？”或“检查 cam1 的拉流和推理帧率”。详情卡展示流状态、累计丢包率、推理目标与实测值，并给出排查建议。
+- 在 **实施台 → 详情 → 设备自检** 检查证据目录所在分区的可用空间。证据按保留时间清理，磁盘预警不会提前删除文件。详见[自检与存储](./docs/api_reference.md#get-apiv1selfcheckidid)。
+- 服务读取工作目录下的 `config/logging/logging.json`。默认单个日志文件上限 5 MiB，同一日期的日志最多保留 5 个轮转备份。跨日期归档和清理由部署环境安排。
+- JetPack 7.2 的镜像版本、持久化、健康检查及失败回退见 [部署手册](./docker/README.md#托管部署与升级)。升级前备份数据目录，安排短暂停机窗口。
+
+Web 回归在 `web/pipeline-editor` 中执行。浏览器测试使用构建后的页面和模拟 API，覆盖登录、资源预警、助手确认、批量操作范围和请求次数、旧链接跳转、告警加载失败、日志响应乱序、大屏轮巡、后台恢复和 Agent 上下文。
+
+```bash
+npm ci
+npm run typecheck && npm run test:unit && npm run build
+npx playwright-core install --with-deps chromium
+npm run test:browser
+```
 
 ## 首次构建
 

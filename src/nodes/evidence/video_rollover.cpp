@@ -22,7 +22,7 @@ void VideoRollover::configure(const VideoRolloverConfig& config) {
 }
 
 void VideoRollover::start() {
-    if (!config_.enabled) {
+    if (!config_.enabled || config_.retention_hours == 0) {
         LOG_INFO("[VideoRollover] Disabled, not starting");
         return;
     }
@@ -38,7 +38,10 @@ void VideoRollover::start() {
 void VideoRollover::stop() {
     if (!running_.exchange(false)) return;
 
-    stop_flag_ = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_flag_ = true;
+    }
     cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
@@ -66,42 +69,40 @@ void VideoRollover::rolloverLoop() {
 }
 
 void VideoRollover::cleanupExpiredFiles() {
-    auto now = std::filesystem::file_time_type::clock::now();
-    const auto retention = std::chrono::duration_cast<std::filesystem::file_time_type::duration>(
-        std::chrono::hours(config_.retention_hours));
-
+    namespace fs = std::filesystem;
+    if (!config_.enabled || config_.retention_hours == 0) return;
+    const auto now = fs::file_time_type::clock::now();
+    const auto retention = std::chrono::hours(config_.retention_hours);
     size_t deleted = 0;
-    std::error_code ec;
 
-    // 视频与快照共用同一保留策略；空目录/重复目录跳过
-    const std::string dirs[2] = {config_.video_dir, config_.snapshot_dir};
+    const std::string dirs[] = {config_.video_dir, config_.snapshot_dir};
     for (int i = 0; i < 2; ++i) {
-        const std::string& dir = dirs[i];
-        if (dir.empty()) continue;
-        if (i == 1 && dir == dirs[0]) continue;
-        if (!std::filesystem::exists(dir, ec)) continue;
-
-        for (auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-            if (ec) break;
-            if (!entry.is_regular_file()) continue;
-
-            auto last_write = entry.last_write_time(ec);
-            if (ec) continue;
-
-            if (now - last_write > retention) {
-                std::filesystem::remove(entry.path(), ec);
-                if (!ec) {
-                    deleted++;
-                    LOG_INFO_FMT("[VideoRollover] Deleted expired file: {}", entry.path().string());
-                }
-            }
+        const auto& dir = dirs[i];
+        if (dir.empty() || (i == 1 && dir == dirs[0])) continue;
+        std::error_code ec;
+        if (!fs::is_directory(fs::symlink_status(dir, ec))) continue;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            if (stop_flag_) break;
+            const auto& file = *it;
+            const auto ext = file.path().extension();
+            if (!((ext == ".mp4" && dir == config_.video_dir) ||
+                  (ext == ".jpg" && dir == config_.snapshot_dir))) continue;
+            std::error_code error;
+            if (!fs::is_regular_file(file.symlink_status(error))) continue;
+            const auto modified = file.last_write_time(error);
+            if (error || modified >= now) continue;
+            // 避免将超长保留期转换为纳秒导致溢出。
+            if (std::chrono::duration_cast<std::chrono::hours>(now - modified) < retention) continue;
+            if (fs::remove(file.path(), error)) ++deleted;
+            else if (error) LOG_WARN_FMT("[VideoRollover] Cannot remove {}: {}",
+                                         file.path().string(), error.message());
         }
-        ec.clear();
+        if (ec) LOG_WARN_FMT("[VideoRollover] Cannot scan {}: {}", dir, ec.message());
     }
 
     if (deleted > 0) {
-        deleted_count_ += deleted;
-        LOG_INFO_FMT("[VideoRollover] Cleaned up {} expired files (total: {})", deleted, deleted_count_);
+        const auto total = deleted_count_.fetch_add(deleted) + deleted;
+        LOG_INFO_FMT("[VideoRollover] Cleaned up {} expired files (total: {})", deleted, total);
     }
 }
 

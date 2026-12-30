@@ -4,9 +4,29 @@
 
 [总体架构图](../readme.md#总体架构图)展示浏览器、C++ 服务、Agent 和媒体服务器的连接方式。[启动指南](./startup.md)给出端口、环境变量和检查步骤。下面分别说明控制请求和视频数据如何流转。
 
+### Web 页面与管道上下文
+
+```mermaid
+flowchart LR
+    Editor["流程编辑器"] -->|启动成功| Detail["管道详情"]
+    Impl["实施台"] -->|选择设备| Detail
+    Wall["监控大屏"] -->|选择画面| Detail
+    Wall -->|告警详情| Records["告警记录"]
+    Detail -->|关联告警| Records
+    Detail -->|查看证据| Evidence["证据库"]
+    subgraph Center["告警中心"]
+        Records
+        Evidence
+        Stats["统计分析"]
+    end
+    Records -->|选择管道| Detail
+```
+
+前端根据 URL 中的管道 ID 打开详情，按当前设备筛选节点指标。告警中心切换分区时沿用选中的管道。助手发起查询时会携带所在页面、选中的设备和告警标识。旧预览链接由前端转换，详见[页面导航](./pipeline_editor.md#7-页面导航与运行排查)。
+
 ### 控制请求与 Agent
 
-Web 开发服务器（5173）将 `/api`、`/health` 和 `/agent` 转发给 C++ 服务（8080）。托管静态页面时，浏览器直接访问 8080。编排、启停和指标查询都可以直接使用 C++ API。启用助手时，C++ 只代理 `/agent/health`、`/agent/chat` 和 `/agent/confirm`。
+Web 开发服务器（5173）将 `/api`、`/health`、`/ready` 和 `/agent` 转发给 C++ 服务（8080）。托管静态页面时，浏览器直接访问 8080。编排、启停和指标查询都可以直接使用 C++ API。启用助手时，C++ 只代理 `/agent/health`、`/agent/chat` 和 `/agent/confirm`。
 
 ```mermaid
 sequenceDiagram
@@ -52,6 +72,9 @@ flowchart TB
     Draw -->|编码包| Evidence["取证 · evidence_recorder"]
     Infer -->|告警事件| Evidence
     Evidence --> Gate["复核与上报<br/>vlm_gate → report"]
+    Gate --> History["本地告警历史与滚动统计"]
+    Gate --> Outbox["持久化待发队列"]
+    Outbox -->|独立线程发送与补发| Webhook["平台 Webhook"]
 
     classDef media fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
     classDef ai fill:#ecfdf5,stroke:#047857,color:#064e3b
@@ -193,7 +216,7 @@ flowchart TB
 | EvidenceRecorderNode | `evidence_recorder` | QueuedNode，复用编码包录制告警片段 |
 | RTMPSinkNode / MP4SaveNode | `rtmp_sink` / `mp4_save` | QueuedNode，RTMP 网络发送与重连在独立发布线程执行 |
 | VlmGateNode | `vlm_gate` | QueuedNode（读 evidence 标注快照→base64→OpenAI 兼容 VLM 判真伪，仅判真放行；去重冷却 + 审计 JSONL；见 `docs/vlm_alert_gate.md`） |
-| ReportSinkNode | `report` | QueuedNode（终端：把收到的告警连同 base64 报警图 POST webhook；上游是 evidence 或 vlm_gate 由接线决定） |
+| ReportSinkNode | `report` | QueuedNode 负责本地记录与入队，ReportOutbox 负责异步发送与[故障补发](./vlm_alert_gate.md#投递与补发) |
 
 > 源节点（`rtsp_source` / `file_source`）是生产者、自持读流线程，不使用 QueuedNode。
 > 原生 RKNN 检测节点已并入 `detection_infer`（经 HAL `IDetectionInferenceEngine` 选择 RKNN 后端）。
@@ -296,10 +319,14 @@ tracker 重建轨迹导致 ID 跳变）。配置示例：
 
 `MetricsCollector` 单例（`include/ai_stream/core/metrics.h`）：
 - 每节点 total/dropped/latency(min/max/avg/last)/fps 窗口统计
-- 系统级 GPU 显存/CPU/管道数（由 AsyncPipelineManager 监控线程喂入）
+- 系统级 GPU 显存、CPU 和管道数由异步管道管理器或同步模式的 HTTP 服务采集。
+- JSON、Prometheus 和历史查询在一秒内复用主机内存、根分区、CPU 核数和开机时长的采样。节点流状态和管道计数按请求读取。
+- `ApiServer` 每 5 秒读取一次系统快照。`ResourceHistory` 保留最近一小时，计算 5 分钟摘要和带回差的资源预警。Web 打开趋势窗口后才请求历史序列，Agent 使用指标摘要。
 - 输出：`/metrics`（Prometheus）、`/api/v1/metrics`（JSON）、`/api/v1/metrics`（POST 按管道查询）
 
 RTSP 拉流和 RTMP 网络推流分别上报连接状态、距上次成功收发的时间、重连次数和连续失败次数。重连时 FPS 立即归零。已连接的节点连续 3 秒无数据时显示 `stalled`。低帧率输入也可能触发这个状态，诊断时需结合采样间隔和重连次数。Web 和 Agent 读取同一份指标，管道处于 `running` 时仍可能出现流异常。
+
+RTSP 输入可用 `recovery_interval_s` 开启低频探测。首次离线或常规重试耗尽后，源节点进入 `recovering`，保留下游和原管道资源。收到有效关键帧才回到 `connected` 并重置重试次数。手动停止可中断等待。长期离线的管道仍可能占用编解码和推理资源。
 
 ## 8. HTTP 服务（双模式）
 
