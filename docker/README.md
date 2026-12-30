@@ -50,6 +50,7 @@ curl -fsS http://127.0.0.1:8080/health
 
 - 使用宿主网络和镜像内置程序。API 默认监听 `0.0.0.0:8080`，请限制外部访问。检查 8080、MediaMTX 和可选 Agent 端口有无冲突。Docker 管理员可查看容器环境变量。
 - `AI_STREAM_DATA_DIR` 下的 `api_state`、`agent_state`、`logs`、`alerts`、`evidence`、`draw_snapshot` 跨版本保留。不要同时设置 `AI_STREAM_STATE_DIR`、`AGENT_STATE_DIR` 或 `AGENT_AUDIT_DIR`。自定义输出路径需另外挂载。由旧版手动容器迁移时，先备份和迁移数据、释放同名容器及端口。脚本会拒绝接管未打部署标签的同名容器。
+- 托管部署的新容器使用 Docker 的 `local` 日志驱动，单个文件 10 MiB，最多 3 个。继续使用 `docker logs` 查看。如需沿用宿主的集中日志驱动，部署时设 `AI_STREAM_LOCAL_LOGS=0`。此设置仅作用于容器标准输出和错误，挂载目录的[应用日志与证据容量](../docs/production_checks.md)单独管理。
 - 升级前记录 `docker inspect --format '{{.Image}}' ai_stream`，对数据目录做一致性快照，保留原环境配置。更换镜像后重复部署命令。脚本先创建候选容器，随后停止并重命名旧容器，启动新服务，最多等待 90 秒。切换期间会短暂停机。健康检查每 5 秒访问一次 `/health`。新服务需同时满足 API 存活和 `recovery.status=ready`。恢复中或恢复失败时不会通过检查，超时进入回退。旧镜像没有 `recovery` 字段时仅检查 API 存活。通过后才启用 `unless-stopped`。还应验证摄像头、推流、告警和可选的 `/agent/health`。
 - 切换失败时脚本退出非零，有旧容器时尝试恢复原名并启动它。用 `docker ps -a` 查找 `.previous-` 和 `.failed-` 容器，用 `docker logs` 排查。脚本保留旧容器与数据。部署成功后也可用 `docker/deploy-jp72.sh <旧镜像ID>` 手动回退。**回退只切换容器**，如有不兼容的数据迁移，应停服后从升级前的快照恢复数据。
 

@@ -90,6 +90,8 @@ jobs:
           pip install -e "./agent[dev]"
       - name: Test
         run: pytest agent/tests -v
+      - name: Check runtime inspection and GPU soak test logic
+        run: python3 tests/smoke/test_production_tools.py
       - name: Check JP72 deployment and rollback with a simulated Docker CLI
         run: python3 tests/smoke/deploy_jp72.py
 
