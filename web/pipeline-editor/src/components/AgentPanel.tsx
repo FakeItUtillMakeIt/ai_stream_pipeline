@@ -37,6 +37,7 @@ interface Props {
   activeId: string;
   alertUid?: string;
   health: AgentHealth | null;
+  diagnostics: React.ReactNode;
   open: boolean;
   onClose: () => void;
 }
@@ -83,7 +84,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 // 用 baseUrl + token 的指纹隔离不同账号/环境的会话历史，避免把 A 账号的
 // 对话显示给 B 账号，同时不在存储里明文多存一份 token。
-function chatFingerprint(settings: ApiSettings): string {
+export function chatFingerprint(settings: ApiSettings): string {
   const raw = `${settings?.baseUrl || ''}\u0000${settings?.token || ''}`;
   let hash = 5381;
   for (let i = 0; i < raw.length; i += 1) {
@@ -191,6 +192,7 @@ export default function AgentPanel({
   activeId,
   alertUid,
   health,
+  diagnostics,
   open,
   onClose,
 }: Props) {
@@ -234,9 +236,12 @@ export default function AgentPanel({
   }, [fingerprint, sessionId, messages]);
 
   // 每次打开都把焦点放回输入框；关闭时面板仍挂载，但不再显示。
+  const offline = Boolean(diagnostics);
   useEffect(() => {
-    if (open) composerRef.current?.focus();
-  }, [open]);
+    if (!open) return;
+    if (offline) panelRef.current?.querySelector<HTMLElement>('.agent-diagnostics h3')?.focus();
+    else composerRef.current?.focus();
+  }, [open, offline]);
 
   // 仅真正卸载时取消在途请求；关闭抽屉不打断已发起的对话。
   useEffect(() => {
@@ -301,7 +306,7 @@ export default function AgentPanel({
   useEffect(() => {
     const body = bodyRef.current;
     if (body) body.scrollTop = body.scrollHeight;
-  }, [open, messages, pending, confirmState?.status, error, busy]);
+  }, [open, offline, messages, pending, confirmState?.status, error, busy]);
 
   const roleLabel = role === 'dev' ? '研发' : role === 'impl' ? '实施' : '助手';
   const defaults = QUICK_PROMPTS[role === 'dev' ? 'dev' : 'impl'];
@@ -516,12 +521,12 @@ export default function AgentPanel({
         <header className="agent-head">
           <div className="agent-head-main">
             <div className="agent-title">Sevnce AI Pipe 助手</div>
-            <span className={'agent-role ' + (role === 'dev' ? 'dev' : 'impl')}>
+            <span className={role === 'dev' ? 'agent-role agent-role-dev' : 'agent-role'}>
               {roleLabel}
             </span>
           </div>
           <div className="agent-head-actions">
-            <button
+            {!offline && <button
               type="button"
               className="btn tiny ghost"
               onClick={newChat}
@@ -529,7 +534,7 @@ export default function AgentPanel({
               title="清空会话并重新开始"
             >
               新对话
-            </button>
+            </button>}
             <button
               type="button"
               className="btn tiny ghost"
@@ -542,6 +547,7 @@ export default function AgentPanel({
           </div>
         </header>
 
+        {diagnostics ?? <>
         <div className="agent-context">
           <span className="chip" title="当前页面上下文">
             上下文：{chip}
@@ -674,6 +680,7 @@ export default function AgentPanel({
           {' · '}
           {health?.backend === 'ok' ? '后端正常' : '后端不可达'}
         </div>
+        </>}
       </aside>
     </>
   );

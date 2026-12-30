@@ -125,8 +125,8 @@ Agent 只需监听回环地址。生产同镜像里由 `start-ai-stream.sh` 根�
 ### 检查 Agent
 
 ```bash
-curl -s http://127.0.0.1:8090/agent/health
-curl -s http://127.0.0.1:8080/agent/health
+curl --noproxy '*' -s http://127.0.0.1:8090/agent/health
+curl --noproxy '*' -s http://127.0.0.1:8080/agent/health
 ```
 
 期望：
@@ -136,10 +136,12 @@ curl -s http://127.0.0.1:8080/agent/health
  "llm":"configured","model":"your-model-id","tool_calling":true}
 ```
 
-- `tool_calling:false`：工具探测未通过，助手按钮会隐藏。检查网关连通性、密钥、模型名和工具调用支持。
+登录后点击右下角的灰色助手球，按提示检查助手服务、后端连接、模型配置和工具调用。点击 **重新检测** 可刷新健康状态。页面可见时每分钟检测一次，窗口重新聚焦也会触发检查。当前抽屉在服务恢复后自动返回对话，未发送的草稿会保留。修改环境变量后要重启读取该变量的进程。
+
+- `tool_calling:false` 表示工具探测未通过。失败结果会缓存 30 秒，具体原因见 `tool_error`。例如 `http_404` 表示模型网关返回 404，检查模型名和 `AGENT_LLM_BASE_URL`。Agent 会自动拼接 `/chat/completions`，请勿重复填写这个后缀。
 - 8080 返回 404：C++ 启动时没有 `AI_STREAM_AGENT_URL`，重启后端并带上。
 - 8080 返回 503：8090 没启动或不可达。
-- `backend:"unreachable"` 表示 Agent 无法访问后端的 `/health`，请检查后端地址和端口。
+- `backend:"unreachable"` 表示 Agent 无法访问后端的 `/health`，请检查 `AGENT_BACKEND_URL`。Agent 访问 `127.0.0.1`、`localhost`、`::1` 上的后端会绕过环境代理。其他主机可按需加入 `NO_PROXY`。
 
 ## 5. 前端
 
@@ -172,8 +174,8 @@ curl -s -H 'Authorization: Bearer yanfa' \
   'http://127.0.0.1:8080/api/v1/models?category=detect'
 
 # Agent 直连与经 C++ 代理
-curl -s http://127.0.0.1:8090/agent/health
-curl -s http://127.0.0.1:8080/agent/health
+curl --noproxy '*' -s http://127.0.0.1:8090/agent/health
+curl --noproxy '*' -s http://127.0.0.1:8080/agent/health
 
 # 角色
 curl -s -H 'Authorization: Bearer yanfa' http://127.0.0.1:8080/api/v1/whoami
@@ -181,7 +183,7 @@ curl -s -H 'Authorization: Bearer yanfa' http://127.0.0.1:8080/api/v1/whoami
 
 前端：
 - 编辑器 → 推理节点 → 模型字段应出现下拉（“模型 ▾ 上传”）；
-- 启用 Agent 后右下角应出现悬浮球；隐藏时先看 `/agent/health` 的 `ok/enabled/tool_calling`。
+- 登录后右下角应出现助手球，灰色时点击查看诊断，恢复后可发送问题。
 
 ## 7. Docker / JP72 单镜像
 
@@ -211,7 +213,7 @@ NO_MOUNT=1 HW_CODEC=1 docker/run-jp72.sh
 | 画面无法播放 | 检查推流地址、MediaMTX 的 RTMP 和 HLS 端口，以及 `/live/*` 代理目标 |
 | 没有模型下拉 | 检查 `/api/v1/models` 与前端构建版本 |
 | 有下拉但为空 | `/api/v1/models?category=...` 失败或模型目录为空；检查 `models/yolo_detect` 等目录和 token |
-| 没有悬浮球 | Agent `/agent/health` 的 `ok/enabled/tool_calling` 不全为 true；404=后端没配 `AI_STREAM_AGENT_URL`，503=8090 没起，false=工具探测失败 |
+| 助手球灰色或未显示 | 灰色时点击查看诊断。若未显示，请检查登录角色、抽屉是否已打开及前端构建版本 |
 | `AI_STREAM_AGENT_URL` 填 8080 | 会自己代理自己；改成 `http://127.0.0.1:8090` |
 | Agent 401/403 | UI token 与 8080 的 token 不一致；确认登录 token 是后端配置的 dev/impl token |
 | backend 为 `unreachable` | 检查 `AGENT_BACKEND_URL` 和后端健康接口 |

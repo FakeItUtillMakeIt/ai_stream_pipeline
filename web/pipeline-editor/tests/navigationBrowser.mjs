@@ -93,7 +93,7 @@ try {
       return send({ lines: [{ ts: '12:02', level: 'info', msg: 'other-pipeline' }] });
     }
     if (p.endsWith('/logs')) return send({ lines: [{ ts: '12:01', level: 'info', msg: 'log-' + url.searchParams.get('pipeline') + ' rtsp://demo:secret@example.invalid/cam' }] });
-    if (p === '/agent/health') return send({ enabled: true, ok: true, tool_calling: true, backend: 'ok' });
+    if (p === '/agent/health') return send({ enabled: true, ok: true, tool_calling: true, backend: 'ok', llm: 'configured' });
     if (p === '/agent/chat') {
       contexts.push(req.postDataJSON().context);
       return send({ session_id: 'demo', reply: '已收到' });

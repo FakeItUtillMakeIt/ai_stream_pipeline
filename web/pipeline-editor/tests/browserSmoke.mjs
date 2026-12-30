@@ -14,6 +14,11 @@ try {
   const ranges = [];
   let configReads = 0;
   let confirmations = 0;
+  let chats = 0;
+  let healthChecks = 0;
+  const online = { ok: true, enabled: true, backend: 'ok', llm: 'configured', tool_calling: true };
+  let health = { ...online, backend: 'unreachable', tool_calling: false, tool_error: 'http_404' };
+  let healthStatus = 200;
   const stream = { node_name: 'src', type: 'rtsp_source', stream_state: 'recovering', fps: 0 };
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', async route => {
@@ -40,7 +45,11 @@ try {
       ranges.push([url.searchParams.get('minutes'), token]);
       json = { samples: [40, 88, 96].map((cpu, i) => ({ cpu, timestamp_ms: Date.now() - (2 - i) * 5000 })) };
     }
-    if (p === '/agent/health') json = { ok: true, enabled: true, tool_calling: true };
+    if (p === '/agent/health') {
+      healthChecks++;
+      return route.fulfill({ status: healthStatus, json: health });
+    }
+    if (p === '/agent/chat') chats++;
     if (p === '/agent/chat') json = {
       session_id: 'one', reply: '测试', cards: [{ type: 'pipeline_detail', data: {
         id: 'cam1', streams: [stream], inference: [{ node: 'infer', target_fps: 10, actual_fps: 3 }],
@@ -58,6 +67,8 @@ try {
   });
   await page.goto('http://127.0.0.1:5173/');
   const button = name => page.getByRole('button', { name, exact: true }).first();
+  await page.getByPlaceholder('Bearer Token').waitFor();
+  assert.equal(await page.locator('.agent-ball').count(), 0);
   await page.getByPlaceholder('Bearer Token').fill('demo');
   await page.locator('.login-btn').click();
   await page.getByText('拉流等待恢复', { exact: true }).waitFor();
@@ -76,6 +87,53 @@ try {
   await page.keyboard.press('Escape');
   await modal.waitFor({ state: 'hidden' });
   await page.getByText(/服务器同步/).first().click();
+  await button('查看助手连接诊断').click();
+  const diagnostics = page.getByRole('region', { name: '助手连接诊断' });
+  await diagnostics.getByText('不可达', { exact: true }).waitFor();
+  await diagnostics.getByText(/模型网关返回 404/).waitFor();
+  assert.equal(await page.getByLabel('给助手发送消息').count(), 0);
+  for (const [width, height] of [[390, 780], [1440, 960]]) {
+    await page.setViewportSize({ width, height });
+    const header = await page.locator('.agent-head').boundingBox();
+    const retry = await button('重新检测').boundingBox();
+    assert(header.height < 80 && retry.y + retry.height < height, '诊断和重试应在首屏可见');
+    assert(await diagnostics.evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (process.env.TEST_SHOTS) await page.locator('.agent-drawer').screenshot({
+      path: path.join(process.env.TEST_SHOTS, 'agent-offline-' + width + '.png'),
+    });
+  }
+  healthStatus = 404;
+  health = { error: { code: 'agent_not_configured', message: 'sensitive-example' } };
+  const before = healthChecks;
+  await button('重新检测').click();
+  await diagnostics.getByText(/AI_STREAM_AGENT_URL/).waitFor();
+  assert.equal(healthChecks, before + 1);
+  assert.ok(!(await diagnostics.innerText()).includes('sensitive-example'));
+  healthStatus = 503;
+  await button('重新检测').click();
+  await diagnostics.getByText(/无法连接助手服务/).waitFor();
+  healthStatus = 200;
+  health = { ...online, enabled: false, llm: 'unconfigured', tool_calling: null };
+  await button('重新检测').click();
+  await diagnostics.getByText('未启用', { exact: true }).waitFor();
+  await diagnostics.getByText('不完整', { exact: true }).waitFor();
+  assert.equal(chats, 0);
+  await page.keyboard.press('Escape');
+  await button('查看助手连接诊断').click();
+  healthStatus = 200;
+  health = online;
+  await button('重新检测').click();
+  const composer = page.getByLabel('给助手发送消息');
+  await composer.fill('保留草稿');
+  health = { ...online, backend: 'unreachable' };
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await diagnostics.getByText('不可达', { exact: true }).waitFor();
+  health = online;
+  await button('重新检测').click();
+  await composer.waitFor();
+  assert.equal(await composer.inputValue(), '保留草稿');
+  assert.equal(chats, 0);
+  await button('关闭助手').click();
   await button('打开 Sevnce AI Pipe 助手').click();
   await page.getByLabel('给助手发送消息').fill('查看管道');
   await page.getByLabel('给助手发送消息').press('Enter');

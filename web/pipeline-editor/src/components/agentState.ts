@@ -101,15 +101,14 @@ export function confirmTransition(
   return state;
 }
 
-/**
- * 健康门禁：必须同时 ok/enabled/tool_calling 才能显示悬浮球。
- * tool_calling 为 null（未配置/未探测）同样视为不可用——失败关闭。
- */
+// 保留诊断入口，仅在依赖全部就绪时开放会话和确认操作。
 export function healthUsable(health: AgentHealth | null | undefined): boolean {
   if (!health) return false;
   return (
     health.ok === true &&
     health.enabled === true &&
+    health.backend === 'ok' &&
+    health.llm === 'configured' &&
     health.tool_calling === true
   );
 }

@@ -119,7 +119,7 @@ curl -fsS -H 'Authorization: Bearer yanfa' http://127.0.0.1:5173/api/v1/whoami
 curl -fsS http://127.0.0.1:8080/agent/health | python3 -m json.tool
 ```
 
-助手可用时，`ok`、`enabled`、`tool_calling` 都应为 `true`，`backend` 应为 `"ok"`。如果助手没有出现，按[启动指南](./docs/startup.md)检查代理、模型和端口。各终端按 `Ctrl+C` 可停止对应服务。
+助手可用时，`ok`、`enabled`、`tool_calling` 都应为 `true`，`backend` 应为 `"ok"`。登录后若右下角助手球为灰色，点击查看故障原因和排查建议，修复后点击 **重新检测**。详见[助手连接诊断](./docs/startup.md#检查-agent)。各终端按 `Ctrl+C` 可停止对应服务。
 
 ## Web 页面
 

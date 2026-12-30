@@ -196,6 +196,8 @@ const usable = (over = {}) => ({
   ...over,
 });
 assert.equal(state.healthUsable(usable()), true);
+assert.equal(state.healthUsable(usable({ backend: 'unreachable' })), false);
+assert.equal(state.healthUsable(usable({ llm: 'unconfigured' })), false);
 assert.equal(state.healthUsable(null), false);
 assert.equal(state.healthUsable(undefined), false);
 assert.equal(state.healthUsable(usable({ ok: false })), false);

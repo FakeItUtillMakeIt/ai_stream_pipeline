@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ApiSettings } from '../api/client';
 import { agentApi, type AgentHealth } from '../api/agent';
 import { healthUsable } from './agentState';
-import AgentPanel from './AgentPanel';
+import AgentDiagnostics, { healthFailure } from './AgentDiagnostics';
+import AgentPanel, { chatFingerprint } from './AgentPanel';
 import './agent.css';
 
 type AgentRole = 'dev' | 'impl' | 'anon' | 'unknown';
@@ -20,11 +21,13 @@ interface Props {
   onLauncher?: (launch: (() => void) | null) => void;
 }
 
-/**
- * 悬浮球：健康检查 + 角色门禁都通过后才出现。
- * 失败关闭——健康接口不可达、enabled=false、tool_calling!=true 均隐藏。
- */
-export default function AgentBall({
+export default function AgentBall(props: Props) {
+  if (props.role === 'anon' || props.role === 'unknown') return null;
+  // A changed account must not inherit a previous drawer, draft or health result.
+  return <AgentSession key={chatFingerprint(props.settings)} {...props} />;
+}
+
+function AgentSession({
   settings,
   role,
   view,
@@ -32,33 +35,39 @@ export default function AgentBall({
   alertUid, onLauncher,
 }: Props) {
   const [health, setHealth] = useState<AgentHealth | null>(null);
-  const [checked, setChecked] = useState(false);
+  const [checkedAt, setCheckedAt] = useState(0);
+  const [checking, setChecking] = useState(true);
+  const [failure, setFailure] = useState('');
+  const retry = useRef<() => void>(() => {});
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
-    let alive = true;
+    const controller = new AbortController();
     let inFlight = false;
-    setChecked(false);
 
     const check = async () => {
-      if (!alive || inFlight || document.hidden) return;
+      if (controller.signal.aborted || inFlight || document.hidden) return;
       inFlight = true;
+      setChecking(true);
       try {
-        const result = await agentApi.health(settings);
-        if (!alive) return;
+        const result = await agentApi.health(settings, controller.signal);
+        if (controller.signal.aborted) return;
         setHealth(result);
-        setChecked(true);
-        if (!healthUsable(result)) setOpen(false);
-      } catch {
-        if (!alive) return;
+        setFailure('');
+      } catch (error) {
+        if (controller.signal.aborted) return;
         setHealth(null);
-        setChecked(true);
-        setOpen(false);
+        setFailure(healthFailure(error));
       } finally {
         inFlight = false;
+        if (!controller.signal.aborted) {
+          setCheckedAt(Date.now());
+          setChecking(false);
+        }
       }
     };
 
+    retry.current = check;
     void check();
     // agent 服务/LLM 可能晚于页面启动；有界重试，不轮询轰炸。
     const timer = window.setInterval(() => { void check(); }, HEALTH_RECHECK_MS);
@@ -69,7 +78,7 @@ export default function AgentBall({
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      alive = false;
+      controller.abort();
       window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
@@ -79,26 +88,26 @@ export default function AgentBall({
   const usable = healthUsable(health);
   useEffect(() => {
     if (!onLauncher) return;
-    onLauncher(checked && usable && role !== 'anon' ? () => setOpen(true) : null);
+    onLauncher(usable ? () => setOpen(true) : null);
     return () => onLauncher(null);
-  }, [onLauncher, checked, usable, role]);
+  }, [onLauncher, usable]);
 
-  if (role === 'anon' || !checked) return null;
+  const label = usable ? '打开 Sevnce AI Pipe 助手' : '查看助手连接诊断';
 
   return (
     <>
-      {usable && !open && (
+      {!open && (
         <button
           type="button"
-          className="agent-ball"
+          className={usable ? 'agent-ball' : 'agent-ball offline'}
           onClick={() => setOpen(true)}
-          aria-label="打开 Sevnce AI Pipe 助手"
-          title="Sevnce AI Pipe 助手"
+          aria-label={label}
+          title={label}
         >
           <span className="agent-ball-icon" aria-hidden="true">
             ✦
           </span>
-          <span className="agent-ball-label">助手</span>
+          <span className="agent-ball-label">{usable ? '助手' : checkedAt ? '离线' : '检测中'}</span>
         </button>
       )}
       <AgentPanel
@@ -108,7 +117,11 @@ export default function AgentBall({
         activeId={activeId}
         alertUid={alertUid}
         health={health}
-        open={open && usable}
+        open={open}
+        diagnostics={usable ? null : (
+          <AgentDiagnostics health={health} failure={failure} checkedAt={checkedAt}
+            checking={checking} retry={() => retry.current()} />
+        )}
         onClose={() => setOpen(false)}
       />
     </>

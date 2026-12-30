@@ -446,7 +446,7 @@ AGENT_STATE_DIR=/data/ai_stream_agent_state docker/run-jp72.sh ...
   删除宿主 `AGENT_STATE_DIR` 即清空历史；容器重建不会丢审计。
 - **故障隔离**：Agent 未启动/崩溃时主服务照常运行，`/agent/*` 返回 503
   （`AI_STREAM_AGENT_URL` 未配置时才是 404）；LLM 探测失败只会让 health 标记
-  `tool_calling=false` 并隐藏悬浮球。
+  `tool_calling=false`。登录后点击灰色助手球可查看[连接诊断](../docs/startup.md#检查-agent)并重新检测。
 
 ### 冒烟
 

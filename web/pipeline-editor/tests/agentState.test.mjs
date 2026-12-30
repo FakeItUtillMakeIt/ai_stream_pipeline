@@ -121,9 +121,11 @@ try {
   assert.equal(calls[0].url, '/agent/health');
 
   mockFetch(async () => jsonResponse({ error: { code: 'agent_unavailable', message: 'down' } }, 503));
-  assert.equal(await agentApi.health(settings), null);
+  await assert.rejects(agentApi.health(settings), { status: 503, code: 'agent_unavailable' });
   mockFetch(async () => { throw new TypeError('fetch failed'); });
-  assert.equal(await agentApi.health(settings), null);
+  await assert.rejects(agentApi.health(settings), { code: 'network_error' });
+  mockFetch(async () => jsonResponse({}));
+  await assert.rejects(agentApi.health(settings), { code: 'bad_response' });
 
   // chat：请求体、响应规范化、Bearer 头
   const chatBody = {

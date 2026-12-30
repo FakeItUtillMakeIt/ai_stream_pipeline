@@ -68,6 +68,7 @@ export interface AgentHealth {
   llm: string;
   model: string;
   tool_calling: boolean | null;
+  tool_error?: string;
 }
 
 /** 可直接展示给用户的安全错误；code 用于 errorText() 映射。 */
@@ -185,12 +186,13 @@ async function call(
   let res: Response;
   let text: string;
   try {
+    // Health can include a 2s backend check followed by a 10s model probe.
     ({ res, text } = await fetchText(agentUrl(settings, path), {
       method,
       headers: requestHeaders(settings, body !== undefined),
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal,
-    }, method === 'GET' ? 5000 : 60000));
+    }, method === 'GET' ? 15000 : 60000));
   } catch (err) {
     if (isAbortError(err)) throw err;
     if (err instanceof RequestTimeout) throw new AgentRequestError('request_timeout', err.message, 0);
@@ -231,6 +233,7 @@ function normalizeHealth(body: unknown): AgentHealth | null {
     llm: typeof body.llm === 'string' ? body.llm : 'unknown',
     model: typeof body.model === 'string' ? body.model : '',
     tool_calling: typeof body.tool_calling === 'boolean' ? body.tool_calling : null,
+    tool_error: typeof body.tool_error === 'string' ? body.tool_error : undefined,
   };
 }
 
@@ -334,14 +337,11 @@ function normalizeConfirm(body: unknown, status: number): AgentConfirmResponse {
 
 // ===== 公开 API =====
 
-async function health(settings: ApiSettings): Promise<AgentHealth | null> {
-  try {
-    const raw = await call(settings, 'GET', '/health');
-    return normalizeHealth(raw.body);
-  } catch {
-    // 健康检查失败只用于隐藏悬浮球，不把错误抛给页面其他部分。
-    return null;
-  }
+async function health(settings: ApiSettings, signal?: AbortSignal): Promise<AgentHealth> {
+  const raw = await call(settings, 'GET', '/health', undefined, signal);
+  const result = normalizeHealth(raw.body);
+  if (!result) throw new AgentRequestError('bad_response', '健康检查响应无效', raw.status);
+  return result;
 }
 
 async function chat(
