@@ -39,6 +39,12 @@ def docker(args):
         if target == "sha256:invalid":
             return 1
         assert "--health-cmd" in args and "AI_STREAM_API_TOKEN" in args
+        if os.environ.get("AI_STREAM_LOCAL_LOGS") == "0":
+            assert "--log-driver" not in args and "--log-opt" not in args
+        else:
+            assert args[args.index("--log-driver") + 1] == "local"
+            assert {args[i + 1] for i, flag in enumerate(args) if flag == "--log-opt"} == {
+                "max-size=10m", "max-file=3"}
         probe = shlex.split(args[args.index("--health-cmd") + 1])
         assert probe[:2] == ["python3", "-c"]
         from io import BytesIO
@@ -95,7 +101,8 @@ def smoke(root):
         return json.loads(db.read_text())
 
     for image in ("v1", "v2", "missing", "invalid", "broken", "bad"):
-        state = deploy(image, image in ("v1", "v2"))
+        extra = {"AI_STREAM_LOCAL_LOGS": "0"} if image == "v2" else {}
+        state = deploy(image, image in ("v1", "v2"), **extra)
         running = [r for r in state.values() if r["running"]]
         assert len(running) == 1 and running[0]["name"] == "ai_stream"
         assert running[0]["restart"] and running[0]["image"] == (

@@ -61,6 +61,7 @@ public:
      */
     void stop();
 
+    bool isRunning() const { return running_.load(); }
     bool isAsyncMode() const { return async_mode_; }
 
 private:

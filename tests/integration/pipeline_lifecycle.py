@@ -279,6 +279,53 @@ class PipelineLifecycle(unittest.TestCase):
         self.assertEqual(active.with_suffix(".2.log").read_bytes()[0], 1)
         self.assertFalse(active.with_suffix(".3.log").exists())
 
+    def test_port_conflict_fails_and_sigterm_exits_cleanly(self):
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            result = subprocess.run([SERVER, "127.0.0.1", str(occupied.getsockname()[1])],
+                                    cwd=self.root, timeout=8, stdout=subprocess.DEVNULL,
+                                    env=dict(os.environ, AI_STREAM_STATE_DIR=str(self.state)))
+            self.assertEqual(result.returncode, 1)
+        with self.server() as proc:
+            proc.terminate()
+            self.assertEqual(proc.wait(timeout=8), 0)
+
+    def test_runtime_inspection(self):
+        script = Path(__file__).resolve().parents[2] / "scripts/check_runtime.py"
+        with self.server():
+            port = urllib.parse.urlsplit(self.base).port
+            for token, status in (("test", 0), ("invalid", 1)):
+                result = subprocess.run(
+                    [sys.executable, script, "--port", str(port), "--storage", self.state, "1",
+                     "--min-free-mb", "0"], capture_output=True, text=True, timeout=10,
+                    env=dict(os.environ, AI_STREAM_API_TOKEN=token))
+                self.assertEqual(result.returncode, status, result)
+                data = json.loads(result.stdout)
+                self.assertEqual(data["ok"], status == 0)
+                self.assertIn("used_mb", data["storage"][0])
+                if status:
+                    self.assertIn("/api/v1/metrics HTTP 401", data["issues"])
+
+    def test_fixed_log_name_rotation(self):
+        directory = self.root / "config" / "logging"
+        directory.mkdir(parents=True)
+        (directory / "logging.json").write_text(json.dumps({
+            "max_file_size_mb": 1, "max_files": 1, "include_date_in_name": False,
+        }))
+        with self.server():
+            pass
+        logs = self.root / "logs"
+        active = logs / "ai_stream.log"
+        self.assertTrue(active.exists())
+        for index in (1, 2):
+            active.write_bytes(bytes([index]) * (1024 * 1024))
+            with self.server():
+                pass
+        self.assertEqual(sorted(p.name for p in logs.glob("*.log")),
+                         ["ai_stream.1.log", "ai_stream.log"])
+        self.assertEqual((logs / "ai_stream.1.log").read_bytes()[0], 2)
+
     def test_resource_history_both_modes(self):
         for asynchronous in [False, True]:
             with self.subTest(asynchronous=asynchronous), self.server(asynchronous=asynchronous):
