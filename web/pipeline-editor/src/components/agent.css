@@ -3,8 +3,9 @@
  * 仅使用 theme.css 的暗色 token，不引入第二套主题。
  * ============================================================ */
 
-.agent-ball { position: fixed; right: 24px; bottom: 24px; z-index: 60; width: 58px; height: 58px; padding: 0; border-radius: 50%; border: 1px solid var(--line-strong); background: radial-gradient(circle at 32% 26%, rgba(39, 214, 255, .38), rgba(7, 22, 42, .96) 68%); color: var(--text); cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; box-shadow: var(--glow), 0 10px 30px rgba(0, 0, 0, .45); transition: transform .15s, border-color .15s; }
-.agent-ball:hover { border-color: var(--cyan); transform: translateY(-2px); }
+.agent-ball { position: fixed; right: 24px; bottom: 24px; z-index: 60; width: 58px; height: 58px; padding: 0; border-radius: 50%; border: 1px solid var(--line-strong); background: radial-gradient(circle at 32% 26%, rgba(39, 214, 255, .38), rgba(7, 22, 42, .96) 68%); color: var(--text); cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; box-shadow: var(--glow), 0 10px 30px rgba(0, 0, 0, .45); transition: border-color .15s; }
+.agent-ball:hover { border-color: var(--cyan); }
+.agent-ball:active { cursor: grabbing; }
 .agent-ball:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
 .agent-ball-icon { font-size: 20px; line-height: 1; color: var(--cyan); text-shadow: 0 0 10px rgba(39, 214, 255, .65); }
 .agent-ball-label { font-size: 9px; line-height: 1; color: var(--text-dim); letter-spacing: .5px; }

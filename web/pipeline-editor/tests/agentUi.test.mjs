@@ -21,7 +21,7 @@ const theme = read('styles/theme.css');
 assert.match(
   css,
   /\.agent-ball\s*\{\s*position:\s*fixed;\s*right:\s*24px;\s*bottom:\s*24px;/,
-  '悬浮球必须固定在右下角 24px',
+  '悬浮球默认位置应距离右下角 24px',
 );
 assert.match(
   css,

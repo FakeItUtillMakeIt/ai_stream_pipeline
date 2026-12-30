@@ -8,7 +8,7 @@ const browser = await chromium.launch({
   headless: true,
 });
 try {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  const page = await browser.newPage({ hasTouch: true, viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(10000);
   const errors = [];
   const ranges = [];
@@ -98,7 +98,26 @@ try {
   await page.keyboard.press('Escape');
   await modal.waitFor({ state: 'hidden' });
   await page.getByText(/服务器同步/).first().click();
-  await button('查看助手连接诊断').click();
+  const ball = page.locator('.agent-ball');
+  const dragBall = async (x, y) => {
+    const rect = await ball.boundingBox();
+    await page.mouse.move(rect.x + 20, rect.y + 20);
+    await page.mouse.down();
+    await page.mouse.move(x, y, { steps: 5 });
+    await page.mouse.up();
+    assert.equal(await page.locator('.agent-drawer').count(), 0);
+    return ball.boundingBox();
+  };
+  await button('查看助手连接诊断').waitFor();
+  const edge = await dragBall(1, 1);
+  assert(Math.abs(edge.x) < 1 && Math.abs(edge.y) < 1);
+  const moved = await dragBall(760, 330);
+  assert(Math.abs(moved.x - 740) < 1 && Math.abs(moved.y - 310) < 1);
+  // A small movement should still count as a click.
+  await page.mouse.move(760, 330);
+  await page.mouse.down();
+  await page.mouse.move(762, 331);
+  await page.mouse.up();
   const diagnostics = page.getByRole('region', { name: '助手连接诊断' });
   await diagnostics.getByText('不可达', { exact: true }).waitFor();
   await diagnostics.getByText(/模型网关返回 404/).waitFor();
@@ -145,7 +164,25 @@ try {
   assert.equal(await composer.inputValue(), '保留草稿');
   assert.equal(chats, 0);
   await button('关闭助手').click();
-  await button('打开 Sevnce AI Pipe 助手').click();
+  await page.setViewportSize({ width: 390, height: 780 });
+  const mobile = await ball.boundingBox();
+  assert(mobile.x >= 0 && mobile.x + mobile.width <= 390 && mobile.y + mobile.height <= 780);
+  const touch = await page.context().newCDPSession(page);
+  const dispatchTouch = (type, touchPoints) => touch.send('Input.dispatchTouchEvent', { type, touchPoints });
+  await dispatchTouch('touchStart', [{ x: mobile.x + 20, y: mobile.y + 20 }]);
+  await dispatchTouch('touchMove', [{ x: 120, y: 420 }]);
+  await dispatchTouch('touchEnd', []);
+  const dropped = await ball.boundingBox();
+  assert(Math.abs(dropped.x - 100) < 2 && Math.abs(dropped.y - 400) < 2);
+  assert.equal(await page.locator('.agent-drawer').count(), 0);
+  await dispatchTouch('touchStart', [{ x: 120, y: 420 }]);
+  await dispatchTouch('touchMove', [{ x: 250, y: 500 }]);
+  await dispatchTouch('touchCancel', []);
+  assert.deepEqual(await ball.boundingBox(), dropped);
+  await touch.detach();
+  await ball.tap();
+  await composer.waitFor();
+  await page.setViewportSize({ width: 1440, height: 960 });
   await page.getByLabel('给助手发送消息').fill('查看管道');
   await page.getByLabel('给助手发送消息').press('Enter');
   await page.getByText('检查摄像头和网络').waitFor();
@@ -182,7 +219,16 @@ try {
   await page.getByText('答复 追问').waitFor();
   assert.equal(chatRequests[2].session_id, 'one');
   await page.reload();
-  await button('打开 Sevnce AI Pipe 助手').click();
+  await button('打开 Sevnce AI Pipe 助手').waitFor();
+  const restored = await ball.boundingBox();
+  assert(Math.abs(restored.x / (page.viewportSize().width - restored.width) - dropped.x / (390 - dropped.width)) < 0.001);
+  assert(Math.abs(restored.y / (page.viewportSize().height - restored.height) - dropped.y / (780 - dropped.height)) < 0.001);
+  await ball.press('ArrowLeft');
+  assert(Math.abs((await ball.boundingBox()).x - restored.x + 12) < 1);
+  await ball.press('Home');
+  const reset = await ball.boundingBox();
+  assert.equal(reset.x + reset.width, 1440 - 24);
+  await ball.press('Enter');
   await page.getByText('答复 追问').waitFor();
   await button('历史会话').click();
   await rows.filter({ hasText: '第二段问题' }).click();
