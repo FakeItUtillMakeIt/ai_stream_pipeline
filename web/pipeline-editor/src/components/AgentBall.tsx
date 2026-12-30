@@ -3,7 +3,8 @@ import type { ApiSettings } from '../api/client';
 import { agentApi, type AgentHealth } from '../api/agent';
 import { healthUsable } from './agentState';
 import AgentDiagnostics, { healthFailure } from './AgentDiagnostics';
-import AgentPanel, { chatFingerprint } from './AgentPanel';
+import AgentPanel from './AgentPanel';
+import { chatFingerprint } from './agentHistory';
 import './agent.css';
 
 type AgentRole = 'dev' | 'impl' | 'anon' | 'unknown';
@@ -24,7 +25,7 @@ interface Props {
 export default function AgentBall(props: Props) {
   if (props.role === 'anon' || props.role === 'unknown') return null;
   // A changed account must not inherit a previous drawer, draft or health result.
-  return <AgentSession key={chatFingerprint(props.settings)} {...props} />;
+  return <AgentSession key={props.role + ':' + chatFingerprint(props.settings)} {...props} />;
 }
 
 function AgentSession({

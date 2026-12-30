@@ -15,6 +15,7 @@ try {
   let configReads = 0;
   let confirmations = 0;
   let chats = 0;
+  const chatRequests = [];
   let healthChecks = 0;
   const online = { ok: true, enabled: true, backend: 'ok', llm: 'configured', tool_calling: true };
   let health = { ...online, backend: 'unreachable', tool_calling: false, tool_error: 'http_404' };
@@ -49,7 +50,17 @@ try {
       healthChecks++;
       return route.fulfill({ status: healthStatus, json: health });
     }
-    if (p === '/agent/chat') chats++;
+    if (p === '/agent/chat') {
+      chats++;
+      const body = request.postDataJSON();
+      chatRequests.push(body);
+      if (body.message === '过期后的问题') {
+        return route.fulfill({ status: 403, json: { error: { code: 'invalid_session' } } });
+      }
+      if (chats > 1) {
+        return route.fulfill({ json: { session_id: body.session_id || 'two', reply: '答复 ' + body.message } });
+      }
+    }
     if (p === '/agent/chat') json = {
       session_id: 'one', reply: '测试', cards: [{ type: 'pipeline_detail', data: {
         id: 'cam1', streams: [stream], inference: [{ node: 'infer', target_fps: 10, actual_fps: 3 }],
@@ -139,9 +150,55 @@ try {
   await page.getByLabel('给助手发送消息').press('Enter');
   await page.getByText('检查摄像头和网络').waitFor();
   await button('确认执行').click();
+  assert(await button('历史会话').isDisabled());
   await page.getByText('已确认执行', { exact: false }).first().waitFor();
   assert.equal(confirmations, 1);
   assert.equal(configReads, 1);
+  await composer.fill('第一段的草稿');
+  await button('新对话').click();
+  assert.equal(await composer.inputValue(), '');
+  await composer.fill('第二段问题');
+  await composer.press('Enter');
+  await page.getByText('答复 第二段问题').waitFor();
+  assert.equal(chatRequests[1].session_id, undefined);
+  await button('历史会话').click();
+  const rows = page.locator('.agent-history-open');
+  assert.equal(await rows.count(), 2);
+  assert.equal(await rows.first().getAttribute('aria-current'), 'true');
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 780 });
+    for (const selector of ['.agent-head', '.agent-history']) {
+      assert(await page.locator(selector).evaluate(el => el.scrollWidth <= el.clientWidth));
+    }
+    if (process.env.TEST_SHOTS) await page.locator('.agent-drawer').screenshot({
+      path: path.join(process.env.TEST_SHOTS, 'agent-history-' + width + '.png'),
+    });
+  }
+  await rows.filter({ hasText: '查看管道' }).click();
+  await page.getByText('检查摄像头和网络').waitFor();
+  assert.equal(await composer.inputValue(), '第一段的草稿');
+  await composer.fill('追问');
+  await composer.press('Enter');
+  await page.getByText('答复 追问').waitFor();
+  assert.equal(chatRequests[2].session_id, 'one');
+  await page.reload();
+  await button('打开 Sevnce AI Pipe 助手').click();
+  await page.getByText('答复 追问').waitFor();
+  await button('历史会话').click();
+  await rows.filter({ hasText: '第二段问题' }).click();
+  await composer.fill('过期后的问题');
+  await composer.press('Enter');
+  await button('带入新对话').waitFor();
+  assert.equal(chatRequests[3].session_id, 'two');
+  await button('带入新对话').click();
+  assert.equal(await composer.inputValue(), '过期后的问题');
+  assert.equal(chats, 4);
+  await button('历史会话').click();
+  page.once('dialog', dialog => dialog.accept());
+  await button('删除会话 第二段问题').click();
+  await rows.filter({ hasText: '第二段问题' }).waitFor({ state: 'detached' });
+  assert.equal(await rows.count(), 1);
+  assert.equal(confirmations, 1);
   await button('关闭助手').click();
   await button('监控大屏').click();
   await page.locator('.wall .resource-trigger.warning').waitFor();

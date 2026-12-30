@@ -258,7 +258,7 @@ function normalizeCard(value: unknown): AgentCard | null {
   return card;
 }
 
-function normalizeCards(value: unknown): AgentCard[] {
+export function normalizeCards(value: unknown): AgentCard[] {
   if (!Array.isArray(value)) return [];
   return value
     .map((it) => normalizeCard(it))
@@ -275,7 +275,7 @@ function normalizePending(value: unknown): AgentPendingAction | null {
   return { action_id, tool, target, title, detail, expires_at };
 }
 
-function normalizeTrace(value: unknown): AgentTrace[] {
+export function normalizeTrace(value: unknown): AgentTrace[] {
   if (!Array.isArray(value)) return [];
   const out: AgentTrace[] = [];
   for (const item of value) {
