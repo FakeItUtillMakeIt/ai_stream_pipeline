@@ -171,21 +171,13 @@ body {
 .dot.err { background: var(--danger); box-shadow: 0 0 6px var(--danger); }
 
 /* Preserve the native cursor, hit testing and drag handles. */
-.pointer-halo {
+.pointer-light {
   position: fixed;
   top: 0;
   left: 0;
   z-index: 1000;
   pointer-events: none;
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  border: 1px solid rgba(39, 214, 255, .58);
-  box-shadow: 0 0 13px rgba(39, 214, 255, .22), inset 0 0 9px rgba(39, 214, 255, .15);
-  opacity: 0;
-  transition: opacity .16s ease-out;
-}
-.pointer-halo.visible { opacity: 1; }
-@media (prefers-reduced-motion: reduce), (forced-colors: active) {
-  .pointer-halo { display: none; }
+  width: 42px;
+  height: 42px;
+  background: radial-gradient(circle closest-side, rgba(68, 206, 245, .32), rgba(44, 187, 228, .13) 42%, rgba(44, 187, 228, 0));
 }

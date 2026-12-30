@@ -295,7 +295,7 @@ try {
   assert(!await page.locator('.wall-left').isVisible());
   await page.mouse.move(450, 350);
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
-  assert.equal(await page.locator('.pointer-halo.visible').count(), 0);
+  assert(await page.locator('.pointer-light').isHidden());
   await button('显示面板').click();
   await button('4').click();
   await page.locator('.wall-alarm').first().click();
@@ -344,26 +344,42 @@ try {
   for (const name of ['构建', '启动', '停止', '删除']) {
     await page.locator('.topbar').getByRole('button', { name, exact: true }).waitFor();
   }
-  const halo = page.locator('.pointer-halo');
+  const light = page.locator('.pointer-light');
   const canvas = await page.locator('.canvas').boundingBox();
   const x = Math.floor(canvas.x + canvas.width / 2);
   const y = Math.floor(canvas.y + canvas.height / 2);
   await page.mouse.move(x, y);
-  await page.waitForFunction(() => getComputedStyle(document.querySelector('.pointer-halo')).opacity === '1');
-  const ring = await halo.boundingBox();
-  assert(Math.abs(ring.x + ring.width / 2 - x) < 1 && Math.abs(ring.y + ring.height / 2 - y) < 1);
+  await light.waitFor({ state: 'visible' });
   assert(await page.evaluate(([x, y]) => !!document.elementFromPoint(x, y)?.closest('.canvas'), [x, y]));
+  const motion = await light.evaluate(async (el, [x, y]) => {
+    const center = () => {
+      const rect = el.getBoundingClientRect();
+      return rect.x + rect.width / 2;
+    };
+    const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    await nextFrame();
+    window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', clientX: x + 140, clientY: y }));
+    await nextFrame();
+    const first = center();
+    await nextFrame();
+    return { first, second: center() };
+  }, [x, y]);
+  assert(x < motion.first && motion.first < motion.second && motion.second <= x + 140);
+  await page.mouse.move(x + 15, y, { steps: 4 });
   await snap('editor-pointer');
+  await light.waitFor({ state: 'hidden', timeout: 2000 });
+  await page.mouse.move(x, y);
+  await light.waitFor({ state: 'visible' });
   await page.mouse.down();
   await page.mouse.move(x + 12, y + 10);
-  assert.equal(await page.locator('.pointer-halo.visible').count(), 0);
+  assert(await light.isHidden());
   await page.mouse.up();
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.mouse.move(x, y);
-  assert(!await halo.isVisible());
+  assert(await light.isHidden());
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.locator('.topbar input.pid').hover();
-  assert.equal(await page.locator('.pointer-halo.visible').count(), 0);
+  assert(await light.isHidden());
   await page.getByTitle('同步服务器（拉运行态并导入外部新建管道）').click();
   await page.locator('select.pid option[value="cam08"]').waitFor({ state: 'attached' });
   await page.locator('select.pid').selectOption('cam01');
