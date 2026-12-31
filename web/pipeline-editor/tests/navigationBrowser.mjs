@@ -276,7 +276,8 @@ try {
   assert.equal(await page.locator('.wall-cell').count(), 8);
   await snap('wall');
   // Use a canvas video track to exercise native playback without requiring an H.264 codec in CI.
-  const player = page.locator('.wall-cell video').first();
+  const firstWallCell = page.locator('.wall-cell').first();
+  const player = firstWallCell.locator('video');
   await player.evaluate(async video => {
     const canvas = document.createElement('canvas');
     video.srcObject = canvas.captureStream(5);
@@ -284,6 +285,38 @@ try {
     await video.play();
   });
   await see('.wall-video-state.playing');
+  await page.evaluate(() => {
+    const badge = document.querySelector('.wall-cell .wall-video-state');
+    if (!badge) throw new Error('wall status badge not found');
+    window.__wallStatusSequence = [badge.textContent?.trim() || ''];
+    window.__wallStatusObserver = new MutationObserver(() => {
+      const next = badge.textContent?.trim() || '';
+      if (window.__wallStatusSequence.at(-1) !== next) window.__wallStatusSequence.push(next);
+    });
+    window.__wallStatusObserver.observe(badge, {
+      attributes: true, attributeFilter: ['class'], childList: true, characterData: true, subtree: true,
+    });
+  });
+  // 短暂 waiting 在滞回窗口内恢复 playing，不应向大屏上报 connecting。
+  await player.evaluate(video => video.dispatchEvent(new Event('waiting')));
+  await page.waitForTimeout(250);
+  assert.equal(await firstWallCell.locator('.wall-video-state').innerText(), 'LIVE');
+  await player.evaluate(video => video.dispatchEvent(new Event('playing')));
+  await page.waitForTimeout(1600);
+  assert.deepEqual(await page.evaluate(() => window.__wallStatusSequence), ['LIVE']);
+  assert.equal(await firstWallCell.locator('.wall-video-state.playing').count(), 1);
+  // 持续 waiting 超过阈值后进入 connecting，恢复 playing 后立即回到 LIVE。
+  await player.evaluate(video => video.dispatchEvent(new Event('waiting')));
+  await page.waitForTimeout(250);
+  assert.equal(await firstWallCell.locator('.wall-video-state').innerText(), 'LIVE');
+  await firstWallCell.locator('.wall-video-state.connecting').waitFor({ timeout: 2500 });
+  assert.equal(await firstWallCell.locator('.wall-video-state').innerText(), '连接中');
+  await player.evaluate(video => video.dispatchEvent(new Event('playing')));
+  await see('.wall-video-state.playing');
+  assert.deepEqual(await page.evaluate(() => {
+    window.__wallStatusObserver?.disconnect();
+    return window.__wallStatusSequence;
+  }), ['LIVE', '连接中', 'LIVE']);
   await player.evaluate(video => video.pause());
   await see('.wall-video-state.paused');
   assert.equal(await page.locator('.wall-video-state.playing').count(), 0);

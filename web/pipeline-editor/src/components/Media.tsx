@@ -9,6 +9,8 @@ export interface LivePlayerMeta {
   bitrateKbps: number | null;
 }
 
+const WAITING_STATUS_DELAY_MS = 1400;
+
 // 实时预览播放器：HLS(.m3u8) 用 hls.js，原生 mp4/webm 用 <video>，其余提示
 // 网络/清单致命错误时自动重试（流刚启动时清单可能还没生成），避免一挂载就"无信号"卡死
 export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency = true, videoRef }: {
@@ -48,10 +50,19 @@ export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency 
     let hls: Hls | null = null;
     let retryTimer: number | undefined;
     let stallTimer: number | undefined;
+    let waitingStatusTimer: number | undefined;
     let disposed = false;
     let recoveringMedia = false;
+    let hasPlayed = false;
+    const clearWaitingStatus = () => {
+      window.clearTimeout(waitingStatusTimer);
+      waitingStatusTimer = undefined;
+    };
     const reconnect = () => {
-      if (!disposed) setReload(n => n + 1);
+      if (!disposed) {
+        clearWaitingStatus();
+        setReload(n => n + 1);
+      }
     };
     const online = () => {
       retries.current = 0;
@@ -72,24 +83,34 @@ export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency 
     };
     const onWaiting = () => {
       if (v.paused || v.ended || v.error) return;
-      statusRef.current?.('connecting');
+      // HLS 切分片时常见瞬时 waiting；确认持续等待后再切到 connecting，避免状态闪烁。
+      if (hasPlayed && waitingStatusTimer === undefined) {
+        waitingStatusTimer = window.setTimeout(() => {
+          waitingStatusTimer = undefined;
+          if (!disposed && !v.paused && !v.ended && !v.error) statusRef.current?.('connecting');
+        }, WAITING_STATUS_DELAY_MS);
+      }
       if (!isHls || stallTimer !== undefined) return;
       stallTimer = window.setTimeout(reconnect, 15000);
     };
     const onPause = () => {
       clearStall();
+      clearWaitingStatus();
       if (!v.error && retryTimer === undefined) statusRef.current?.(v.ended ? 'ended' : 'paused');
     };
     const onPlaying = () => {
       clearStall();
+      clearWaitingStatus();
       retries.current = 0;
       recoveringMedia = false;
+      hasPlayed = true;
       setError('');
       statusRef.current?.('playing');
       reportMeta();
     };
     const onVideoError = () => {
       clearStall();
+      clearWaitingStatus();
       statusRef.current?.('error');
     };
     const onLoadedMeta = () => reportMeta();
@@ -113,6 +134,7 @@ export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency 
       hls.on(Hls.Events.ERROR, (_e, data) => {
         if (disposed || !data.fatal || retryTimer !== undefined) return;
         clearStall();
+        clearWaitingStatus();
         // 短暂断流快速重试。长时间离线后逐步延长间隔，减少媒体服务的请求量。
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR || data.type === Hls.ErrorTypes.OTHER_ERROR) {
           const attempt = ++retries.current;
@@ -145,6 +167,7 @@ export function LivePlayer({ url, compact = false, onStatus, onMeta, lowLatency 
       disposed = true;
       window.removeEventListener('online', online);
       clearStall();
+      clearWaitingStatus();
       v.removeEventListener('playing', onPlaying);
       v.removeEventListener('pause', onPause);
       v.removeEventListener('ended', onPause);
