@@ -24,7 +24,7 @@ assert.match(field.label || '', /告警代码/);
 
 assert.strictEqual(defaultAlarmCode('person_intrusion'), 1);
 assert.strictEqual(defaultAlarmCode('falling'), 6);
-assert.strictEqual(defaultAlarmCode('rising'), 11);
+assert.strictEqual(defaultAlarmCode('rising'), 22);
 assert.strictEqual(defaultAlarmCode('sleep_on_duty'), 10);
 assert.strictEqual(defaultRule('person_intrusion').params.alarm_code, 1);
 assert.strictEqual(defaultRule('sleep_on_duty').params.alarm_code, 10);

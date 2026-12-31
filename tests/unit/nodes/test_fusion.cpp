@@ -371,3 +371,65 @@ TEST_F(FusionFixture, CrossNmsDedup) {
     EXPECT_EQ(merged->detections.size(), 1u);
     EXPECT_FLOAT_EQ(merged->detections[0].confidence, 0.9f);  // 保留高置信度
 }
+
+TEST_F(FusionFixture, PersistExpiresAndEmptyFramesReachRules) {
+    setup({{"mode", "action"}, {"action_source", "action1"},
+           {"action_persist", true}, {"action_ttl_ms", 300}});
+    auto action = makeDetResult("action1", 1, 1, {});
+    action->action_results.push_back({-1, "climbing", 0.9f});
+    fusion->pushData(action);
+    fusion->pushData(makeDetResult("tracker", 1, 2, {{0,"person"}}));
+    fusion->pushData(makeDetResult("tracker", 1, 302, {}));
+    auto next = makeDetResult("action1", 1, 400, {});
+    next->action_results = action->action_results;
+    fusion->pushData(next);
+    fusion->pushData(makeDetResult("action1", 1, 401, {}));
+    fusion->pushData(makeDetResult("tracker", 1, 402, {{0,"person"}}));
+    ASSERT_TRUE(waitUntil([&]{ return sink->count() >= 3; }));
+    auto frames = sink->received();
+    EXPECT_EQ(std::dynamic_pointer_cast<InferenceResultPacket>(frames[0])->action_results.size(), 1u);
+    EXPECT_TRUE(std::dynamic_pointer_cast<InferenceResultPacket>(frames[1])->action_results.empty());
+    EXPECT_TRUE(std::dynamic_pointer_cast<InferenceResultPacket>(frames[2])->action_results.empty());
+}
+
+TEST_F(FusionFixture, EmptyHumanSourceVersusUnavailable) {
+    setup({{"mode","detection_merge"}, {"detection_sources", {"human","scene"}}});
+    for (int i = 0; i < 3; ++i) {
+        auto human = makeDetResult("human", 1, i, {});
+        human->human_source = true;
+        human->inference_skipped = i == 1;
+        human->inference_failed = i == 2;
+        fusion->pushData(human);
+        fusion->pushData(makeDetResult("scene", 1, i, {{0,"smoke"}}));
+    }
+    ASSERT_TRUE(waitUntil([&]{ return sink->count() == 3; }));
+    auto frames = sink->received();
+    for (size_t i = 0; i < frames.size(); ++i) {
+        auto result = std::dynamic_pointer_cast<InferenceResultPacket>(frames[i]);
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result->human_unobserved, i > 0);
+        EXPECT_FALSE(result->inference_skipped);
+        EXPECT_FALSE(result->inference_failed);
+    }
+}
+
+TEST_F(FusionFixture, UnconfiguredActionSourceClearsStaleLabelsWithoutEmittingEmptyBodyFrame) {
+    setup({{"mode", "action"}, {"action_persist", true}});
+    auto action = makeDetResult("videomae", 1, 10, {});
+    action->action_source = true;
+    action->action_results.push_back({-1, "climbing", 0.9f});
+    fusion->pushData(action);
+    auto negative = makeDetResult("videomae", 1, 12, {});
+    negative->action_source = true;
+    fusion->pushData(negative);
+    auto late = makeDetResult("videomae", 1, 11, {});
+    late->action_source = true;
+    late->action_results = action->action_results;
+    fusion->pushData(late);
+    fusion->pushData(makeDetResult("tracker", 1, 13, {{0,"person"}}));
+    ASSERT_TRUE(waitUntil([&]{ return sink->count() >= 1; }));
+    auto result = std::dynamic_pointer_cast<InferenceResultPacket>(sink->received().front());
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->frame_id, 13);
+    EXPECT_TRUE(result->action_results.empty());
+}

@@ -657,7 +657,7 @@ function Editor() {
               </label>
             </div>
           )}
-          <PropertyPanel node={selectedNode} allNodeIds={nodes.map((n) => n.id)} graphNodes={graphNodes} onChange={onParamChange} onDelete={onDeleteNode} onRename={renameNode} settings={settings} role={role} />
+          <PropertyPanel node={selectedNode} allNodeIds={nodes.map((n) => n.id)} graphNodes={graphNodes} graphEdges={edges.map(e => ({ from: e.source, to: e.target }))} onChange={onParamChange} onDelete={onDeleteNode} onRename={renameNode} settings={settings} role={role} />
           <div className="logdrawer">
             <div className="log-head">
               <span className="lg-title">日志</span>

@@ -26,7 +26,7 @@ namespace ai_stream
         {
             for (const auto &cls : down_classes_)
             {
-                if (name == cls)
+                if (core::canonicalLabel(name) == core::canonicalLabel(cls))
                 {
                     return true;
                 }
@@ -92,7 +92,7 @@ namespace ai_stream
             LOG_INFO_FMT("FallingRule::initialize() person_class={}, down_classes={}, down_confirm_ms={}, track_timeout_ms={}, alert_duration_ms={}",
                          person_class_, down_classes_.size(), down_confirm_ms_, track_timeout_ms_, alert_duration_ms_);
 
-            return parseZones(config);
+            return down_confirm_ms_ >= 0 && track_timeout_ms_ > 0 && !isDownClass(person_class_) && parseZones(config);
         }
 
         void FallingRule::onPreProcess(const std::shared_ptr<core::InferenceResultPacket> &packet)
@@ -100,8 +100,21 @@ namespace ai_stream
             // 更新轨迹类别转移状态（每帧仅一次）
             const int64_t now_ms = packet->timestamp_ms;
             confirmed_falls_.clear();
-            updateTrackStates(packet, now_ms);
             cleanupStaleTracks(now_ms);
+            updateTrackStates(packet, now_ms);
+        }
+
+        void FallingRule::onObservationGap(int64_t gap)
+        {
+            if (gap > track_timeout_ms_)
+                return;
+            for (auto &[track_id, state] : track_states_)
+            {
+                (void)track_id;
+                state.last_seen_ms += gap;
+                if (state.in_down && !state.confirmed)
+                    state.down_start_ms += gap;
+            }
         }
 
         void FallingRule::updateTrackStates(
@@ -158,6 +171,10 @@ namespace ai_stream
                         confirmed_falls_[detection.track_id] = detection;
                     }
                 }
+                else if (core::isHuman(detection.class_name))
+                {
+                    track_states_.erase(detection.track_id);
+                }
             }
         }
 
@@ -165,7 +182,7 @@ namespace ai_stream
         {
             for (auto it = track_states_.begin(); it != track_states_.end();)
             {
-                if (now_ms - it->second.last_seen_ms > track_timeout_ms_)
+                if (now_ms < it->second.last_seen_ms || now_ms - it->second.last_seen_ms > track_timeout_ms_)
                 {
                     it = track_states_.erase(it);
                 }
@@ -181,6 +198,7 @@ namespace ai_stream
             LOG_INFO_FMT("FallingRule::reset()");
             std::lock_guard<std::mutex> lock(mutex_);
             zone_alert_map_.clear();
+            unknown_since_ = -1;
             track_states_.clear();
             confirmed_falls_.clear();
         }

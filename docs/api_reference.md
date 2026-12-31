@@ -244,8 +244,9 @@ decode → ai_sampler → resize_normalize → detection_infer
 }
 ```
 
-> `falling` 告警规则的 `down_class` 必须与检测模型实际类别名一致
-> （本仓库 14 类模型输出 `fall_down`，须写 `"down_class": ["fall_down"]`）。
+> `falling` 告警规则的 `down_class` 省略或为空数组时使用默认 `["down"]`；
+> 显式配置字符串或数组会替换默认值，可加入模型自定义倒地类别。匹配使用
+> `canonicalLabel` 归一化，配置值中的 `down` 与 `fall_down` 始终互通。
 
 ---
 
@@ -645,7 +646,7 @@ worker 和推理引擎，可能增加显存占用。仅调整类别阈值的书�
 }
 ```
 
-推理节点通过 `model_role` + `model_categories` 声明能力（detection 节点写在 `detector_config` 内，relation/action 节点写在 params 顶层）。构建/启动时会校验已启用告警规则的模型角色、类别和动作标签；缺失时拒绝构建。
+推理节点通过 `model_role` + `model_categories` 声明能力（detection 节点写在 `detector_config` 内，relation/action 节点写在 params 顶层）。构建/启动时会按每个告警节点的上游可达子图校验已启用规则；缺失或空的 `edges` 等价于无连接。缺少模型角色、类别或动作标签时拒绝构建。`falling`、`moving_phone_call`、`person_loitering`、`rising` 以及 `pose` 模式的动作规则始终要求上游可达 tracker；`absence` 仅在未配置 `rule_zones` 时要求 tracker，配置岗位区域后不强制。`model` 模式动作规则配置非空 `rule_zones` 会拒绝，局部区域需显式配置 `action_recongnition_mode: "pose"` 并接入 tracker。
 
 ## GET /api/v1/pipeline/get-config?id=<id>
 默认优先返回 `save-config` 保存的编辑稿，没有编辑稿时返回上次构建成功的配置。

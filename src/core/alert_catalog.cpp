@@ -1,5 +1,6 @@
 // src/core/alert_catalog.cpp
 #include "ai_stream/core/alert_catalog.h"
+#include "ai_stream/core/detection_semantics.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -90,8 +91,8 @@ const std::vector<AlertRuleInfo>& rulesStorage() {
         rule("falling", "跌倒(过程)", kPerson, "P0", {"person_behavior_det"}, {"person", "fall_down"}),
         rule("fall_down", "跌倒(检测框)", kPerson, "P0", {"person_behavior_det"}, {"person", "fall_down"}),
         rule("rising", "起身", kPerson, "P2", {"person_behavior_det"}, {"person"}),
-        rule("photographer", "揽拍", kPerson, "P2", {"person_behavior_det"}, {"person"}),
-        rule("unlicensed_verdor", "无证摊贩", kPerson, "P2", {"person_behavior_det"}, {"person"}),
+        rule("photographer", "揽拍", kPerson, "P2", {"person_behavior_det"}, {"person", "camera", "pad"}),
+        rule("unlicensed_verdor", "无证摊贩", kPerson, "P2", {"person_behavior_det"}, {"person", "toy"}),
         rule("missing_helmet", "未戴安全帽", kPerson, "P1", {"person_behavior_det"}, {"person", "head", "helmet"}),
         rule("missing_work_clothes", "未穿工作服", kPerson, "P1", {"person_behavior_det"}, {"person", "work_clothes"}),
         rule("missing_safety_belt", "未系安全带", kPerson, "P1", {"person_behavior_det"}, {"person", "safety_belt"}),
@@ -215,7 +216,11 @@ AlertBindingValidation validateAlertBindings(const nlohmann::json& graph) {
     AlertBindingValidation result;
     if (!graph.is_object() || !graph.contains("nodes") || !graph["nodes"].is_array()) return result;
 
-    const auto caps = collectModelCapabilities(graph);
+    const auto all_caps = collectModelCapabilities(graph);
+    // Missing edges mean the graph has no connections; validate each alert against
+    // its own reachable upstream subgraph.
+    const auto edges = graph.value("edges", nlohmann::json::array());
+    std::vector<ModelCapability> caps;
     auto hasCategory = [&](const std::string& category) {
         for (const auto& c : caps) if (contains(c.categories, category)) return true;
         return false;
@@ -228,7 +233,8 @@ AlertBindingValidation validateAlertBindings(const nlohmann::json& graph) {
                                const std::string& cls) {
         for (const auto& c : caps) {
             if (!contains(roles, c.role)) continue;
-            if (contains(c.classes, cls)) return true;
+            for (const auto& name : c.classes)
+                if (canonicalLabel(name) == canonicalLabel(cls)) return true;
         }
         return false;
     };
@@ -241,37 +247,92 @@ AlertBindingValidation validateAlertBindings(const nlohmann::json& graph) {
         return false;
     };
 
-    std::unordered_set<std::string> seen;
     for (const auto& node : graph["nodes"]) {
         if (!node.is_object() || node.value("type", "") != "alert") continue;
+        // Validate each alert node against its own upstream subgraph.
+        std::unordered_set<std::string> upstream{node.value("id", "")};
+        if (edges.is_array() && !edges.empty()) {
+            bool changed;
+            do {
+                changed = false;
+                for (const auto& e : edges)
+                    if (e.is_object() && upstream.count(e.value("to", "")))
+                        changed |= upstream.insert(e.value("from", "")).second;
+            } while (changed);
+        }
+        auto connected = [&](const auto& id) { return upstream.count(id) != 0; };
+        caps.clear();
+        for (const auto& c : all_caps) if (connected(c.node_id)) caps.push_back(c);
+        bool tracker = false;
+        for (const auto& n : graph["nodes"])
+            if (n.is_object() && n.value("type", "") == "tracker" && connected(n.value("id", "")))
+                tracker = true;
         const nlohmann::json params = node.value("params", nlohmann::json::object());
         if (!params.contains("rules") || !params["rules"].is_array()) continue;
         for (const auto& r : params["rules"]) {
             if (!r.is_object()) continue;
             const std::string type = r.value("type", "");
-            if (type.empty() || !seen.insert(type).second) continue;
+            const auto options = r.value("params", nlohmann::json::object());
 
-            const AlertRuleInfo* meta = findAlertRule(type);
+            const AlertRuleInfo* meta = findAlertRule(type == "clambing" ? "climbing" : type);
             if (!meta) {
                 result.warnings.push_back("告警规则 " + type + " 未加入告警目录，跳过模型校验");
                 continue;
             }
             if (meta->required_models.empty()) continue;
 
-            if (!hasCategory(meta->category)) {
+            const bool action = meta->category == kAction;
+            const bool pose = action && options.value("action_recongnition_mode", "model") == "pose";
+            const bool zoned = options.contains("rule_zones") && !options["rule_zones"].empty();
+            const auto message = "规则 " + meta->label + "(" + type + ") ";
+            if ((pose || type == "falling" || type == "moving_phone_call" || type == "rising" ||
+                 type == "person_loitering" || (type == "absence" && !zoned)) && !tracker)
+                result.errors.push_back(message + "需要上游跟踪节点");
+            if (action && !pose && zoned)
+                result.errors.push_back(message + "全画面动作模型无法定位到区域，请使用姿态模式或清空区域");
+            const bool needsHead = type == "phone_call" || type == "moving_phone_call" ||
+                                   type == "smoking" || type == "missing_work_clothes" ||
+                                   type == "missing_safety_belt";
+            if (needsHead &&
+                !hasClassInRoles(meta->required_models, "head") &&
+                !hasClassInRoles(meta->required_models, "helmet"))
+                result.errors.push_back(message + "需要 head 或 helmet");
+            if (!pose && !hasCategory(meta->category)) {
                 result.errors.push_back("规则 " + meta->label + "(" + type + ") 需要场景类别 " +
                                         meta->category + "，当前模板没有对应模型");
             }
-            for (const auto& role : meta->required_models) {
+            auto models = meta->required_models;
+            if (pose) models = {"person_behavior_det", "pose"};
+            if (type == "child_near_boundary" && options.value("geometric_fallback", false))
+                models = {"boundary_det"};
+            for (const auto& role : models) {
                 if (!hasRole(role)) {
                     result.errors.push_back("规则 " + meta->label + "(" + type + ") 需要模型角色 " + role);
                 }
             }
-            for (const auto& cls : meta->required_classes) {
-                if (!hasClassInRoles(meta->required_models, cls)) {
+            auto classes = meta->required_classes;
+            if (type == "falling") {
+                classes = {options.value("person_class", "person")};
+                auto names = stringsOf(options, "down_class");
+                if (names.empty()) names = {"down"};
+                if (std::none_of(names.begin(), names.end(), [&](const auto& cls) {
+                    return hasClassInRoles(models, cls);
+                })) result.errors.push_back(message + "缺少倒地类别 down / fall_down 或指定类别");
+            }
+            if (type == "person_loitering") classes = {options.value("target_class", "person")};
+            if (type == "child_near_boundary") {
+                classes = {options.value("child_class", "child")};
+                const auto boundaries = options.value("boundary_classes", std::vector<std::string>{"wall", "gate"});
+                if (std::none_of(boundaries.begin(), boundaries.end(), [&](const auto& cls) {
+                    return hasClassInRoles({"boundary_det"}, cls);
+                })) result.errors.push_back(message + "缺少边界检测类别");
+            }
+            for (const auto& cls : classes) {
+                if (!hasClassInRoles(models, cls)) {
                     result.errors.push_back("规则 " + meta->label + "(" + type + ") 需要模型类别 " + cls);
                 }
             }
+            if (pose) continue;
             for (const auto& label : meta->required_labels) {
                 if (!hasLabelInRoles(meta->required_models, label)) {
                     result.errors.push_back("规则 " + meta->label + "(" + type + ") 需要动作标签 " + label);

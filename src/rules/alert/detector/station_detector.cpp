@@ -21,24 +21,18 @@ StationDetector::StationDetector(int min_stay_duration,
     , m_track_expire_time(10000) {
 }
 
-std::vector<StationRegion> StationDetector::getAllStations(std::vector<ai_stream::core::InferenceResultPacket::BBox>& all_detections) 
-{
-    std::vector<StationRegion> stations;
-    for(const auto& each_det : all_detections)
-    {
-        if(each_det.class_name == "person") // 只考虑人员检测结果
-        {
-            // 将Detection转换为Rect2f
-            Rect2f bbox(each_det.x, each_det.y, each_det.w, each_det.h);
-            // 更新每个目标
-            update(each_det.track_id, bbox, getCurrentTime());
-            // 获取岗位区域
-            StationRegion region;
-            if (getStationRegion(each_det.track_id, region)) {
-                stations.push_back(region);
-            }
-        }
+std::vector<StationRegion> StationDetector::getAllStations(
+        const std::vector<ai_stream::core::InferenceResultPacket::BBox>& detections,
+        int64_t timestamp_ms) {
+    cleanExpiredTracks(timestamp_ms);
+    for (const auto& det : detections) {
+        // Learn from stable normal poses. Sleeping/down still count as occupants.
+        if (!det.stale && det.class_name == "person")
+            update(det.track_id, Rect2f(det.x, det.y, det.w, det.h), timestamp_ms);
     }
+    std::vector<StationRegion> stations;
+    for (const auto& [id, station] : m_stations)
+        if (station.is_valid) stations.push_back(station);
     return stations;
 }
 
@@ -55,64 +49,31 @@ void StationDetector::update(int track_id, const Rect2f& bbox, long long timesta
         return;
     }
     
-    PixelPoint current_pos = getStablePoint(bbox);
-    
-    // 获取或创建轨迹
+    const auto position = getStablePoint(bbox);
     auto& track = m_tracks[track_id];
-    track.last_seen_time = timestamp;
-    if (track.id == -1) {
+    if (track.id == -1 || timestamp < track.last_seen_time ||
+        timestamp - track.last_seen_time > 2000 ||
+        !isPositionStable(position, track.last_position)) {
         track.id = track_id;
-        track.last_position = current_pos;
         track.stay_start_time = timestamp;
+        track.last_position = position;
+        track.history.clear();
     }
-    
-    // 如果已经有岗位区域，不需要再学习
-    if (track.has_station) {
-        track.last_position = current_pos;
-        track.history.push_back(bbox);
-        // 限制历史大小
-        while (track.history.size() > 1000) {
-            track.history.pop_front();
-        }
-        cleanExpiredTracks(timestamp);
-        return;
-    }
-    
-    // 检查位置稳定性
-    bool is_stable = isPositionStable(current_pos, track.last_position);
-    
-    if (is_stable) {
-        // 位置稳定，开始或继续计时
-        if (track.stay_start_time == 0) {
-            track.stay_start_time = timestamp;
-        } else if (!track.has_station) {
-            long long stay_duration = timestamp - track.stay_start_time;
-            // 达到停留时长阈值，生成岗位区域
-            if (stay_duration >= m_min_stay_duration && 
-                (int)track.history.size() >= m_min_history_size) {
-                
-                std::vector<PixelPoint> region = calculateRegion(track.history);
-                track.station = StationRegion(track_id, region, timestamp);
-                track.has_station = true;
-                m_stations[track_id] = track.station;
-            }
-        }
-    } else {
-        // 位置变化，重置计时
-        track.stay_start_time = 0;
-    }
-    
-    // 记录历史
+    track.last_seen_time = timestamp;
+    if (track.has_station || m_stations.count(track_id)) return;
     track.history.push_back(bbox);
-    track.last_position = current_pos;
-    
-    // 限制历史大小
-    while (track.history.size() > 1000) {
-        track.history.pop_front();
+    if (static_cast<int>(track.history.size()) > m_min_history_size) track.history.pop_front();
+    if (timestamp - track.stay_start_time < m_min_stay_duration ||
+        static_cast<int>(track.history.size()) < m_min_history_size) return;
+
+    // A replacement worker must not create a second station at the same desk.
+    for (const auto& [id, station] : m_stations) {
+        if (pointInPolygon({bbox.centerX(), bbox.centerY()}, station.region)) return;
     }
-    
-    // 清理过期轨迹
-    cleanExpiredTracks(timestamp);
+    if (m_stations.size() >= 255) return;
+    track.station = StationRegion(track_id, calculateRegion(track.history), timestamp);
+    track.has_station = true;
+    m_stations.emplace(track_id, track.station);
 }
 
 bool StationDetector::getStationRegion(int track_id, StationRegion& out_region) {
@@ -135,8 +96,8 @@ void StationDetector::resetStation(int track_id) {
         it->second.has_station = false;
         it->second.stay_start_time = 0;
         it->second.history.clear();
-        m_stations.erase(track_id);
     }
+    m_stations.erase(track_id);
 }
 
 void StationDetector::clearAllStations() {
@@ -287,19 +248,13 @@ bool StationDetector::isPositionStable(const PixelPoint& current, const PixelPoi
     return (dx * dx + dy * dy) < (m_position_threshold * m_position_threshold);
 }
 
-long long StationDetector::getCurrentTime() {
-    auto now = std::chrono::system_clock::now();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        now.time_since_epoch()).count();
-}
-
 void StationDetector::cleanExpiredTracks(long long current_time) {
-    // 按“最近出现时间”回收轨迹及对应岗位区域，避免陈旧岗位永久驻留导致误报/内存增长
+    // 轨迹超时回收，已学习的岗位独立保留。
     auto it = m_tracks.begin();
     while (it != m_tracks.end()) {
-        if (it->second.last_seen_time > 0 &&
+        if (current_time < it->second.last_seen_time ||
             current_time - it->second.last_seen_time > m_track_expire_time) {
-            m_stations.erase(it->first);
+            // Learned stations survive worker departure until reset.
             it = m_tracks.erase(it);
         } else {
             ++it;

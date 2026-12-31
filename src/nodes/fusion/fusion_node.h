@@ -68,6 +68,7 @@ namespace nodes {
         // 用于 VideoMAE 这类隔窗才出结果的模型：否则规则侧只见到孤立单帧动作，
         // 攒不够 duration_ms 就永不告警。默认 false 保持"一次性消费"旧行为。
         bool action_persist_ = false;
+        int64_t action_ttl_ms_ = 1000;
 
         // 帧配对状态（仅 worker 线程访问）
         struct PendingFrame {

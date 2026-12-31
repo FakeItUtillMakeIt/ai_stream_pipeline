@@ -7,8 +7,10 @@ import { ensureInstanceSinkUrls } from '../graph/instanceUrls';
 import { RULE_SCHEMA, defaultAlarmCode } from '../schema/ruleSchema';
 import {
   ALERT_CATEGORIES, RULE_META, categoryLabel,
-  collectModelCapabilities, ruleUnavailableReason, severityTone,
+  canonicalRuleType, collectModelCapabilities, ruleUnavailableReason,
+  severityTone,
 } from '../schema/alertCatalog';
+import { candidateImplRule, implRuleDisplayState } from './implRuleState';
 import { LivePlayer } from './Media';
 import PipelineDetails from './PipelineDetails';
 import { alertsLink, detailsLink, parseRoute } from '../api/navigation';
@@ -16,10 +18,10 @@ import { deviceState, publicAddress, states } from '../api/deviceHealth';
 import EditableCombo from './EditableCombo';
 
 const SOURCE_TYPES = ['file_source', 'rtsp_source'];
-const ruleLabel = (type: string) => RULE_SCHEMA[type]?.label || type;
+const ruleLabel = (type: string) => RULE_SCHEMA[canonicalRuleType(type)]?.label || type;
 // 与后端各规则构造函数默认值保持一致，用于输入框 placeholder
 const ALERT_DURATION_DEFAULT: Record<string, number> = { climbing: 500, rising: 500, falling: 300 };
-const alertDurationDefault = (type: string) => ALERT_DURATION_DEFAULT[type] ?? 1000;
+const alertDurationDefault = (type: string) => ALERT_DURATION_DEFAULT[canonicalRuleType(type)] ?? 1000;
 const THRESH_KEYS = ['relation_threshold', 'conf_threshold', 'confidence_threshold', 'score_threshold'];
 // 阈值滑条标签：按实际键名显示，避免把置信度阈值误标成关系分
 const threshLabel = (key: string) => key === 'relation_threshold'
@@ -336,9 +338,9 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
 
   const saveEdit = async () => {
     if (!edit) return;
-    const caps = collectModelCapabilities(edit.draft.graph.nodes);
+    const caps = collectModelCapabilities(edit.draft.graph.nodes, edit.draft.graph.edges);
     const blocked = edit.rules
-      .map((r) => ({ type: r.type, reason: ruleUnavailableReason(r.type, caps) }))
+      .map((r) => ({ type: r.type, reason: ruleUnavailableReason(r.type, caps, r.params) }))
       .filter((x) => !!x.reason);
     if (blocked.length) {
       setOperationError('存在未绑定模型的告警项，不能保存：' +
@@ -375,7 +377,10 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
     if (!edit) return;
     const on = !!edit.rules.find((r) => r.type === type);
     if (!on) {
-      const reason = ruleUnavailableReason(type, collectModelCapabilities(edit.draft.graph.nodes));
+      const candidate = candidateImplRule(edit, type);
+      const reason = ruleUnavailableReason(type,
+        collectModelCapabilities(edit.draft.graph.nodes, edit.draft.graph.edges),
+        candidate.params);
       if (reason) {
         setErr(`不能开启「${ruleLabel(type)}」：${reason}`);
         return;
@@ -384,8 +389,7 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
     setEdit((e) => {
       if (!e) return e;
       if (e.rules.find((r) => r.type === type)) return { ...e, rules: e.rules.filter((r) => r.type !== type) };
-      const orig = derive(e.draft).rules.find((r) => r.type === type);
-      return { ...e, rules: [...e.rules, orig ? clone(orig) : { type, params: { name: type } }] };
+      return { ...e, rules: [...e.rules, candidateImplRule(e, type)] };
     });
   };
   const setThreshold = (type: string, val: number) => {
@@ -525,7 +529,7 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
       <span className="idi-label">{x.label}</span><span className="idi-val">{publicAddress(x.detail)}</span></div>)}
   </div>;
 
-  const editCaps = edit ? collectModelCapabilities(edit.draft.graph.nodes) : null;
+  const editCaps = edit ? collectModelCapabilities(edit.draft.graph.nodes, edit.draft.graph.edges) : null;
   const editDetNodes = edit ? edit.draft.graph.nodes.filter((n) => n.type === 'detection_infer') : [];
   const allRuleTypes = edit ? Array.from(new Set(edit.allRuleTypes)) : [];
   const ruleGroups = edit
@@ -533,12 +537,12 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
         .map((cat) => ({
           cat,
           types: allRuleTypes
-            .filter((t) => RULE_META[t]?.category === cat.id)
+            .filter((t) => RULE_META[canonicalRuleType(t)]?.category === cat.id)
             .sort((a, b) => a.localeCompare(b)),
         }))
         .filter((g) => g.types.length)
     : [];
-  const unknownRuleTypes = allRuleTypes.filter((t) => !RULE_META[t]);
+  const unknownRuleTypes = allRuleTypes.filter((t) => !RULE_META[canonicalRuleType(t)]);
   const roleStatus = editCaps ? [
     { role: 'person_behavior_det', label: '9cls' },
     { role: 'action', label: 'action' },
@@ -549,13 +553,11 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
 
   const renderImplRule = (t: string) => {
     if (!edit) return null;
-    const on = !!edit.rules.find((r) => r.type === t);
-    const rule = edit.rules.find((r) => r.type === t);
+    const { on, rule, reason } = implRuleDisplayState(edit, t, editCaps);
     const tk = rule ? THRESH_KEYS.find((x) => typeof rule.params[x] === 'number') : undefined;
     const dur = rule?.params?.alert_duration_ms;
     const code = rule?.params?.alarm_code;
-    const reason = editCaps ? ruleUnavailableReason(t, editCaps) : null;
-    const meta = RULE_META[t];
+    const meta = RULE_META[canonicalRuleType(t)];
     return (
       <div key={t} className={'impl-rule' + (on ? '' : ' locked') + (reason && !on ? ' unavailable' : '')}>
         <div className="impl-rule-head">
@@ -786,7 +788,8 @@ export default function ImplConsole({ settings, setSettings, role, route, onDiag
                     </div>
                   )}
                   {ruleGroups.map(({ cat, types }) => {
-                    const available = editCaps ? types.filter((t) => !ruleUnavailableReason(t, editCaps)).length : types.length;
+                    const available = editCaps ? types.filter((t) =>
+                      !implRuleDisplayState(edit, t, editCaps).reason).length : types.length;
                     return (
                       <div className="impl-rule-group" key={cat.id}>
                         <div className="impl-rule-group-head">

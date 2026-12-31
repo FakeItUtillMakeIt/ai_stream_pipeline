@@ -45,7 +45,8 @@ private:
 
     // 轨迹 ID 缝合：目标短暂丢失或类别跃迁（如跌倒）导致 tracker 新建 ID 时，
     // 依据时空邻近性将新 ID 归并到最近丢失的轨迹，保持下游 ID 稳定
-    void applyStitching(std::vector<UnifiedTrackResult>& tracks, int64_t frame_id);
+    void applyStitching(std::vector<UnifiedTrackResult>& tracks, int64_t frame_id,
+                        const std::vector<core::InferenceResultPacket::BBox>& detections);
     void cleanupStitchState(int64_t frame_id);
 
     struct TrackMemory {

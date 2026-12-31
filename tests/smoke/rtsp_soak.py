@@ -27,7 +27,7 @@ def emit(event, **values):
     print(json.dumps(dict(event=event, **values), allow_nan=False), flush=True)
 
 
-def pipeline(name, url, engine):
+def pipeline(name, url, engine, with_rules=False):
     graph = json.loads(GRAPH.read_text())['graph']
     graph['nodes'] = [n for n in graph['nodes'] if n['id'] in NODES]
     graph['edges'] = [e for e in graph['edges'] if {e['from'], e['to']} <= NODES]
@@ -38,6 +38,17 @@ def pipeline(name, url, engine):
         url=url, source_id=name, reconnect_attempts=3, recovery_interval_s=2))
     nodes['infer_yolov8']['params']['detector_config'].update(
         model_path=str(engine), batch_inference=True)
+    if with_rules:
+        rules = ['person_intrusion', 'person_loitering', 'human_gathering', 'absence',
+                 'sleep_on_duty', 'fall_down', 'falling', 'missing_helmet',
+                 'missing_safety_belt', 'missing_work_clothes', 'smoking', 'phone_call',
+                 'moving_phone_call', 'rising']
+        graph['nodes'].extend([
+            dict(id='track', type='tracker', params=dict(tracker_type='ocsort', sub_stream_id=name)),
+            dict(id='alert', type='alert', params=dict(process_type='parallel',
+                 rules=[dict(type=r, params=dict(name=r)) for r in rules]))])
+        graph['edges'].extend([{'from': 'infer_yolov8', 'to': 'track'},
+                               {'from': 'track', 'to': 'alert'}])
     return dict(id=name, graph=graph)
 
 
@@ -185,7 +196,7 @@ paths:
                     raise
                 time.sleep(.1)
         self.start('publisher', ['ffmpeg', '-nostdin', '-v', 'warning', '-re', '-stream_loop',
-                                 '-1', '-i', str(ROOT / 'tests/data/sample_5s.mp4'), '-an',
+                                 '-1', '-i', str(self.args.video.resolve()), '-an',
                                  '-c:v', 'copy', '-rtsp_transport', 'tcp', '-f', 'rtsp', self.url])
         time.sleep(1)
         self.check()
@@ -227,6 +238,14 @@ paths:
         frames = counts(metrics, self.names)
         if frames.keys() != self.names:
             raise RuntimeError(f'missing live streams: {sorted(self.names - frames.keys())}')
+        if self.args.with_rules:
+            alerts = {name: n for name in self.names for n in metrics['pipelines'][name]
+                      if n['type'] == 'alert'}
+            if alerts.keys() != self.names:
+                raise RuntimeError('missing alert nodes')
+            # Use cumulative packet counters so a stalled rule worker cannot pass on
+            # detector throughput or a stale instantaneous FPS reading alone.
+            frames.update({f'{k}/alert': n['total_packets'] for k, n in alerts.items()})
         usage = resources(self.children['server'].pid, metrics['system'])
         emit('sample', time=round(time.time(), 2), completed=frames, **usage)
         return time.monotonic(), frames, usage
@@ -240,9 +259,9 @@ paths:
             delay = remaining if remaining < self.args.interval + 0.5 else self.args.interval
             time.sleep(delay)
             now, current, usage = self.sample()
-            stalled = [k for k in self.names if current[k] <= last[k]]
+            stalled = [k for k in last if current[k] <= last[k]]
             if stalled:
-                raise RuntimeError(f'stalled inference or counter reset: {stalled}')
+                raise RuntimeError(f'stalled pipeline or counter reset: {stalled}')
             remaining = start + duration - now
             if remaining <= 0:
                 break
@@ -274,7 +293,7 @@ paths:
         self.media()
         self.server(time.monotonic() + self.args.timeout)
         for name in sorted(self.names):
-            self.api('api/v1/pipeline/build', pipeline(name, self.url, self.engine))
+            self.api('api/v1/pipeline/build', pipeline(name, self.url, self.engine, self.args.with_rules))
             self.api('api/v1/pipeline/start', dict(id=name))
         self.wait_for_frames('started', time.monotonic(), {})
         for index in range(self.args.faults + 1):
@@ -300,6 +319,8 @@ paths:
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine', type=Path, required=True)
+    parser.add_argument('--video', type=Path, default=ROOT / 'tests/data/sample_5s.mp4')
+    parser.add_argument('--with-rules', action='store_true', help='include tracker and 14 human alert rules')
     parser.add_argument('--server', type=Path, default=ROOT / 'build/examples/http_server/ai_stream_server')
     parser.add_argument('--mediamtx', default='mediamtx')
     parser.add_argument('--restart', action='store_true', help='kill and restore the test server')
@@ -309,6 +330,8 @@ def parse_args():
     for key in ('rss-mb', 'gpu-mb', 'threads', 'fds'):
         parser.add_argument('--max-' + key, type=int, help='max growth since first warmup')
     args = parser.parse_args()
+    if not args.video.is_file():
+        parser.error('video must exist')
     if not args.engine.is_file() or not args.server.is_file():
         parser.error('engine and server must exist')
     if '/' in args.mediamtx:

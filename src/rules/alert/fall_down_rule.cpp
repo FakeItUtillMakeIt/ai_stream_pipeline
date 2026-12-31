@@ -54,7 +54,7 @@ namespace ai_stream
             std::vector<core::InferenceResultPacket::BBox> fall_down_boxes;
             for (const auto &detection : packet->detections)
             {
-                if (detection.class_name == "fall_down")
+                if (core::bodyState(detection.class_name) == core::BodyState::Down)
                 {
                     fall_down_boxes.push_back(detection);
                 }

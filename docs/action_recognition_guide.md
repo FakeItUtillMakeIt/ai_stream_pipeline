@@ -4,7 +4,7 @@
 
 本模块使用VideoMAE模型进行视频动作识别，支持以下功能：
 - 实时视频流动作检测
-- 三分类：攀爬(climb)、打架(fight)、其他(other)
+- 三分类：攀爬(climbing)、打架(fighting)、其他(other)
 - 帧缓冲和滑动窗口机制
 - TensorRT 加速推理（HAL 后端：`src/hal/infer/nvidia/`，引擎经 `IActionRecognition` 工厂选择）
 
@@ -63,7 +63,7 @@ cp <训练产物>/action_recognition.engine ./models/action_recognition/
           "batch_size": 1,
           "input_height": 224,
           "input_width": 224,
-          "action_labels": ["climb", "fight", "other"]
+          "action_labels": ["climbing", "fighting", "other"]
         } }
     ],
     "edges": [
@@ -113,7 +113,7 @@ curl -X POST :8080/api/v1/pipeline/start  -d '{"id":"videomae_test"}'
 ### 输出格式
 - 形状：`[1, 3]`
 - 格式：3个类别的softmax概率
-- 类别：climb(0), fight(1), other(2)
+- 类别：climbing(0), fighting(1), other(2)
 
 ## C++代码集成
 
@@ -124,14 +124,14 @@ curl -X POST :8080/api/v1/pipeline/start  -d '{"id":"videomae_test"}'
 ai_stream::nodes::ActionRecognitionVideoMAENode node;
 node.setModelPath("./models/action_recognition/action_recognition.engine");
 node.setConfidenceThreshold(0.7f);
-node.setActionLabels({"climb", "fight", "other"});
+node.setActionLabels({"climbing", "fighting", "other"});
 node.configure("ar1", params_json);
 
 // 方式二：Config 结构体构造
 ai_stream::nodes::ActionRecognitionVideoMAENode::Config cfg;
 cfg.model_path = "./models/action_recognition/action_recognition.engine";
 cfg.confidence_threshold = 0.7f;
-cfg.action_labels = {"climb", "fight", "other"};
+cfg.action_labels = {"climbing", "fighting", "other"};
 ai_stream::nodes::ActionRecognitionVideoMAENode node2(cfg);
 ```
 
@@ -140,8 +140,8 @@ ai_stream::nodes::ActionRecognitionVideoMAENode node2(cfg);
 
 ### 结果处理
 
-识别结果以 `InferenceResultPacket.action_result` 沿图向下传播，下游告警/融合节点按
-`ActionResult::label` 与 `confidence` 处理（如 fight/climb 触发对应告警规则）。
+识别结果以 `InferenceResultPacket.action_results` 沿图向下传播，下游告警/融合节点按
+`ActionResult::action_label` 与 `confidence` 处理（如 fighting/climbing 触发对应告警规则）。
 
 ## 性能优化
 
@@ -178,8 +178,8 @@ ai_stream::nodes::ActionRecognitionVideoMAENode node2(cfg);
 
 | 类别 | 标签 | 说明 |
 |------|------|------|
-| 0 | climb | 攀爬动作 |
-| 1 | fight | 打架/冲突动作 |
+| 0 | climbing | 攀爬动作 |
+| 1 | fighting | 打架/冲突动作 |
 | 2 | other | 其他动作（行走、跑步等）|
 
 ## 注意事项

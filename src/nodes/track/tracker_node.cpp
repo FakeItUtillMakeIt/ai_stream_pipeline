@@ -1,5 +1,6 @@
 // src/nodes/track/tracker_node.cpp
 #include "tracker_node.h"
+#include "ai_stream/core/detection_semantics.h"
 #include "tracker_factory.h"
 #include "ai_stream/core/packet.h"
 #include "registry/node_factory.h"
@@ -120,12 +121,50 @@ void TrackerNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
     }
     LOG_DEBUG_FMT("[TrackerNode] {} Processing packet from stream {},expected: {}", tracker_id_, infer_result->source_id, sub_stream_id_);
 
-    // 检测节点降频跳过推理，或融合包里的框全部来自上一轮缓存：
-    // 复用上一次跟踪结果（含 track_id/平滑框），不推进 Kalman 与轨迹寿命。
+    // 检测节点降频跳过推理，或推理失败：复用上一次跟踪结果（含
+    // track_id/平滑框），不推进 Kalman 与轨迹寿命。
+    if (infer_result->inference_skipped || infer_result->inference_failed) {
+        if (has_last_tracked_) {
+            infer_result->detections = last_tracked_detections_;
+        }
+        packet->cost_ms = utils::TimeUtil::currentTimeMs() - in_time_ms_;
+        packet->cost_time_map[name_] = packet->cost_ms;
+        broadcast(packet);
+        return;
+    }
+
+    // 人体源缺失、跳过或失败时，场景源仍可能新鲜。不能把这种帧喂给
+    // tracker：空的人体观测会把既有的人员轨迹计为漏检并最终淘汰。
+    // 保留新鲜的非人体框给场景规则，并附加上一轮人体框仅供绘制。
+    if (infer_result->human_unobserved) {
+        infer_result->detections.erase(
+            std::remove_if(infer_result->detections.begin(), infer_result->detections.end(),
+                           [](const core::InferenceResultPacket::BBox& det) {
+                               return core::isHuman(det.class_name);
+                           }),
+            infer_result->detections.end());
+        if (has_last_tracked_) {
+            for (const auto& det : last_tracked_detections_) {
+                if (!core::isHuman(det.class_name)) continue;
+                auto stale_det = det;
+                stale_det.stale = true;
+                infer_result->detections.push_back(std::move(stale_det));
+            }
+        }
+        packet->cost_ms = utils::TimeUtil::currentTimeMs() - in_time_ms_;
+        packet->cost_time_map.insert({name_, packet->cost_ms});
+        broadcast(packet);
+        return;
+    }
+
+    // 融合包里的框全部来自上一轮缓存，且没有可推进跟踪的人体源：
+    // 复用上一次跟踪结果，不推进 Kalman 与轨迹寿命。
     const bool all_stale = !infer_result->detections.empty() &&
         std::all_of(infer_result->detections.begin(), infer_result->detections.end(),
                     [](const core::InferenceResultPacket::BBox& det) { return det.stale; });
-    if (infer_result->inference_skipped || all_stale) {
+    const bool no_fresh_input = all_stale && !infer_result->human_source;
+    if (no_fresh_input) {
+        infer_result->inference_skipped = true;
         if (has_last_tracked_) {
             infer_result->detections = last_tracked_detections_;
         }
@@ -160,7 +199,7 @@ void TrackerNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
 
     // 轨迹 ID 缝合：保持目标在短暂丢失/类别跃迁后的 ID 稳定
     stitch_frame_counter_++;
-    applyStitching(tracks, stitch_frame_counter_);
+    applyStitching(tracks, stitch_frame_counter_, infer_result->detections);
     cleanupStitchState(stitch_frame_counter_);
 
     // 收集当前活跃的轨迹 ID
@@ -202,18 +241,22 @@ void TrackerNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
     for (int t = 0; t < num_tracks; ++t) {
         const auto& track = tracks[t];
 
-        // 找与当前轨迹 IoU 最大的检测框（不限类别），用于类别绑定/跃迁判断
+        auto name_it = track_class_names_.find(track.track_id);
         float best_iou = 0.0f;
         int best_d = -1;
         for (int d = 0; d < num_dets; ++d) {
-            if (iou_mat[d][t] > best_iou) {
+            const auto& det = infer_result->detections[d];
+            if (det.track_id >= 0) continue;
+            if (name_it != track_class_names_.end() && !det.class_name.empty() &&
+                !core::sameTrackFamily(name_it->second.name, det.class_name)) continue;
+            if (iou_mat[d][t] > best_iou ||
+                (iou_mat[d][t] == best_iou && det.class_id == track.class_id)) {
                 best_iou = iou_mat[d][t];
                 best_d = d;
             }
         }
         const auto* best_det = best_d >= 0 ? &infer_result->detections[best_d] : nullptr;
 
-        auto name_it = track_class_names_.find(track.track_id);
         if (name_it == track_class_names_.end()) {
             // 新轨迹：首次绑定类别
             if (best_det && best_iou > 0.3f && !best_det->class_name.empty()) {
@@ -230,33 +273,19 @@ void TrackerNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
             name_it->second = {best_det->class_id, best_det->class_name};
         }
 
-        // 检测框匹配（使用 track_class_names_ 进行类别匹配）
-        for (int d = 0; d < num_dets; ++d) {
-            auto& det = infer_result->detections[d];
-            if (det.track_id != -1) continue; // 已匹配
-
-            if (iou_mat[d][t] <= 0.5f) continue;
-
-            // 类别匹配
-            bool class_match;
-            auto it = track_class_names_.find(track.track_id);
-            if (it != track_class_names_.end() && !it->second.name.empty() && !det.class_name.empty()) {
-                class_match = (it->second.name == det.class_name);
-            } else {
-                class_match = (track.class_id == det.class_id);
-            }
-
-            if (class_match) {
-                det.track_id = track.track_id;
-                det.track_age = track.age;
-                det.track_active = track.active;
-                det.smooth_x = track.smooth_x;
-                det.smooth_y = track.smooth_y;
-                det.smooth_w = track.smooth_w;
-                det.smooth_h = track.smooth_h;
-                break;
-            }
-        }
+        if (!best_det || best_iou <= 0.5f) continue;
+        auto& det = infer_result->detections[best_d];
+        const auto bound = track_class_names_.find(track.track_id);
+        if (bound != track_class_names_.end() && !det.class_name.empty()) {
+            if (bound->second.name != det.class_name) continue;
+        } else if (track.class_id != det.class_id) continue;
+        det.track_id = track.track_id;
+        det.track_age = track.age;
+        det.track_active = track.active;
+        det.smooth_x = track.smooth_x;
+        det.smooth_y = track.smooth_y;
+        det.smooth_w = track.smooth_w;
+        det.smooth_h = track.smooth_h;
     }
 
     LOG_DEBUG_FMT("[TrackerNode] Tracks: {}", tracks.size());
@@ -287,7 +316,8 @@ void TrackerNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
             const float cx = det.x + det.w * 0.5f;
             const float cy = det.y + det.h * 0.5f;
             for (const auto& prev : last_tracked_detections_) {
-                if (prev.class_id != det.class_id && prev.class_name != det.class_name) continue;
+                if (prev.class_name.empty() || det.class_name.empty()
+                    ? prev.class_id != det.class_id : prev.class_name != det.class_name) continue;
                 const float dx = (prev.x + prev.w * 0.5f) - cx;
                 const float dy = (prev.y + prev.h * 0.5f) - cy;
                 const float dist = dx * dx + dy * dy;
@@ -324,29 +354,53 @@ void TrackerNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
     broadcast(packet);
 }
 
-void TrackerNode::applyStitching(std::vector<UnifiedTrackResult>& tracks, int64_t frame_id) {
+void TrackerNode::applyStitching(std::vector<UnifiedTrackResult>& tracks, int64_t frame_id,
+                                 const std::vector<core::InferenceResultPacket::BBox>& detections) {
     if (!stitch_enabled_) return;
 
     std::unordered_set<int> taken;
     std::vector<std::pair<size_t, int>> pending;  // (index, raw_id)
 
-    // 第一遍：已登记的原始 id 直接映射，先占位，避免被缝合抢占
+    // 原轨迹和缝合后的轨迹可能同时重新出现。先为原轨迹保留 ID，
+    // 再给别名分配剩余的位置，避免同帧两个人共用一个 ID。
+    for (const auto& track : tracks) {
+        const int raw = track.track_id;
+        auto it = id_remap_.find(raw);
+        if ((it != id_remap_.end() && it->second == raw) ||
+            (it == id_remap_.end() && track_memory_.count(raw))) {
+            taken.insert(raw);
+            id_remap_[raw] = raw;
+        }
+    }
     for (size_t i = 0; i < tracks.size(); ++i) {
         const int raw = tracks[i].track_id;
         auto it = id_remap_.find(raw);
-        if (it != id_remap_.end()) {
-            tracks[i].track_id = it->second;
-            taken.insert(it->second);
-            raw_last_frame_[raw] = frame_id;
-        } else {
+        if (it == id_remap_.end()) {
             pending.emplace_back(i, raw);
+            continue;
         }
+        if (it->second != raw && !taken.insert(it->second).second) {
+            it->second = raw;
+            taken.insert(raw);
+        }
+        tracks[i].track_id = it->second;
+        raw_last_frame_[raw] = frame_id;
     }
 
     // 第二遍：未登记的原始 id 尝试缝合到最近丢失且未被占用的轨迹
     for (const auto& p : pending) {
         auto& track = tracks[p.first];
         const int raw = p.second;
+        // Only stitch a track whose current class has actual detection support.
+        const core::InferenceResultPacket::BBox* observed = nullptr;
+        float overlap = 0.3f;
+        for (const auto& det : detections) {
+            const float iou = computeIoU(det, track);
+            if (iou > overlap || (iou == overlap && det.class_id == track.class_id)) {
+                observed = &det;
+                overlap = iou;
+            }
+        }
         int best = -1;
         float best_dist = 0.0f;
         const float cx1 = track.x + track.w / 2;
@@ -354,6 +408,9 @@ void TrackerNode::applyStitching(std::vector<UnifiedTrackResult>& tracks, int64_
         for (const auto& kv : track_memory_) {
             const int cid = kv.first;
             if (taken.count(cid)) continue;
+            const auto prior = track_class_names_.find(cid);
+            if (!observed || observed->class_name.empty() || prior == track_class_names_.end() ||
+                !core::sameTrackFamily(prior->second.name, observed->class_name)) continue;
             if (frame_id - kv.second.last_frame_id > stitch_gap_frames_) continue;
             const float cx2 = kv.second.x + kv.second.w / 2;
             const float cy2 = kv.second.y + kv.second.h / 2;

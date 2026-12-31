@@ -83,7 +83,7 @@ namespace ai_stream
                 LOG_WARN_FMT("ChildNearBoundaryRule::initialize() exception: {}", e.what());
                 return false;
             }
-            return parseZones(config);
+            return !boundary_classes_.empty() && max_pixel_gap_ >= 0 && parseZones(config);
         }
 
         void ChildNearBoundaryRule::reset()
@@ -156,46 +156,44 @@ namespace ai_stream
             uint8_t zone_no, ZonePoints zone_points)
         {
             (void)packet;
-            if (frame_hits_.empty())
-                return RuleStatus::RULE_STATUS_OK;
-
-            // 命中项还要落在本 zone 内；zone 为空表示全域，视为都在内
             std::vector<int> track_ids;
-            float best = 0.0f;
-            std::string best_predicate;
+            bool matched = false;
             for (const auto &hit : frame_hits_)
             {
                 if (!zone_points.empty())
                 {
-                    bool inside = false;
+                    const core::InferenceResultPacket::BBox *child = nullptr;
                     for (const auto &d : packet->detections)
                     {
-                        if (d.track_id != hit.track_id)
-                            continue;
-                        const PixelPoint center(d.x + d.w / 2, d.y + d.h / 2);
-                        inside = ZoneValidator::pointInPolygon(center, zone_points);
+                        if (d.class_name != child_class_ || d.track_id != hit.track_id) continue;
+                        // Multiple untracked children cannot be localized from a -1 ID.
+                        if (child) { child = nullptr; break; }
+                        child = &d;
+                    }
+                    if (!child || !boxInZone(*child, zone_points)) continue;
+                }
+                matched = true;
+                if (hit.track_id >= 0) track_ids.push_back(hit.track_id);
+            }
+            if (allow_geometric_fallback_ && packet->relations.empty())
+            {
+                for (const auto &child : packet->detections)
+                {
+                    if (child.class_name != child_class_ || !boxInZone(child, zone_points)) continue;
+                    for (const auto &edge : packet->detections)
+                    {
+                        if (std::find(boundary_classes_.begin(), boundary_classes_.end(),
+                                      edge.class_name) == boundary_classes_.end()) continue;
+                        const float dx = std::max({0.f, edge.x-child.x-child.w, child.x-edge.x-edge.w});
+                        const float dy = std::max({0.f, edge.y-child.y-child.h, child.y-edge.y-edge.h});
+                        if (std::hypot(dx, dy) > max_pixel_gap_) continue;
+                        matched = true;
+                        if (child.track_id >= 0) track_ids.push_back(child.track_id);
                         break;
                     }
-                    if (!inside)
-                        continue;
-                }
-                if (hit.track_id >= 0)
-                    track_ids.push_back(hit.track_id);
-                if (hit.score > best)
-                {
-                    best = hit.score;
-                    best_predicate = hit.predicate;
                 }
             }
-            // 未跟踪的命中也要放行：track_id 只影响告警里能否点名具体目标，
-            // 不该决定"要不要报"。要求 track_ids 非空会让规则在检测抖动时完全静默。
-            if (track_ids.empty())
-                LOG_DEBUG("[ChildNearBoundaryRule] hit without track_id; alerting without target id");
-
-            updateZoneEvent(zone_no, packet, track_ids);
-                        LOG_INFO_FMT("[ChildNearBoundaryRule] {} near {} score={:.3f} predicate={} tracks={}",
-                         child_class_, boundary_classes_.front(), best, best_predicate,
-                         track_ids.size());
+            if (matched) updateZoneEvent(zone_no, packet, track_ids);
             return RuleStatus::RULE_STATUS_OK;
         }
 

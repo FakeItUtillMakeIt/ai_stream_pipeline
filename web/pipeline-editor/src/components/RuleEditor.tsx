@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { RULE_SCHEMA, ruleTypes, defaultRule } from '../schema/ruleSchema';
 import {
-  ALERT_CATEGORIES, RULE_META, ModelCapabilities,
-  categoryLabel, ruleUnavailableReason, severityTone,
+  ALERT_CATEGORIES, ITEM_ACTION_RECOGNITION, RULE_META, ModelCapabilities,
+  canonicalRuleType, categoryLabel, defaultActionMode, ruleUnavailableReason, severityTone,
 } from '../schema/alertCatalog';
 import { getPath, setPath, deletePath } from '../types';
 import FieldInput from './FieldInput';
@@ -22,18 +22,28 @@ export default function RuleEditor({ value, onChange, modelCaps }: {
   const [open, setOpen] = useState<Record<number, boolean>>({});
 
   const setRules = (next: RuleItem[]) => onChange(next);
-  const unavailable = (type: string) => (modelCaps ? ruleUnavailableReason(type, modelCaps) : null);
+  const unavailable = (type: string, params?: Record<string, unknown>) =>
+    modelCaps ? ruleUnavailableReason(type, modelCaps, params) : null;
+  const newRule = (type: string) => {
+    const ruleType = canonicalRuleType(type);
+    const rule = defaultRule(ruleType);
+    if (RULE_META[ruleType]?.category === ITEM_ACTION_RECOGNITION)
+      rule.params.action_recongnition_mode = defaultActionMode(modelCaps);
+    return rule;
+  };
 
   const addRule = (type: string) => {
-    const reason = unavailable(type);
+    const rule = newRule(type);
+    const reason = unavailable(type, rule.params);
     if (reason) return;
-    setRules([...rules, defaultRule(type)]);
+    setRules([...rules, rule]);
   };
 
   const updateType = (i: number, type: string) => {
-    const reason = unavailable(type);
+    const replacement = newRule(type);
+    const reason = unavailable(type, replacement.params);
     if (reason) return;
-    const next = rules.map((r, k) => (k === i ? { type, params: defaultRule(type).params } : r));
+    const next = rules.map((r, k) => (k === i ? { type, params: replacement.params } : r));
     setRules(next);
   };
   const updateField = (i: number, path: string, val: unknown) => {
@@ -59,6 +69,8 @@ export default function RuleEditor({ value, onChange, modelCaps }: {
   };
 
   const typeOptions = (current?: string) => {
+    const legacyCurrent = current && canonicalRuleType(current) !== current
+      && RULE_SCHEMA[canonicalRuleType(current)] ? current : '';
     const groups = ALERT_CATEGORIES
       .map((cat) => ({
         cat,
@@ -72,8 +84,13 @@ export default function RuleEditor({ value, onChange, modelCaps }: {
       <>
         {groups.map(({ cat, types }) => (
           <optgroup key={cat.id} label={cat.label}>
+            {legacyCurrent && RULE_META[canonicalRuleType(legacyCurrent)]?.category === cat.id && (
+              <option value={legacyCurrent} disabled>
+                {RULE_SCHEMA[canonicalRuleType(legacyCurrent)].label} ({legacyCurrent} · 旧别名)
+              </option>
+            )}
             {types.map((t) => {
-              const reason = unavailable(t);
+              const reason = unavailable(t, newRule(t).params);
               return (
                 <option key={t} value={t} disabled={!!reason && t !== current}>
                   {RULE_SCHEMA[t].label} ({t}){reason ? ` — ${reason}` : ''}
@@ -106,10 +123,11 @@ export default function RuleEditor({ value, onChange, modelCaps }: {
   }
 
   const renderRule = (r: RuleItem, i: number) => {
-    const def = RULE_SCHEMA[r.type];
-    const meta = RULE_META[r.type];
+    const ruleType = canonicalRuleType(r.type);
+    const def = RULE_SCHEMA[ruleType];
+    const meta = RULE_META[ruleType];
     const isOpen = !!open[i];
-    const reason = unavailable(r.type);
+    const reason = unavailable(r.type, r.params);
     return (
       <div key={i} className={'rule-card' + (reason ? ' rule-card-unavailable' : '')}>
         <div className="rule-card-head" onClick={() => setOpen((o) => ({ ...o, [i]: !o[i] }))}>
@@ -157,11 +175,11 @@ export default function RuleEditor({ value, onChange, modelCaps }: {
     .map((cat) => ({
       cat,
       items: indexed
-        .filter(({ r }) => (RULE_META[r.type]?.category ?? '') === cat.id)
+        .filter(({ r }) => (RULE_META[canonicalRuleType(r.type)]?.category ?? '') === cat.id)
         .sort((a, b) => a.r.type.localeCompare(b.r.type)),
     }))
     .filter((g) => g.items.length);
-  const unknownItems = indexed.filter(({ r }) => !RULE_META[r.type]);
+  const unknownItems = indexed.filter(({ r }) => !RULE_META[canonicalRuleType(r.type)]);
 
   return (
     <div className="rule-editor">
@@ -177,7 +195,7 @@ export default function RuleEditor({ value, onChange, modelCaps }: {
       {rules.length === 0 && <div className="hint">暂无规则，从上方选择类型添加。</div>}
 
       {knownGroups.map(({ cat, items }) => {
-        const enabled = items.filter(({ r }) => !unavailable(r.type)).length;
+        const enabled = items.filter(({ r }) => !unavailable(r.type, r.params)).length;
         return (
           <div className="rule-group" key={cat.id}>
             <div className="rule-group-head">

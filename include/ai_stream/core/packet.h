@@ -15,6 +15,8 @@ namespace ai_stream {
 
 namespace rules
 {
+    struct HumanFrame;
+
     enum class RuleStatus : uint8_t
     {
         RULE_STATUS_OK = 0,
@@ -58,6 +60,7 @@ namespace rules
         DISCOVER_HOSE_CUTOFF = 19,
         CHILD_NEAR_BOUNDARY = 20,      // 儿童靠近边界
         PERSON_LOITERING = 21,         // 人员徘徊
+        RISING = 22,
         ACTION_RECOGNITION = 100
     };
 
@@ -84,6 +87,7 @@ namespace rules
         {AlertType::DISCOVER_HOSE_CUTOFF, "discover_hose_cutoff"},
         {AlertType::CHILD_NEAR_BOUNDARY, "child_near_boundary"},
         {AlertType::PERSON_LOITERING, "person_loitering"},
+        {AlertType::RISING, "rising"},
         {AlertType::ACTION_RECOGNITION, "action_recognition"}
     };
 
@@ -110,6 +114,7 @@ namespace rules
         {AlertType::DISCOVER_HOSE_CUTOFF, "发现软管断流"},
         {AlertType::CHILD_NEAR_BOUNDARY, "儿童靠近边界"},
         {AlertType::PERSON_LOITERING, "人员徘徊"},
+        {AlertType::RISING, "上升"},
         {AlertType::ACTION_RECOGNITION, "动作识别"}
     };
 
@@ -152,6 +157,7 @@ namespace rules
         {AlertType::DISCOVER_HOSE_CUTOFF, AlertItemType::ITEM_SCENE_RECOGNITION},
         {AlertType::CHILD_NEAR_BOUNDARY, AlertItemType::ITEM_RELATION_RECOGNITION},
         {AlertType::PERSON_LOITERING, AlertItemType::ITEM_PERSON_BEHAVIOR},
+        {AlertType::RISING, AlertItemType::ITEM_PERSON_BEHAVIOR},
         {AlertType::ACTION_RECOGNITION, AlertItemType::ITEM_ACTION_RECOGNITION}
     };
 
@@ -431,21 +437,21 @@ struct InferenceResultPacket : public BasePacket {
      * @brief 边界框结构
      */
     struct BBox {
-        float x, y, w, h;               // 边界框坐标和尺寸
-        float confidence;               // 置信度 [0.0, 1.0]
-        int class_id;                   // 类别 ID
+        float x = 0, y = 0, w = 0, h = 0; // 边界框坐标和尺寸
+        float confidence = 0;           // 置信度 [0.0, 1.0]
+        int class_id = -1;                   // 类别 ID
         std::string class_name;         // 类别名称
-        bool has_keypoints;
+        bool has_keypoints = false;
         std::array<KeyPoint, 17> keypoints;
-        float keypoints_conf;
+        float keypoints_conf = 0;
 
-        int track_id;
-        int track_age;
-        bool track_active;
-        float smooth_x;
-        float smooth_y;
-        float smooth_w;
-        float smooth_h;
+        int track_id = -1;
+        int track_age = 0;
+        bool track_active = false;
+        float smooth_x = 0;
+        float smooth_y = 0;
+        float smooth_w = 0;
+        float smooth_h = 0;
 
         // 该框来自上一轮推理缓存（当前帧未真正观测到），下游跟踪/告警
         // 不应把它当作新观测推进状态；绘制仍可使用。
@@ -497,6 +503,13 @@ struct InferenceResultPacket : public BasePacket {
     // 重复框当作新的观测（例如不做轨迹状态推进），同时继续输出当前帧。
     bool inference_skipped = false;
     bool inference_failed = false;
+    // A successful empty human detection is different from a missing model branch.
+    bool human_source = false;
+    // VideoMAE may return no label even when it completed a fresh action window.
+    bool action_source = false;
+    bool human_unobserved = false;
+    // Immutable associations for this alert dispatch only, indexed into detections.
+    std::shared_ptr<const rules::HumanFrame> human_frame;
     // 多模型分支标识：overlay_publish 写入，latest_overlay_merge 按
     // (stream_id, branch_id) 保存各自最新结果。
     std::string branch_id;

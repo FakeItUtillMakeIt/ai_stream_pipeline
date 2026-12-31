@@ -7,6 +7,7 @@
 #include "3rd_party/log_mgr/log_mgr.h"
 #include <fstream>
 #include <memory>
+#include <set>
 #include <thread>
 
 using namespace ai_stream;
@@ -15,12 +16,27 @@ using namespace ai_stream::nodes;
 
 namespace {
 
-std::shared_ptr<InferenceResultPacket> makePacket(int64_t frame_id) {
+std::shared_ptr<InferenceResultPacket> makePacketAt(int64_t timestamp_ms) {
     auto p = std::make_shared<InferenceResultPacket>();
     p->stream_id = 1;
-    p->frame_id = frame_id;
-    p->timestamp_ms = frame_id * 40;
+    p->frame_id = timestamp_ms / 40;
+    p->timestamp_ms = timestamp_ms;
     return p;
+}
+
+std::shared_ptr<InferenceResultPacket> makePacket(int64_t frame_id) {
+    return makePacketAt(frame_id * 40);
+}
+
+InferenceResultPacket::BBox makeBox(
+    float x, float y, float w, float h, const std::string& name, int track_id) {
+    InferenceResultPacket::BBox box;
+    box.x = x; box.y = y; box.w = w; box.h = h;
+    box.confidence = 0.9f;
+    box.class_id = 0;
+    box.class_name = name;
+    box.track_id = track_id;
+    return box;
 }
 
 } // namespace
@@ -126,4 +142,125 @@ TEST(AlertNodePoolTest, SingleRuleKeepsEventsWithoutPerFrameInfoLogs) {
     }
     EXPECT_EQ(boundaries, 2u);
     EXPECT_LT(lines, 50u);
+}
+
+TEST(AlertNodePoolTest, SimultaneousRulesHaveDistinctIdsAndSkipDoesNotReplayOccur) {
+    auto node = std::make_shared<AlertNode>();
+    node->setSnapshotDir("");
+    ASSERT_TRUE(node->configure("alert", nlohmann::json::parse(R"({
+      "process_type":"parallel", "rules":[
+        {"type":"person_intrusion","params":{"alert_duration_ms":0}},
+        {"type":"phone_call","params":{"alert_duration_ms":0}},
+        {"type":"missing_helmet","params":{"alert_duration_ms":0}}
+      ]})")));
+    ASSERT_TRUE(node->start());
+    auto packet = makePacket(10);
+    packet->detections = {{20,20,100,160,.9f,0,"person"}, {40,25,60,50,.9f,1,"head"},
+                          {55,45,10,20,.9f,4,"phone"}};
+    packet->detections[0].track_id = 15;
+    node->processPacket(packet);
+    ASSERT_EQ(packet->alert_result.size(), 3u);
+    std::set<std::string> ids;
+    for (const auto& result : packet->alert_result) {
+        ASSERT_EQ(result.alert_events.size(), 1u);
+        const auto& e = result.alert_events.front();
+        EXPECT_EQ(e.status, rules::AlertStatus::ALERT_STATUS_OCCUR);
+        EXPECT_EQ(e.object_ids, std::vector<int>{15});
+        EXPECT_FALSE(e.alert_id.empty());
+        ids.insert(e.alert_id);
+    }
+    EXPECT_EQ(ids.size(), 3u);
+    auto skipped = makePacket(11);
+    skipped->inference_skipped = true;
+    node->processPacket(skipped);
+    ASSERT_EQ(skipped->alert_result.size(), 3u);
+    for (const auto& result : skipped->alert_result)
+        EXPECT_EQ(result.alert_events.at(0).status, rules::AlertStatus::ALERT_STATUS_LAST);
+    node->stop();
+}
+
+TEST(AlertNodePoolTest, SkippedFramesInformRulesWithoutCountingOutage) {
+    auto node = std::make_shared<AlertNode>();
+    node->setSnapshotDir("");
+    ASSERT_TRUE(node->configure("alert", nlohmann::json::parse(R"({
+      "process_type": "sequence",
+      "rules": [{
+        "type": "absence",
+        "params": {
+          "absent_duration_ms": 2500,
+          "alert_duration_ms": 0,
+          "rule_zones": [[[0,0],[200,0],[200,200],[0,200]]]
+        }
+      }]
+    })")));
+
+    auto first = makePacketAt(0);
+    node->processPacket(first);
+    ASSERT_EQ(first->alert_result.size(), 1u);
+    EXPECT_TRUE(first->alert_result[0].alert_events.empty());
+
+    for (int64_t ts : {1000, 2000}) {
+        auto skipped = makePacketAt(ts);
+        skipped->inference_skipped = true;
+        node->processPacket(skipped);
+        ASSERT_EQ(skipped->alert_result.size(), 1u);
+    }
+
+    auto resumed = makePacketAt(5000);
+    node->processPacket(resumed);
+    ASSERT_EQ(resumed->alert_result.size(), 1u);
+    EXPECT_TRUE(resumed->alert_result[0].alert_events.empty());
+
+    auto later = makePacketAt(7000);
+    node->processPacket(later);
+    ASSERT_EQ(later->alert_result.size(), 1u);
+    ASSERT_EQ(later->alert_result[0].alert_events.size(), 1u);
+    EXPECT_EQ(later->alert_result[0].alert_events[0].status,
+              rules::AlertStatus::ALERT_STATUS_OCCUR);
+}
+
+TEST(AlertNodePoolTest, MovingPhoneCallReusesPreviousOwners) {
+    auto node = std::make_shared<AlertNode>();
+    node->setSnapshotDir("");
+    ASSERT_TRUE(node->configure("alert", nlohmann::json::parse(R"({
+      "process_type": "sequence",
+      "rules": [{
+        "type": "moving_phone_call",
+        "params": {"alert_duration_ms": 0}
+      }]
+    })")));
+
+    auto first = makePacketAt(0);
+    first->detections = {
+        makeBox(0, 0, 100, 160, "person", 1),
+        makeBox(30, 0, 100, 160, "person", 2),
+        makeBox(20, 10, 40, 40, "head", 3),
+        makeBox(40, 10, 40, 40, "head", 4),
+        makeBox(30, 25, 40, 15, "phone", 5),
+    };
+    node->processPacket(first);
+    EXPECT_TRUE(first->alert_result.at(0).alert_events.empty());
+
+    // Reverse the overlapping people while keeping the phone geometrically
+    // equidistant. The history bonus must retain body track 1 as the owner.
+    auto second = makePacketAt(500);
+    second->detections = {
+        makeBox(130, 0, 100, 160, "person", 2),
+        makeBox(100, 0, 100, 160, "person", 1),
+        makeBox(140, 10, 40, 40, "head", 4),
+        makeBox(120, 10, 40, 40, "head", 3),
+        makeBox(130, 25, 40, 15, "phone", 5),
+    };
+    node->processPacket(second);
+    ASSERT_EQ(second->alert_result.size(), 1u);
+    ASSERT_EQ(second->alert_result[0].alert_events.size(), 1u);
+    EXPECT_EQ(second->alert_result[0].alert_events[0].object_ids,
+              std::vector<int>{1});
+}
+
+TEST(AlertNodePoolTest, InvalidRuleDoesNotStartPartialConfiguration) {
+    auto node = std::make_shared<AlertNode>();
+    EXPECT_FALSE(node->configure("alert", nlohmann::json::parse(R"({
+        "rules":[{"type":"smoking"},{"type":"person_intrusion","params":{"rule_zones":[[[0,0],[5,0]]]}}]
+    })")));
 }

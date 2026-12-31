@@ -2,6 +2,7 @@
 // 检测推理节点——使用 HAL 抽象接口
 // 【加速优化】Pinned Memory + CUDA Graph
 #include "detection_infer.h"
+#include "ai_stream/core/detection_semantics.h"
 #include "shared_batch_worker_pool.h"
 #include "ai_stream/core/packet.h"
 #include "ai_stream/core/inference_scheduler.h"
@@ -290,8 +291,9 @@ void DetectionInferNode::flushBatch() {
     const int actual_batch = static_cast<int>(batch_.size());
     LOG_DEBUG_FMT("[DetectionInfer] Batch collected: {}/{}", actual_batch, max_batch_size_.load());
 
-    const auto makeResult = [](const std::shared_ptr<core::VideoFramePacket>& frame) {
+    const auto makeResult = [this](const std::shared_ptr<core::VideoFramePacket>& frame) {
         auto result = std::make_shared<core::InferenceResultPacket>();
+        result->human_source = std::any_of(class_names_.begin(), class_names_.end(), core::isHuman);
         result->stream_id = frame->stream_id;
         result->source_id = frame->source_id;
         result->timestamp_ms = frame->timestamp_ms;
@@ -412,6 +414,7 @@ std::vector<std::shared_ptr<core::InferenceResultPacket>> DetectionInferNode::pr
 
     for (int b = 0; b < actual_batch; ++b) {
         auto result = std::make_shared<core::InferenceResultPacket>();
+        result->human_source = std::any_of(class_names_.begin(), class_names_.end(), core::isHuman);
         result->stream_id = frames[b]->stream_id;
         result->source_id = frames[b]->source_id;
         result->timestamp_ms = frames[b]->timestamp_ms;

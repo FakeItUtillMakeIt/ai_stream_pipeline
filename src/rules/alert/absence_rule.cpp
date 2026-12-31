@@ -34,15 +34,13 @@ namespace ai_stream
                 LOG_WARN_FMT("AbsenceRule::initialize() exception: {}", e.what());
                 return false;
             }
-            return parseZones(config);
+            return absent_duration_ms_ >= 0 && parseZones(config);
         }
 
         void AbsenceRule::onPreProcess(const std::shared_ptr<core::InferenceResultPacket> &packet)
         {
-            // 使用岗位检测器更新岗位区域（每帧一次）
-            all_station_regions_ = station_detector_.getAllStations(packet->detections);
-            // 无岗位帧不推进告警状态机（与原 process 早返回语义一致）
-            skip_finalize_ = all_station_regions_.empty();
+            if (valid_intrusion_zones_.empty())
+                all_station_regions_ = station_detector_.getAllStations(packet->detections, packet->timestamp_ms);
         }
 
         void AbsenceRule::reset()
@@ -50,7 +48,11 @@ namespace ai_stream
             LOG_INFO_FMT("AbsenceRule::reset()");
             std::lock_guard<std::mutex> lock(mutex_);
             zone_alert_map_.clear();
+            unknown_since_ = -1;
             m_absent_start_ms_.clear();
+            station_detector_.clearAllStations();
+            learned_zones_.clear();
+            all_station_regions_.clear();
         }
 
         nlohmann::json AbsenceRule::getStatistics() const
@@ -66,63 +68,29 @@ namespace ai_stream
             uint8_t zone_no, ZonePoints zone_points)
         {
             LOG_DEBUG_FMT("AbsenceRule::rule_logic()");
-            std::vector<core::InferenceResultPacket::BBox> person_boxes;
-            for (const auto &detection : packet->detections)
-            {
-                if (detection.class_name == "person")
-                {
-                    person_boxes.push_back(detection);
-                }
-            }
-
-            if (all_station_regions_.empty())
-            {
-                return RuleStatus::RULE_STATUS_OK;
-            }
-            const int64_t now = packet->timestamp_ms;
-            int person_not_in_station_count = 0;
-            // 根据生成的岗位区域，判断人员是否在岗位内
-            for (const auto &station_region : all_station_regions_)
-            {
-                // P0：只处理落在本 zone 内的岗位区域
-                if (!polygonInZone(station_region.region, zone_points))
-                    continue;
-                int station_id = station_region.track_id;
-                bool station_occupied = false;
-                // 检查当前区域是否有人
-                for (const auto &person_box : person_boxes)
-                {
-                    if (ZoneValidator::pointInPolygon(PixelPoint(person_box.x + person_box.w / 2, person_box.y + person_box.h / 2), station_region.region))
-                    {
-                        station_occupied = true;
-                        break;
+            const auto now = packet->timestamp_ms;
+            auto check = [&](int station, const ZonePoints& region, uint8_t event_zone) {
+                for (const auto &box : packet->detections) {
+                    if (core::isHuman(box.class_name) && boxInZone(box, region)) {
+                        m_absent_start_ms_.erase(station);
+                        return;
                     }
                 }
-                // P1：时间基准判定，与帧率无关
-                if (!station_occupied)
-                {
-                    auto it = m_absent_start_ms_.find(station_id);
-                    if (it == m_absent_start_ms_.end())
-                    {
-                        m_absent_start_ms_[station_id] = now;
-                    }
-                    else if (now - it->second >= absent_duration_ms_)
-                    {
-                        person_not_in_station_count++;
-                    }
-                }
-                else
-                {
-                    // 人员回到岗位，清除离岗计时
-                    m_absent_start_ms_.erase(station_id);
+                auto &start = m_absent_start_ms_.try_emplace(station, now).first->second;
+                if (now < start) start = now;
+                if (now - start >= absent_duration_ms_)
+                    updateZoneEvent(event_zone, packet, {});
+            };
+            if (!zone_points.empty()) {
+                check(zone_no, zone_points, zone_no);
+            } else {
+                // Stable numbering independent of track IDs and their sort order.
+                for (const auto &station : all_station_regions_) {
+                    const auto id = station.track_id;
+                    auto zone = learned_zones_.try_emplace(id, learned_zones_.size() + 1).first->second;
+                    check(id, station.region, zone);
                 }
             }
-            if (person_not_in_station_count <= 0)
-            {
-                return RuleStatus::RULE_STATUS_OK;
-            }
-            updateZoneEvent(zone_no, packet, {});
-
             return RuleStatus::RULE_STATUS_OK;
         }
         REGISTER_ALERT_RULE("absence", AbsenceRule)

@@ -18,7 +18,7 @@ namespace ai_stream
 
             bool initialize(const nlohmann::json &config) override;
 
-            AlertType getType() const override { return AlertType::CLIMBING; }
+            AlertType getType() const override { return AlertType::RISING; }
             AlertItemType getAlertItemType() const override { return AlertItemType::ITEM_PERSON_BEHAVIOR; }
             void reset() override;
             nlohmann::json getStatistics() const override;

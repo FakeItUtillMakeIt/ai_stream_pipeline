@@ -279,7 +279,7 @@ FusionNode 支持两种模式（`params.mode`）：
 
 | 注册键 | 规则 | 判定方式 |
 |---|---|---|
-| `fall_down` | `FallDownRule` | **静态**：当前帧存在 `fall_down` 类别框并持续 `alert_duration_ms` |
+| `fall_down` | `FallDownRule` | **静态**：当前帧存在 `down` 或 `fall_down` 类别框并持续 `alert_duration_ms` |
 | `falling` | `FallingRule` | **过程**：基于 track_id 追踪 `person → down` 类别转移，且 down 状态持续 `down_confirm_ms` |
 
 `falling` 依赖 TrackerNode 在类别跃迁时保持同一 track_id（见 §3）以及 ID 缝合（抑制跌倒时
@@ -291,7 +291,7 @@ tracker 重建轨迹导致 ID 跳变）。配置示例：
   "params": {
     "name": "falling1",
     "person_class": "person",
-    "down_class": ["fall_down"],
+    "down_class": [],
     "down_confirm_ms": 1000,
     "track_timeout_ms": 5000,
     "rule_zones": []
@@ -299,9 +299,10 @@ tracker 重建轨迹导致 ID 跳变）。配置示例：
 }
 ```
 
-- `person_class` 默认 `"person"`，`down_class` 默认 `["down"]`；**需按检测模型实际类别名配置**
-  （如本仓库 14 类模型输出 `fall_down`，须写 `"down_class": ["fall_down"]`）
-- `down_class` 支持字符串或字符串数组；`down_confirm_ms` 为 down 状态需持续的毫秒数
+- `person_class` 默认 `"person"`。`down_class` 省略或为空数组时使用默认 `["down"]`；
+  显式配置字符串或数组会替换默认值，可加入模型自定义倒地类别。匹配使用
+  `canonicalLabel` 归一化，配置值中的 `down` 与 `fall_down` 始终互通
+- `down_confirm_ms` 为 down 状态需持续的毫秒数
 - 未观测到 `person` 直接出现的 down 不触发；down 过程中恢复为 person 则取消本次判定
 - 告警类型复用 `AlertType::FALL_DOWN`，`object_ids` 携带跌倒目标 track_id
 

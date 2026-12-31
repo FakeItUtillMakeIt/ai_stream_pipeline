@@ -88,6 +88,7 @@ void ActionRecognitionVideoMAENode::processPacket(std::shared_ptr<core::BasePack
             
             if (gpu_clip.size() >= static_cast<size_t>(cfg_.num_frames)) {
                 auto infer_result = std::make_shared<core::InferenceResultPacket>();
+                infer_result->action_source = true;
                 infer_result->stream_id = stream_id;
                 infer_result->frame_id = frame_id;
                 infer_result->timestamp_ms = packet->timestamp_ms;
@@ -118,6 +119,7 @@ void ActionRecognitionVideoMAENode::processPacket(std::shared_ptr<core::BasePack
             
             if (clip.size() >= static_cast<size_t>(cfg_.num_frames)) {
                 auto infer_result = std::make_shared<core::InferenceResultPacket>();
+                infer_result->action_source = true;
                 infer_result->stream_id = stream_id;
                 infer_result->frame_id = frame_id;
                 infer_result->timestamp_ms = packet->timestamp_ms;

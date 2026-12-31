@@ -28,6 +28,7 @@ namespace ai_stream
             nlohmann::json getStatistics() const override;
 
         private:
+            void onObservationGap(int64_t gap) override;
             RuleStatus rule_logic(const std::shared_ptr<core::InferenceResultPacket> packet,
                                   uint8_t zone_no, ZonePoints zone_points) override;
 

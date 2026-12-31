@@ -11,7 +11,7 @@ namespace ai_stream
         ClimbingRule::ClimbingRule() : climbing_detector_(ClimbingDetector::Config())
         {
             LOG_INFO("ClimbingRule::ClimbingRule()");
-            action_recognition_mode_ = ActionRecongnitionType::ACTION_RECOGNITION_POSE;
+            action_recognition_mode_ = ActionRecongnitionType::ACTION_RECOGNITION_MODEL;
             // P0：动作类规则默认确认窗口从 100ms 提高到 500ms（可由 config 覆盖）
             alert_duration_ms_ = 500;
         }
@@ -36,6 +36,7 @@ namespace ai_stream
                     {
                         action_recognition_mode_ = ActionRecongnitionType::ACTION_RECOGNITION_POSE;
                     }
+                    else return false;
                 }
                 // climbing 一次保持时长(ms)：桥接动作模型逐窗抖动，默认 0（不保持）
                 if (config.contains("climb_hold_ms"))
@@ -46,56 +47,42 @@ namespace ai_stream
                 LOG_WARN_FMT("ClimbingRule::initialize() exception: {}", e.what());
                 return false;
             }
+            if (config.contains("duration_ms") && !config.contains("alert_duration_ms"))
+                alert_duration_ms_ = std::max<int64_t>(0, config.at("duration_ms").get<int64_t>());
             return parseZones(config);
         }
 
         void ClimbingRule::onPreProcess(const std::shared_ptr<core::InferenceResultPacket> &packet)
         {
-            // 每帧只运行一次检测器/模型判定（多 zone 时不得重复推进状态机）
-            last_is_climbing_ = false;
-            last_climb_track_ids_.clear();
-
-            // MODEL 模式：只看动作识别结果，不依赖 person 框。
-            // （旧实现把 person_boxes.empty() 提前 return 挡在 MODEL 分支之前，
-            //  导致没检出 person 的帧即便动作是 climbing 也被跳过。）
             if (action_recognition_mode_ == ActionRecongnitionType::ACTION_RECOGNITION_MODEL)
             {
-                bool now_climb = false;
-                for (const auto &action_result : packet->action_results)
+                const auto now = packet->timestamp_ms;
+                bool detected = false;
+                std::vector<int> ids;
+                for (const auto &action : packet->action_results)
                 {
-                    if (action_result.action_label == alertTypeMap[AlertType::CLIMBING])
-                    {
-                        now_climb = true;
-                        // 尽量带上动作目标 track_id，供 rule_logic 做 zone 过滤
-                        if (action_result.track_id >= 0)
-                            last_climb_track_ids_.push_back(action_result.track_id);
-                    }
+                    if (action.action_label != "climbing") continue;
+                    detected = true;
+                    if (action.track_id >= 0) ids.push_back(action.track_id);
                 }
-                const int64_t ts = packet->timestamp_ms;
-                if (now_climb)
-                    last_climbing_ts_ = ts;
-                // 一次保持：桥接动作模型逐窗抖动，让 duration 能连续累积
-                if (climb_hold_ms_ > 0 && last_climbing_ts_ >= 0)
-                    last_is_climbing_ = (ts - last_climbing_ts_) <= climb_hold_ms_;
-                else
-                    last_is_climbing_ = now_climb;
+                if (detected)
+                {
+                    last_climbing_ts_ = now;
+                    last_climb_track_ids_ = std::move(ids);
+                }
+                last_is_climbing_ = detected || (climb_hold_ms_ > 0 && last_climbing_ts_ >= 0 &&
+                    now >= last_climbing_ts_ && now - last_climbing_ts_ <= climb_hold_ms_);
+                if (!last_is_climbing_) last_climb_track_ids_.clear();
                 return;
             }
 
-            // POSE 模式：需要 person 框做攀爬启发式
-            std::vector<ai_stream::core::InferenceResultPacket::BBox> person_boxes;
-            for (const auto &detection : packet->detections)
-            {
-                if (detection.class_name == "person")
-                    person_boxes.push_back(detection);
-            }
-            if (person_boxes.empty())
-            {
-                return;
-            }
-            auto climb_result = climbing_detector_.process(person_boxes);
-            last_is_climbing_ = climb_result.is_climbing;
-            last_climb_track_ids_ = climb_result.active_track_ids;
+            std::vector<core::InferenceResultPacket::BBox> boxes;
+            for (const auto &box : packet->detections)
+                if (core::isHuman(box.class_name) && box.has_keypoints && box.track_id >= 0)
+                    boxes.push_back(box);
+            auto result = climbing_detector_.process(boxes);
+            last_is_climbing_ = result.is_climbing && !result.active_track_ids.empty();
+            last_climb_track_ids_ = std::move(result.active_track_ids);
         }
 
         void ClimbingRule::reset()
@@ -103,6 +90,10 @@ namespace ai_stream
             LOG_INFO_FMT("ClimbingRule::reset()");
             std::lock_guard<std::mutex> lock(mutex_);
             zone_alert_map_.clear();
+            climbing_detector_.reset();
+            last_climbing_ts_ = -1;
+            last_climb_track_ids_.clear();
+            last_is_climbing_ = false;
         }
 
         nlohmann::json ClimbingRule::getStatistics() const
@@ -116,23 +107,10 @@ namespace ai_stream
             const std::shared_ptr<core::InferenceResultPacket> packet,
             uint8_t zone_no, ZonePoints zone_points)
         {
-            // 检测结果已在本帧 process() 中计算一次，这里只做 zone 归属聚合
-            if (!last_is_climbing_)
-            {
-                return RuleStatus::RULE_STATUS_OK;
-            }
-            // P0：zone 过滤。有 track_id 时按目标归属；无法定位具体目标时，
-            // 至少要求本 zone 内存在 person，避免区域外动作触发本区域告警。
-            std::vector<int> ids = filterIdsInZone(packet, zone_points, last_climb_track_ids_);
-            if (!zone_points.empty() && ids.empty())
-            {
-                if (!anyPersonInZone(packet, zone_points))
-                {
-                    return RuleStatus::RULE_STATUS_OK;
-                }
-                updateZoneEvent(zone_no, packet, {});
-                return RuleStatus::RULE_STATUS_OK;
-            }
+            if (!last_is_climbing_) return RuleStatus::RULE_STATUS_OK;
+            auto ids = filterIdsInZone(packet, zone_points, last_climb_track_ids_);
+            // Frame-level actions without subject IDs cannot be attributed to an ROI.
+            if (!zone_points.empty() && ids.size() < 1) return RuleStatus::RULE_STATUS_OK;
             updateZoneEvent(zone_no, packet, ids);
             return RuleStatus::RULE_STATUS_OK;
         }

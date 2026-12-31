@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include "track/tracker_node.h"
 #include "ai_stream/core/packet.h"
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -82,10 +83,12 @@ struct TrackerFixture : public ::testing::Test {
     std::shared_ptr<TrackerNode> tracker;
     std::shared_ptr<RecordingNode> sink;
 
-    void SetUp() override {
+    void SetUp() override { setupTracker("ocsort"); }
+
+    void setupTracker(const std::string& type) {
         tracker = std::make_shared<TrackerNode>();
         nlohmann::json params = {
-            {"tracker_type", "ocsort"},
+            {"tracker_type", type},
             {"ocsort_config", {{"min_hits", 1}, {"det_thresh", 0.1}, {"max_age", 30}}}
         };
         ASSERT_TRUE(tracker->configure("tracker1", params));
@@ -103,9 +106,19 @@ struct TrackerFixture : public ::testing::Test {
     std::shared_ptr<InferenceResultPacket> pushFrame(int64_t frame_id,
         std::vector<InferenceResultPacket::BBox> dets) {
         auto frame = makeFrame(frame_id, std::move(dets));
-        tracker->pushData(frame);
         size_t expect = sink->count() + 1;
-        waitUntil([&] { return sink->count() >= expect; });
+        tracker->pushData(frame);
+        EXPECT_TRUE(waitUntil([&] { return sink->count() >= expect; }));
+        return frame;
+    }
+
+    std::shared_ptr<InferenceResultPacket> pushFrame(int64_t frame_id,
+        std::vector<InferenceResultPacket::BBox> dets, bool human_unobserved) {
+        auto frame = makeFrame(frame_id, std::move(dets));
+        frame->human_unobserved = human_unobserved;
+        size_t expect = sink->count() + 1;
+        tracker->pushData(frame);
+        EXPECT_TRUE(waitUntil([&] { return sink->count() >= expect; }));
         return frame;
     }
 };
@@ -158,6 +171,73 @@ TEST_F(TrackerFixture, AllStaleFrameDoesNotAdvanceTracker) {
     ASSERT_EQ(stale->detections.size(), 1u);
     EXPECT_EQ(stale->detections[0].track_id, track_id);
     EXPECT_LT(stale->detections[0].x, 100);
+}
+
+// 人体源不可观测而场景源新鲜时，不得让场景框推进人体轨迹寿命：
+// 保留场景框透传，旧人体框仅作为 stale 展示，恢复后 track_id 不变。
+TEST_F(TrackerFixture, HumanUnobservedPreservesPersonTrackWithFreshScene) {
+    auto f1 = pushFrame(1, {makeBox(10, 10, 0, "person")});
+    ASSERT_GE(f1->detections[0].track_id, 0);
+    auto f2 = pushFrame(2, {makeBox(11, 10, 0, "person")});
+    ASSERT_GE(f2->detections[0].track_id, 0);
+    const int track_id = f1->detections[0].track_id;
+    ASSERT_EQ(f2->detections[0].track_id, track_id);
+
+    for (int i = 0; i < 35; ++i) {
+        auto frame = pushFrame(3 + i, {
+            makeBox(500, 500, 0, "person"),  // 异常残留的人体框必须被过滤
+            makeBox(300, 20, 4, "fire"),     // 新鲜场景框必须继续透传
+        }, true);
+        ASSERT_EQ(frame->detections.size(), 2u);
+        EXPECT_FALSE(frame->inference_skipped);
+        EXPECT_TRUE(frame->human_unobserved);
+
+        auto scene_it = std::find_if(frame->detections.begin(), frame->detections.end(),
+            [](const InferenceResultPacket::BBox& det) { return det.class_name == "fire"; });
+        ASSERT_NE(scene_it, frame->detections.end());
+        EXPECT_FALSE(scene_it->stale);
+        EXPECT_FLOAT_EQ(scene_it->x, 300.0f);
+
+        auto human_it = std::find_if(frame->detections.begin(), frame->detections.end(),
+            [](const InferenceResultPacket::BBox& det) { return det.class_name == "person"; });
+        ASSERT_NE(human_it, frame->detections.end());
+        EXPECT_TRUE(human_it->stale);
+        EXPECT_EQ(human_it->track_id, track_id);
+        EXPECT_FLOAT_EQ(human_it->x, 11.0f);
+    }
+
+    auto recovered = pushFrame(100, {makeBox(12, 10, 0, "person")});
+    ASSERT_EQ(recovered->detections.size(), 1u);
+    EXPECT_EQ(recovered->detections[0].track_id, track_id);
+}
+
+// 成功但没有人体目标的观测仍须推进并淘汰旧轨迹，避免把“正常空帧”
+// 与“人体源未知”混为一谈。
+TEST_F(TrackerFixture, SuccessfulEmptyHumanFrameStillExpiresTrack) {
+    auto f1 = pushFrame(1, {makeBox(10, 10, 0, "person")});
+    ASSERT_GE(f1->detections[0].track_id, 0);
+    auto f2 = pushFrame(2, {makeBox(11, 10, 0, "person")});
+    ASSERT_GE(f2->detections[0].track_id, 0);
+    const int track_id = f1->detections[0].track_id;
+    ASSERT_EQ(f2->detections[0].track_id, track_id);
+
+    for (int i = 0; i < 35; ++i) {
+        auto empty = makeFrame(3 + i, {});
+        empty->human_source = true;
+        size_t expect = sink->count() + 1;
+        tracker->pushData(empty);
+        ASSERT_TRUE(waitUntil([&] { return sink->count() >= expect; }));
+    }
+    EXPECT_EQ(tracker->getActiveTrackCount(), 0);
+
+    std::shared_ptr<InferenceResultPacket> recovered;
+    for (int i = 0; i < 5; ++i) {
+        recovered = pushFrame(100 + i, {makeBox(12.0f + i * 2, 10, 0, "person")});
+    }
+    EXPECT_EQ(tracker->getActiveTrackCount(), 1);
+    ASSERT_EQ(recovered->detections.size(), 1u);
+    EXPECT_GE(recovered->detections[0].track_id, 0);
+    EXPECT_NE(recovered->detections[0].track_id, track_id);
 }
 
 // class_id 冲突场景：person 与 crystal 共用 id 0。
@@ -228,4 +308,27 @@ TEST_F(TrackerFixture, EmptyNameFallsBackToClassId) {
 
     auto f3 = pushFrame(3, {makeBox(4, 0, 3, "")});
     EXPECT_EQ(f3->detections[0].track_id, f2->detections[0].track_id);
+}
+
+TEST_F(TrackerFixture, BodyAndHeadNeverShareIdentity) {
+    auto p = pushFrame(1, {makeBox(0, 0, 0, "person")});
+    auto s = pushFrame(2, {makeBox(0, 0, 8, "sleeping")});
+    auto k = pushFrame(3, {makeBox(0, 0, 2, "helmet")});
+    ASSERT_GE(p->detections[0].track_id, 0);
+    EXPECT_EQ(s->detections[0].track_id, p->detections[0].track_id);
+    EXPECT_NE(k->detections[0].track_id, p->detections[0].track_id);
+}
+
+struct ByteTrackFixture : public TrackerFixture {
+    void SetUp() override { setupTracker("bytetrack"); }
+};
+
+TEST_F(ByteTrackFixture, SamePersonAcrossMutuallyExclusiveStates) {
+    auto normal = pushFrame(1, {makeBox(0, 0, 0, "person")});
+    const int id = normal->detections.front().track_id;
+    ASSERT_GE(id, 0);
+    auto down = pushFrame(2, {makeBox(1, 0, 1, "down")});
+    auto sleeping = pushFrame(3, {makeBox(2, 0, 8, "sleeping")});
+    EXPECT_EQ(down->detections.front().track_id, id);
+    EXPECT_EQ(sleeping->detections.front().track_id, id);
 }

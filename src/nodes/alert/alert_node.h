@@ -5,6 +5,7 @@
 #include "ai_stream/rules/i_alert_rule.h"
 #include "3rd_party/thread_pool/thread_pool.hpp"
 #include <vector>
+#include <unordered_map>
 #include <functional>
 #include <mutex>
 #include <atomic>
@@ -44,6 +45,7 @@ private:
 private:
     std::atomic<bool> enable_parallel_{true};
     std::vector<rules::AlertRulePtr> rules_;
+    std::unordered_map<int, int> previous_owners_;
     AlertCallback callback_;
     mutable std::mutex mutex_;
     std::string snapshot_dir_ = "./alerts";

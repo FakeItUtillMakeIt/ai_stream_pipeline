@@ -36,6 +36,7 @@ namespace ai_stream
 
         protected:
             void onPreProcess(const std::shared_ptr<core::InferenceResultPacket> &packet) override;
+            void onObservationGap(int64_t gap) override;
 
         private:
             RuleStatus rule_logic(

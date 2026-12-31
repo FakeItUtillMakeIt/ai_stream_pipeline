@@ -4,6 +4,7 @@
 #include "ai_stream/core/packet.h"
 #include "registry/node_factory.h"
 #include "rules/alert/alert_rule_factory.h"
+#include "rules/alert/human_frame.h"
 #include "rules/alert/absence_rule.h"
 #include "rules/alert/climbing_rule.h"
 #include "rules/alert/fall_down_rule.h"
@@ -57,6 +58,7 @@ void AlertNode::onShutdown() {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& r : rules_) r->reset();
     last_alert_results_.clear();
+    previous_owners_.clear();
     LOG_INFO("[AlertNode] Stopped");
 }
 
@@ -79,28 +81,25 @@ bool AlertNode::configureImpl(const std::string& node_id, const nlohmann::json& 
         enable_parallel_ = (params["process_type"].get<std::string>() == "parallel");
     }
 
-    if (!params.contains("rules") || !params["rules"].is_array()) {
-        return true;
-    }
-
-    for (const auto& rule_cfg : params["rules"]) {
-        std::string alert_type = rule_cfg.value("type", "");
-        if (alert_type.empty()) {
-            LOG_ERROR_FMT("[AlertNode {}] Alert rule missing 'type'", node_id);
-            continue;
-        }
+    if (!params.contains("rules")) return true;
+    if (!params["rules"].is_array()) return false;
+    std::vector<rules::AlertRulePtr> configured;
+    for (const auto& cfg : params["rules"]) {
         try {
-            auto rule = rules::AlertRuleFactory::instance().create(alert_type);
-            if (rule == nullptr) {
-                LOG_ERROR_FMT("[AlertNode {}] No factory found for alert rule type: {}", node_id, alert_type);
-                continue;
+            const auto type = cfg.value("type", "");
+            auto rule = rules::AlertRuleFactory::instance().create(type);
+            if (!rule || !rule->initialize(cfg.value("params", nlohmann::json::object()))) {
+                LOG_ERROR_FMT("[AlertNode {}] Invalid rule or zones: {}", node_id, type);
+                return false;
             }
-            rule->initialize(rule_cfg.value("params", nlohmann::json::object()));
-            addRule(rule);
+            configured.push_back(std::move(rule));
         } catch (const std::exception& e) {
-            LOG_ERROR_FMT("[AlertNode {}] Exception while creating alert rule: {}", node_id, e.what());
+            LOG_ERROR_FMT("[AlertNode {}] Invalid rule: {}", node_id, e.what());
+            return false;
         }
     }
+    std::lock_guard<std::mutex> lock(mutex_);
+    rules_ = std::move(configured);
     return true;
 }
 
@@ -124,8 +123,15 @@ void AlertNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
         return;
     }
 
-    // 本帧没有真实推理：告警规则不推进，但把上一帧结果挂回去供绘制。
+    // 本帧没有真实推理：只通知规则记录观测中断，并把上一帧结果挂回去供绘制。
+    if (infer_packet->inference_failed) {
+        processRules(infer_packet);
+        infer_packet->alert_result = last_alert_results_;
+        broadcast(infer_packet);
+        return;
+    }
     if (infer_packet->inference_skipped) {
+        processRules(infer_packet);
         infer_packet->alert_result = last_alert_results_;
         broadcast(infer_packet);
         return;
@@ -142,7 +148,7 @@ void AlertNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
             std::remove_if(filtered->detections.begin(), filtered->detections.end(),
                            [](const core::InferenceResultPacket::BBox& det) { return det.stale; }),
             filtered->detections.end());
-        if (filtered->detections.empty()) {
+        if (filtered->detections.empty() && !filtered->human_source) {
             infer_packet->alert_result = last_alert_results_;
             broadcast(infer_packet);
             return;
@@ -151,6 +157,7 @@ void AlertNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
     }
 
     auto all_alert_results = processRules(rule_packet);
+    rule_packet->human_frame.reset();
     for (const auto& result : all_alert_results) {
         for (const auto& event : result.alert_events) {
             // 持续告警仍逐帧传给下游，INFO 只记录事件边界。
@@ -164,6 +171,18 @@ void AlertNode::processPacket(std::shared_ptr<core::BasePacket> packet) {
     }
     infer_packet->alert_result = all_alert_results;
     last_alert_results_ = std::move(all_alert_results);
+    // Cached frames are display-only. Never replay a boundary to downstream consumers.
+    for (auto& result : last_alert_results_) {
+        auto& events = result.alert_events;
+        events.erase(std::remove_if(events.begin(), events.end(), [](const auto& e) {
+            return e.status == rules::AlertStatus::ALERT_STATUS_END;
+        }), events.end());
+        for (auto& e : events) {
+            e.status = rules::AlertStatus::ALERT_STATUS_LAST;
+            e.description = e.alert_name + " last";
+        }
+        result.alert_count = events.size();
+    }
     broadcast(infer_packet);
 }
 
@@ -192,6 +211,11 @@ std::vector<rules::AlertResult> AlertNode::processRules(std::shared_ptr<core::In
         rules_snapshot = rules_;
     }
 
+    const bool needs_people = std::any_of(rules_snapshot.begin(), rules_snapshot.end(),
+        [](const auto& rule) { return rule->requiresHumanFrame(); });
+    if (needs_people && !packet->human_unobserved &&
+        !packet->inference_failed && !packet->inference_skipped)
+        packet->human_frame = std::make_shared<rules::HumanFrame>(packet->detections, &previous_owners_);
     all_alert_results.reserve(rules_snapshot.size());
     // 节点已有消费线程。单规则直接执行，避免每帧提交任务再阻塞等候。
     if (!pool_ || rules_snapshot.size() < 2 || !enable_parallel_.load()) {

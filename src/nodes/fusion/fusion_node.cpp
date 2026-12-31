@@ -86,6 +86,8 @@ namespace ai_stream
             }
             drop_non_inference_ = params.value("drop_non_inference", drop_non_inference_);
             action_persist_ = params.value("action_persist", action_persist_);
+            action_ttl_ms_ = params.value("action_ttl_ms", action_ttl_ms_);
+            if (action_ttl_ms_ <= 0) return false;
 
             if (fusion_mode_ == FusionMode::DETECTION_MERGE)
             {
@@ -150,6 +152,7 @@ namespace ai_stream
                     mergeAndBroadcast(pending_.begin()->first);
                 }
                 has_cached_action_ = false;
+                cached_action_timestamp_ = 0;
                 // STREAM_END：由 worker 处理完本帧后基类统一 stop()；此处仅转发(broadcast)
                 broadcast(packet);
                 return;
@@ -167,10 +170,22 @@ namespace ai_stream
                 return;
             }
 
+            // Negative action windows must never look like an empty people detector.
+            const bool selected = action_source_.empty() || result->producer_id == action_source_;
+            if ((result->action_source || (!action_source_.empty() && selected)) &&
+                result->action_results.empty()) {
+                if (selected && !result->inference_skipped && !result->inference_failed &&
+                    result->timestamp_ms >= cached_action_timestamp_) {
+                    cached_action_timestamp_ = result->timestamp_ms;
+                    has_cached_action_ = false;
+                }
+                return;
+            }
+
             // 动作识别结果：仅缓存指定动作源（未配置 action_source 时接受任意来源）
             if (!result->action_results.empty())
             {
-                if (action_source_.empty() || result->producer_id == action_source_)
+                if (selected)
                 {
                     handleActionResult(result);
                 }
@@ -196,11 +211,8 @@ namespace ai_stream
                 return;
             }
 
-            // 原有动作融合逻辑：检测（通常来自tracker）附加缓存的动作结果
-            if (!result->detections.empty())
-            {
-                handleDetectionResult(result);
-            }
+            // Empty detection frames must still drive absence timers and END events.
+            handleDetectionResult(result);
         }
 
         // IFusionNode接口实现
@@ -236,6 +248,8 @@ namespace ai_stream
 
         void FusionNodeImpl::handleActionResult(std::shared_ptr<core::InferenceResultPacket> result)
         {
+            if (result->inference_failed || result->inference_skipped ||
+                result->timestamp_ms < cached_action_timestamp_) return;
             // 缓存最新的动作识别结果
             cached_action_ = result->action_results[0];
             cached_action_timestamp_ = result->timestamp_ms;
@@ -255,13 +269,12 @@ namespace ai_stream
                 return;
             }
 
-            // 检查时间戳是否在阈值范围内。
-            // action_persist 模式下跳过此判定：把最近一次动作持续盖到每帧，直到下一次
-            // 推理覆盖——否则 VideoMAE 每 stride 帧才出一个结果、且被一次性消费，
-            // 规则侧只见到孤立的单帧动作，攒不够 duration_ms 就永不告警。
-            int64_t time_diff = std::abs(result->timestamp_ms - cached_action_timestamp_);
-            if (!action_persist_ && time_diff > timestamp_threshold_ms_)
+            const int64_t age = result->timestamp_ms - cached_action_timestamp_;
+            const int64_t time_diff = std::abs(age);
+            if ((action_persist_ && (age < 0 || age > action_ttl_ms_)) ||
+                (!action_persist_ && time_diff > timestamp_threshold_ms_))
             {
+                if (age > action_ttl_ms_) has_cached_action_ = false;
                 // 动作识别结果太旧，不融合
                 LOG_DEBUG_FMT("[Fusion] Action result too old (diff: {}ms > threshold: {}ms), skipping",
                               time_diff, timestamp_threshold_ms_);
@@ -292,7 +305,7 @@ namespace ai_stream
 
             // 融合：将动作结果附加到检测结果。
             // 默认一次性消费（避免同一动作重复附加）；action_persist 时保留缓存，
-            // 让最近动作持续附加到每帧，直到下一次推理覆盖。
+            // 在有效期内复用动作。
             result->action_results.push_back(cached_action_);
             if (!action_persist_)
                 has_cached_action_ = false;
@@ -421,6 +434,19 @@ namespace ai_stream
                 [](const std::shared_ptr<core::InferenceResultPacket>& p) {
                     return p && p->inference_skipped;
                 });
+
+            // Distinguish an empty human observation from a missing/skipped branch.
+            merged->human_source = std::any_of(parts.begin(), parts.end(),
+                [](const auto& p) { return p->human_source; });
+            merged->human_unobserved = merged->human_source
+                ? std::none_of(parts.begin(), parts.end(), [](const auto& p) {
+                    return p->human_source && !p->human_unobserved &&
+                           !p->inference_skipped && !p->inference_failed;
+                })
+                : !missing.empty();
+            merged->inference_failed = std::all_of(parts.begin(), parts.end(),
+                [](const auto& p) { return p->inference_failed || p->inference_skipped; })
+                && !merged->inference_skipped;
 
             size_t total_dets = 0;
             for (const auto& part : parts)

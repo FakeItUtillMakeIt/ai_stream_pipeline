@@ -23,7 +23,7 @@ export const DEFAULT_ALARM_CODES: Record<string, number> = {
   sleep_on_duty: 10,
   climbing: 11,
   clambing: 11,
-  rising: 11,
+  rising: 22,
   fighting: 12,
   unlicensed_verdor: 13,
   photographer: 14,
@@ -47,7 +47,7 @@ const COMMON: Record<string, FieldDef> = {
   alarm_code: { type: 'int', label: '告警代码', min: 0, hint: '上报 report 的 alert.alarm_code；默认=告警类型编号，可按平台要求修改' },
   rule_zones: { type: 'json', label: '区域(多边形数组)', hint: '[[[x,y],[x,y],...]]；空=全域' },
   // 基类 AlertRuleBase::parseZones() 对所有规则统一解析
-  alert_duration_ms: { type: 'int', label: '告警确认(ms)', hint: '持续超过该时长才上报；留空用规则默认（动作类500/跌倒300/其它1000）' },
+  alert_duration_ms: { type: 'int', label: '告警确认(ms)', min: 0, hint: '达到时长即上报，0 表示立即上报。攀爬和起身默认 500，过程跌倒默认 300，其余默认 1000' },
   max_disappear_count: { type: 'int', label: '消失容忍帧', default: 5, min: 1, max: 255, hint: '连续多少帧未命中后结束事件' },
 };
 
@@ -77,30 +77,29 @@ export const RULE_SCHEMA: Record<string, RuleTypeDef> = {
   },
   fighting: {
     label: '打架', fields: withCommon({
-      action_recongnition_mode: { type: 'enum', label: '识别方式', values: ['pose', 'model'], default: 'pose' },
+      action_recongnition_mode: { type: 'enum', label: '识别方式', values: ['pose', 'model'], default: 'model' },
       fight_hold_ms: { type: 'int', label: '一次保持(ms)', default: 0 },
     }),
   },
   climbing: {
     label: '攀爬', fields: withCommon({
-      action_recongnition_mode: { type: 'enum', label: '识别方式', values: ['pose', 'model'], default: 'pose' },
+      action_recongnition_mode: { type: 'enum', label: '识别方式', values: ['pose', 'model'], default: 'model' },
       climb_hold_ms: { type: 'int', label: '一次保持(ms)', default: 0 },
     }),
   },
   falling: {
     label: '跌倒(过程)', fields: withCommon({
       person_class: { type: 'string', label: '人员类别', default: 'person' },
-      down_class: { type: 'string', label: '倒地类别' },
+      down_class: { type: 'string', label: '倒地类别', hint: '留空兼容 down 和 fall_down' },
       down_confirm_ms: { type: 'int', label: '倒地确认(ms)' },
       track_timeout_ms: { type: 'int', label: '跟踪超时(ms)' },
-      alert_duration_ms: { type: 'int', label: '告警时长(ms)' },
     }),
   },
   fall_down: { label: '跌倒(检测框)', fields: withCommon({}) },
   human_gathering: {
     label: '人员聚集', fields: withCommon({
       // 后端按“数组”读取：第 N 个元素对应 zone N；非数组会被忽略（默认 2 人）
-      gathering_thresh: { type: 'json', label: '各区域人数阈值', default: [3], hint: '数组，如 [3,5]；第 N 个对应 zone N' },
+      gathering_thresh: { type: 'json', label: '各区域人数阈值', default: [2], hint: '数组，如 [3,5]；第 N 个对应 zone N' },
     }),
   },
   fire_lane_occupancy: {
@@ -114,13 +113,13 @@ export const RULE_SCHEMA: Record<string, RuleTypeDef> = {
   },
   absence: {
     label: '离岗', fields: withCommon({
-      absent_duration_ms: { type: 'int', label: '离岗判定(ms)', default: 2000, hint: '岗位无人持续超过该时长才上报（与帧率无关）' },
+      absent_duration_ms: { type: 'int', label: '离岗判定(ms)', default: 2000, hint: '每个区域视为独立岗位，留空时从稳定轨迹学习。睡眠和倒地仍算在岗' },
     }),
   },
   // 后端注册名为 sleep_on_duty（无 sleeping_on_duty）
   sleep_on_duty: {
     label: '睡岗', fields: withCommon({
-      sleeping_duration_ms: { type: 'int', label: '睡岗判定(ms)', default: 2000, hint: '区域内检测到 sleeping 持续超过该时长才上报' },
+      sleeping_duration_ms: { type: 'int', label: '睡岗判定(ms)', default: 2000, hint: '同一人员持续 sleeping 达到该时长后进入告警确认，空区域为全画面' },
     }),
   },
   smoking: { label: '吸烟', fields: withCommon({}) },
@@ -133,7 +132,7 @@ export const RULE_SCHEMA: Record<string, RuleTypeDef> = {
   },
   missing_work_clothes: {
     label: '未穿工作服', fields: withCommon({
-      cover_ratio: { type: 'number', label: '工作服覆盖比', default: 0.4, min: 0, max: 1, step: 0.05, hint: '工作服框与人体框重叠面积/人体框面积，低于此判为未穿' },
+      cover_ratio: { type: 'number', label: '工作服覆盖比', default: 0.3, min: 0, max: 1, step: 0.05, hint: '工作服框与人体框重叠面积/人体框面积，低于此判为未穿' },
       min_person_h: { type: 'int', label: '最小人体高度(px)', default: 80, min: 0 },
       min_conf: { type: 'number', label: '最低置信度', default: 0, min: 0, max: 1, step: 0.05, hint: '0=沿用管线阈值' },
     }),

@@ -834,7 +834,8 @@ TEST(EvidenceRecorder, DedupAlertReplaysNoDuplicateRecord) {
     auto packets = makeTestEncodedPackets((dir / "src.flv").string(), 80);
     ASSERT_FALSE(packets.empty());
 
-    auto rec = makeRecorder(dir, 0.5);
+    nlohmann::json extra = {{"snapshot", {{"enabled", true}, {"output_dir", (dir / "snaps").string()}}}};
+    auto rec = makeRecorder(dir, 0.5, 0, 1, extra);
     ASSERT_NE(rec, nullptr);
     auto collect = std::make_shared<CollectNode>();
     rec->addDownstream(collect);
@@ -858,6 +859,10 @@ TEST(EvidenceRecorder, DedupAlertReplaysNoDuplicateRecord) {
         ev.description = "dup test";
         ev.level = rules::AlertLevel::INFO;
         ar.alert_events.push_back(ev);
+        // Two distinct triggers on one frame, then the same pair replayed.
+        ev.alert_id = "second_zone";
+        ev.zone_no = 2;
+        ar.alert_events.push_back(ev);
         alert_pkt->alert_result.push_back(ar);
         return alert_pkt;
     };
@@ -874,17 +879,24 @@ TEST(EvidenceRecorder, DedupAlertReplaysNoDuplicateRecord) {
     rec->stop();
     collect->stop();
 
-    // Query AlertStore - should have exactly 1 record for this uid
+    // Both records must reference the same evidence, even after replay.
     int total = 0;
-    auto q = core::AlertStore::instance().query("", "", "", "", 0, 0, "", 100, 0, total);
-    const std::string expected_uid = core::AlertStore::makeUid("", "dup_test", static_cast<int>(rules::AlertType::PERSON_INTRUSION), 2000);
-    int count = 0;
-    for (const auto& item : q["items"]) {
-        if (item.value("uid", "") == expected_uid) {
-            count++;
-        }
-    }
-    EXPECT_EQ(count, 1) << "Expected exactly 1 record for uid " << expected_uid;
+    auto q = core::AlertStore::instance().query("", "", "", "", 0, 0, "dup test", 100, 0, total);
+    EXPECT_EQ(total, 2);
+    ASSERT_EQ(q["total"].get<int>(), 2);
+    ASSERT_EQ(q["items"].size(), 2u);
+    const int type = static_cast<int>(rules::AlertType::PERSON_INTRUSION);
+    const auto first = core::AlertStore::makeUid("", "dup_test", type, 2000);
+    const auto second = core::AlertStore::makeUid("", "second_zone", type, 2000);
+    const auto& a = q["items"][0];
+    const auto& b = q["items"][1];
+    EXPECT_TRUE((a["uid"] == first && b["uid"] == second) ||
+                (a["uid"] == second && b["uid"] == first));
+    const auto snapshot = a.at("pre_gate").value("snapshot", std::string());
+    EXPECT_FALSE(snapshot.empty());
+    EXPECT_EQ(snapshot, b.at("pre_gate").value("snapshot", std::string()));
+    EXPECT_EQ(countJpg(dir / "snaps"), 1);
+    std::filesystem::remove_all(dir);
 }
 
 

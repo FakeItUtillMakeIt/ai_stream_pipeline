@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { ApiSettings } from '../api/client';
-import { NodeDef, getPath, setPath, deletePath } from '../types';
+import { EdgeDef, NodeDef, getPath, setPath, deletePath } from '../types';
 import { SCHEMA } from '../schema/nodeSchema';
 import { collectModelCapabilities } from '../schema/alertCatalog';
 import FieldInput from './FieldInput';
@@ -10,6 +10,7 @@ interface Props {
   node: NodeDef | null;
   allNodeIds: string[];
   graphNodes?: NodeDef[];
+  graphEdges?: EdgeDef[];
   onChange: (node: NodeDef) => void;
   onDelete: (id: string) => void;
   onRename: (oldId: string, newId: string) => void;
@@ -17,7 +18,7 @@ interface Props {
   role?: string;
 }
 
-export default function PropertyPanel({ node, allNodeIds, graphNodes, onChange, onDelete, onRename, settings, role }: Props) {
+export default function PropertyPanel({ node, allNodeIds, graphNodes, graphEdges, onChange, onDelete, onRename, settings, role }: Props) {
   const [rawMode, setRawMode] = useState(false);
   const [rawText, setRawText] = useState('');
   const [rawErr, setRawErr] = useState('');
@@ -28,7 +29,7 @@ export default function PropertyPanel({ node, allNodeIds, graphNodes, onChange, 
   if (idDraft !== node.id && !editId) setIdDraft(node.id);
 
   const def = SCHEMA[node.type];
-  const modelCaps = graphNodes ? collectModelCapabilities(graphNodes) : undefined;
+  const modelCaps = graphNodes ? collectModelCapabilities(graphNodes, graphEdges, node.id) : undefined;
 
   const commitId = () => {
     setEditId(false);

@@ -208,6 +208,7 @@ export const SCHEMA: Record<string, NodeTypeDef> = {
       timestamp_threshold_ms: { type: 'int', label: '动作时间戳阈值(ms)', default: 500 },
       drop_non_inference: { type: 'bool', label: '丢弃非推理包', default: false },
       action_persist: { type: 'bool', label: '持续附加动作', default: false },
+      action_ttl_ms: { type: 'int', label: '动作缓存有效期(ms)', default: 1000, min: 1 },
     },
   },
 

@@ -467,7 +467,11 @@ FightingResult FightingDetector::buildResult(
     const std::vector<int>& active_ids) {
 
     FightingResult result;
-    result.active_track_ids = active_ids;
+    for (int id : active_ids) {
+        const auto it = analysis.is_suspicious.find(id);
+        if (it != analysis.is_suspicious.end() && it->second)
+            result.active_track_ids.push_back(id);
+    }
 
     // 收集所有事件（interaction按参与人对去重）
     std::set<std::pair<int, int>> seen_interactions;

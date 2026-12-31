@@ -528,7 +528,11 @@ ClimbingResult ClimbingDetector::buildResult(
     const std::vector<int>& active_ids) {
 
     ClimbingResult result;
-    result.active_track_ids = active_ids;
+    for (int id : active_ids) {
+        const auto it = analysis.is_suspicious.find(id);
+        if (it != analysis.is_suspicious.end() && it->second)
+            result.active_track_ids.push_back(id);
+    }
 
     for (const auto& [tid, evts] : analysis.individual_events) {
         for (const auto& evt : evts) {

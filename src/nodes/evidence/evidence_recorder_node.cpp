@@ -124,8 +124,7 @@ bool EvidenceRecorderNode::onStartup() {
     last_event_wall_ms_ = 0;
     last_packet_ts_ = 0;
     last_packet_wall_ms_ = 0;
-    last_alert_id_.clear();
-    last_alert_detect_ms_ = 0;
+    recent_alerts_.clear();
     ring_.clear();
     muxer_.reset();
     current_path_.clear();
@@ -315,12 +314,15 @@ void EvidenceRecorderNode::onAlert(
                 // Cached OCCUR results can be replayed; deduplicate by id+detect
                 // time. If the rule did not fill detect_ms, use the resolved ts.
                 const int64_t dedup_ms = event.detect_ms > 0 ? event.detect_ms : ts;
-                if (event.alert_id == last_alert_id_ &&
-                    dedup_ms == last_alert_detect_ms_) {
+                const auto identity = event.alert_id.empty()
+                    ? event.alert_name + "/" + std::to_string(static_cast<int>(event.alert_type)) +
+                      "/" + std::to_string(event.zone_no)
+                    : event.alert_id;
+                const auto key = std::make_pair(identity, dedup_ms);
+                if (std::find(recent_alerts_.begin(), recent_alerts_.end(), key) != recent_alerts_.end())
                     continue;
-                }
-                last_alert_id_ = event.alert_id;
-                last_alert_detect_ms_ = dedup_ms;
+                recent_alerts_.push_back(key);
+                if (recent_alerts_.size() > 256) recent_alerts_.pop_front();
                 triggered = true;
                 event_ts = ts;
                 trigger_name = !event.alert_name.empty()

@@ -77,8 +77,10 @@ public:
                    int min_history_size,        // 最小历史点数
                    float region_expand_ratio);  // 区域扩展比例
 
-    std::vector<StationRegion> getAllStations(std::vector<ai_stream::core::InferenceResultPacket::BBox>& all_detections);
-    
+    std::vector<StationRegion> getAllStations(
+        const std::vector<ai_stream::core::InferenceResultPacket::BBox>& detections,
+        int64_t timestamp_ms);
+
     // 核心方法：更新轨迹并获取岗位区域
     // 返回: true-已检测到岗位区域, false-还在学习中
     bool updateAndGetStation(int track_id, 
@@ -134,7 +136,6 @@ private:
     PixelPoint getStablePoint(const Rect2f& bbox);
     std::vector<PixelPoint> calculateRegion(const std::deque<Rect2f>& history);
     bool isPositionStable(const PixelPoint& current, const PixelPoint& last);
-    long long getCurrentTime();
     void cleanExpiredTracks(long long current_time);
     
     // 辅助几何方法

@@ -23,14 +23,14 @@ namespace ai_stream
                 {
                     setName(config.value("name", ""));
                 }
-                if (config.contains("gathering_thresh") && config["gathering_thresh"].is_array())
+                if (config.contains("gathering_thresh"))
                 {
-                    for (size_t i = 0; i < config["gathering_thresh"].size(); i++)
+                    const auto &values = config.at("gathering_thresh");
+                    if (!values.is_array() || values.size() > 255) return false;
+                    for (size_t i = 0; i < values.size(); ++i)
                     {
-                        if (config["gathering_thresh"][i].is_number_integer())
-                        {
-                            gathering_thresh_map_[uint8_t(i + 1)] = config["gathering_thresh"][i].get<int>();
-                        }
+                        if (!values[i].is_number_integer() || values[i].get<int>() < 1) return false;
+                        gathering_thresh_map_[static_cast<uint8_t>(i + 1)] = values[i].get<int>();
                     }
                 }
             }
@@ -82,7 +82,7 @@ namespace ai_stream
             int untracked_count = 0;
             for (const auto &detection : packet->detections)
             {
-                if (detection.class_name != "person")
+                if (!core::isHuman(detection.class_name))
                 {
                     continue;
                 }

@@ -75,12 +75,8 @@ TEST(FallingRuleTest, PersonThenDownPersistTriggersAlert) {
     EXPECT_TRUE(fire(100, "down").alert_events.empty());
     EXPECT_TRUE(fire(150, "down").alert_events.empty());
 
-    // down 持续达标（>=100ms），事件建立
-    fire(250, "down");
-
-    // 确认后 duration>alert_duration_ms_ -> 状态提升为 OCCUR（当帧 push 循环已过，下一帧上报）
-    fire(300, "down");
-    AlertResult r = fire(350, "down");
+    // 达到确认时间即在当帧上报，不依赖下一帧。
+    AlertResult r = fire(200, "down");
     EXPECT_EQ(countOccur(r), 1);
     EXPECT_TRUE(hasObject(r, 1));
 }
@@ -107,9 +103,7 @@ TEST(FallingRuleTest, ConfiguredAlarmCodeFlowsToAlertEvent) {
     fire(50, "person");
     fire(100, "down");
     fire(150, "down");
-    fire(250, "down");
-    fire(300, "down");
-    AlertResult r = fire(350, "down");
+    AlertResult r = fire(250, "down");
 
     ASSERT_EQ(countOccur(r), 1);
     bool checked = false;
@@ -140,9 +134,7 @@ TEST(FallingRuleTest, DefaultAlarmCodeUsesAlertType) {
     fire(50, "person");
     fire(100, "down");
     fire(150, "down");
-    fire(250, "down");
-    fire(300, "down");
-    AlertResult r = fire(350, "down");
+    AlertResult r = fire(250, "down");
 
     ASSERT_EQ(countOccur(r), 1);
     bool checked = false;
@@ -207,9 +199,7 @@ TEST(FallingRuleTest, CustomDownClassNames) {
 
     fire(0, "person");
     fire(100, "lying");   // 转移
-    fire(200, "lying");   // 持续达标，事件建立
-    fire(250, "lying");   // 提升为 OCCUR
-    AlertResult r = fire(300, "lying");
+    AlertResult r = fire(200, "lying");
     EXPECT_EQ(countOccur(r), 1);
     EXPECT_TRUE(hasObject(r, 4));
 }

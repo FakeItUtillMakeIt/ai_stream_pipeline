@@ -76,8 +76,7 @@ private:
     int64_t last_event_wall_ms_ = 0;
     int64_t last_packet_ts_ = 0;
     int64_t last_packet_wall_ms_ = 0;
-    std::string last_alert_id_;
-    int64_t last_alert_detect_ms_ = 0;
+    std::deque<std::pair<std::string, int64_t>> recent_alerts_;
     std::string current_path_;
     std::vector<std::pair<std::string, int64_t>> clip_uids_;  // uid + trigger_time_ts
 

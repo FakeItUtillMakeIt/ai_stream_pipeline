@@ -1,5 +1,6 @@
 // src/nodes/infer/pose_infer.cpp
 #include "pose_infer.h"
+#include "ai_stream/core/detection_semantics.h"
 #include "pose_postprocess.h"
 #include "ai_stream/core/metrics.h"
 #include "ai_stream/core/packet.h"
@@ -198,7 +199,8 @@ void PoseInferNode::processFrame(std::shared_ptr<core::InferenceResultPacket> pa
     std::vector<int> person_indices;
     for (int i = 0; i < static_cast<int>(packet->detections.size()); ++i) {
         const auto& det = packet->detections[i];
-        if (det.class_id == person_class_id_ || det.class_name == "person") {
+        if (!det.stale && (det.class_name.empty() ? det.class_id == person_class_id_
+                                                  : core::isHuman(det.class_name))) {
             person_indices.push_back(i);
         }
     }

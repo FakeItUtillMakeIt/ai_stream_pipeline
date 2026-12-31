@@ -61,6 +61,8 @@ namespace ai_stream
             LOG_INFO_FMT("RisingRule::reset()");
             std::lock_guard<std::mutex> lock(mutex_);
             zone_alert_map_.clear();
+            rising_detector_.reset();
+            resolution_set_ = false;
         }
 
         nlohmann::json RisingRule::getStatistics() const
@@ -80,19 +82,11 @@ namespace ai_stream
                 return RuleStatus::RULE_STATUS_OK;
             }
 
-            // P0：zone 过滤（有 track_id 按目标归属；无法定位时要求 zone 内有人）
-            std::vector<int> rising_track_ids = filterIdsInZone(
-                packet, zone_points, last_rising_result_.active_track_ids);
-            if (!zone_points.empty() && rising_track_ids.empty())
-            {
-                if (!anyPersonInZone(packet, zone_points))
-                {
-                    return RuleStatus::RULE_STATUS_OK;
-                }
-                updateZoneEvent(zone_no, packet, {});
-                return RuleStatus::RULE_STATUS_OK;
-            }
-            updateZoneEvent(zone_no, packet, rising_track_ids);
+            std::vector<int> ids;
+            for (const auto &[id, rising] : last_rising_result_.track_rising_states)
+                if (rising) ids.push_back(id);
+            ids = filterIdsInZone(packet, zone_points, ids);
+            if (!ids.empty()) updateZoneEvent(zone_no, packet, ids);
             return RuleStatus::RULE_STATUS_OK;
         }
 

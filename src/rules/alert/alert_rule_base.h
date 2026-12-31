@@ -3,6 +3,9 @@
 
 #include "ai_stream/rules/i_alert_rule.h"
 #include "3rd_party/log_mgr/log_mgr.h"
+#include "ai_stream/core/detection_semantics.h"
+#include <atomic>
+#include <chrono>
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
@@ -35,6 +38,30 @@ namespace ai_stream
                 if (!packet)
                     return RuleStatus::RULE_STATUS_FAIL;
 
+                const auto item = getAlertItemType();
+                if (packet->inference_failed || packet->inference_skipped ||
+                    (packet->human_unobserved &&
+                     (item == AlertItemType::ITEM_PERSON_BEHAVIOR ||
+                      item == AlertItemType::ITEM_ACTION_RECOGNITION)))
+                {
+                    if (unknown_since_ < 0)
+                        unknown_since_ = packet->timestamp_ms;
+                    return RuleStatus::RULE_STATUS_OK;
+                }
+                if (unknown_since_ >= 0)
+                {
+                    // Ignore prolonged missing input, but preserve the normal sampling cadence.
+                    const auto gap = packet->timestamp_ms - unknown_since_;
+                    unknown_since_ = -1;
+                    if (gap > 1000)
+                    {
+                        for (auto &[zone, ev] : zone_alert_map_)
+                            if (ev.status == AlertStatus::ALERT_STATUS_DEFAULT) ev.detect_ms += gap;
+                        onObservationGap(gap);
+                    }
+                }
+
+                hits_.clear();
                 skip_finalize_ = false;
                 onPreProcess(packet);
 
@@ -53,7 +80,7 @@ namespace ai_stream
                 // 无有效输入帧（如无岗位/无源帧）不推进告警状态机，保持原语义
                 if (!skip_finalize_)
                 {
-                    finalizeEvents(alert_result);
+                    finalizeEvents(alert_result, packet->timestamp_ms);
                 }
                 return RuleStatus::RULE_STATUS_OK;
             }
@@ -61,6 +88,8 @@ namespace ai_stream
         protected:
             // 本帧是否跳过事件聚合/衰减（派生类在 onPreProcess/rule_logic 中置位）
             bool skip_finalize_ = false;
+            int64_t unknown_since_ = -1;
+            virtual void onObservationGap(int64_t) {}
 
             // 每帧、进入 zone 循环前的钩子（如运行有状态检测器一次）；默认空实现
             virtual void onPreProcess(const std::shared_ptr<core::InferenceResultPacket> &packet)
@@ -84,55 +113,6 @@ namespace ai_stream
                     PixelPoint(box.x + box.w / 2.0f, box.y + box.h / 2.0f), zone);
             }
 
-            // child 框中心是否落在 parent 框内（辅助目标归属到人的常用判据）
-            static bool centerInsideBox(const core::InferenceResultPacket::BBox &child,
-                                        const core::InferenceResultPacket::BBox &parent)
-            {
-                const float cx = child.x + child.w / 2.0f;
-                const float cy = child.y + child.h / 2.0f;
-                return cx >= parent.x && cx <= parent.x + parent.w &&
-                       cy >= parent.y && cy <= parent.y + parent.h;
-            }
-
-            // child 框面积中被 parent 覆盖的比例（0..1），用于“辅助目标归属到人”
-            static float overlapRatioInParent(const core::InferenceResultPacket::BBox &child,
-                                              const core::InferenceResultPacket::BBox &parent)
-            {
-                const float x1 = std::max(static_cast<float>(child.x), static_cast<float>(parent.x));
-                const float y1 = std::max(static_cast<float>(child.y), static_cast<float>(parent.y));
-                const float x2 = std::min(static_cast<float>(child.x + child.w), static_cast<float>(parent.x + parent.w));
-                const float y2 = std::min(static_cast<float>(child.y + child.h), static_cast<float>(parent.y + parent.h));
-                if (x2 <= x1 || y2 <= y1)
-                {
-                    return 0.0f;
-                }
-                const float child_area = static_cast<float>(child.w) * static_cast<float>(child.h);
-                if (child_area <= 0.0f)
-                {
-                    return 0.0f;
-                }
-                return ((x2 - x1) * (y2 - y1)) / child_area;
-            }
-
-            // 两个轴对齐框的 IoU（0..1）
-            static float boxIoU(const core::InferenceResultPacket::BBox &a,
-                                const core::InferenceResultPacket::BBox &b)
-            {
-                const float x1 = std::max(static_cast<float>(a.x), static_cast<float>(b.x));
-                const float y1 = std::max(static_cast<float>(a.y), static_cast<float>(b.y));
-                const float x2 = std::min(static_cast<float>(a.x + a.w), static_cast<float>(b.x + b.w));
-                const float y2 = std::min(static_cast<float>(a.y + a.h), static_cast<float>(b.y + b.h));
-                if (x2 <= x1 || y2 <= y1)
-                {
-                    return 0.0f;
-                }
-                const float inter = (x2 - x1) * (y2 - y1);
-                const float area_a = static_cast<float>(a.w) * static_cast<float>(a.h);
-                const float area_b = static_cast<float>(b.w) * static_cast<float>(b.h);
-                const float uni = area_a + area_b - inter;
-                return uni > 0.0f ? inter / uni : 0.0f;
-            }
-
             // 过滤 track_id 集合：仅保留“本帧有该 track 检测且中心在 zone 内”的目标
             static std::vector<int> filterIdsInZone(
                 const std::shared_ptr<core::InferenceResultPacket> &packet,
@@ -148,7 +128,7 @@ namespace ai_stream
                 {
                     for (const auto &det : packet->detections)
                     {
-                        if (det.track_id == id)
+                        if (det.track_id == id && core::isHuman(det.class_name))
                         {
                             if (boxInZone(det, zone))
                             {
@@ -159,49 +139,6 @@ namespace ai_stream
                     }
                 }
                 return out;
-            }
-
-            // zone 内当前是否有 person（用于无法定位具体 track 的动作类规则）
-            static bool anyPersonInZone(
-                const std::shared_ptr<core::InferenceResultPacket> &packet,
-                const ZonePoints &zone)
-            {
-                for (const auto &det : packet->detections)
-                {
-                    if (det.class_name == "person" && boxInZone(det, zone))
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            }
-
-            // 多边形（如岗位区域）中心点
-            static PixelPoint zoneCentroid(const ZonePoints &poly)
-            {
-                PixelPoint c(0.0f, 0.0f);
-                if (poly.empty())
-                {
-                    return c;
-                }
-                for (const auto &p : poly)
-                {
-                    c.x += p.x;
-                    c.y += p.y;
-                }
-                c.x /= static_cast<float>(poly.size());
-                c.y /= static_cast<float>(poly.size());
-                return c;
-            }
-
-            // 多边形整体是否落在 zone 内（用中心点代表，用于岗位类区域过滤）
-            static bool polygonInZone(const ZonePoints &target, const ZonePoints &zone)
-            {
-                if (zone.empty())
-                {
-                    return true;
-                }
-                return ZoneValidator::pointInPolygon(zoneCentroid(target), zone);
             }
 
             static bool hasPositiveId(const std::vector<int> &ids)
@@ -280,43 +217,27 @@ namespace ai_stream
                     }
                 }
 
-                try
+                valid_intrusion_zones_.clear();
+                if (!config.contains("rule_zones")) return true;
+                const auto &zones = config.at("rule_zones");
+                if (!zones.is_array() || zones.size() > 255) return false;
+                for (const auto &polygon : zones)
                 {
-                    if (config.contains("rule_zones") && config["rule_zones"].is_array())
+                    if (!polygon.is_array()) return false;
+                    ZonePoints points;
+                    for (const auto &p : polygon)
                     {
-                        for (size_t i = 0; i < config["rule_zones"].size(); i++)
-                        {
-                            for (size_t k = 0; k < config["rule_zones"][i].size(); k++)
-                            {
-                                LOG_INFO_FMT("Rule zone {} add point {}: [{}, {}]", int(i + 1), int(k + 1),
-                                             config["rule_zones"][i][k][0].get<float>(),
-                                             config["rule_zones"][i][k][1].get<float>());
-                                intrusion_zones_[uint8_t(i + 1)].push_back(PixelPoint(
-                                    config["rule_zones"][i][k][0].get<float>(),
-                                    config["rule_zones"][i][k][1].get<float>()));
-                            }
-                        }
+                        if (!p.is_array() || p.size() != 2 ||
+                            !p[0].is_number() || !p[1].is_number()) return false;
+                        const float x = p[0].get<float>(), y = p[1].get<float>();
+                        // ZoneValidator scales by 10000 before converting to int.
+                        if (!std::isfinite(x) || !std::isfinite(y) ||
+                            std::abs(x) > 200000 || std::abs(y) > 200000) return false;
+                        points.emplace_back(x, y);
                     }
-                }
-                catch (const std::exception &e)
-                {
-                    LOG_WARN_FMT("AlertRuleBase::parseZones exception: {}", e.what());
-                    return false;
-                }
-
-                for (const auto &det_zone : intrusion_zones_)
-                {
-                    if (!ZoneValidator::zoneIsValid(det_zone.second))
-                    {
-                        LOG_INFO_FMT("AlertRuleBase: zone {} is invalid", det_zone.first);
-                        continue;
-                    }
-                    valid_intrusion_zones_[det_zone.first] = det_zone.second;
-                }
-                // 如果所有区域都无效，则全域监测(不进行区域过滤)
-                if (valid_intrusion_zones_.empty())
-                {
-                    LOG_INFO("AlertRuleBase: all zones are invalid, global monitoring");
+                    if (!ZoneValidator::zoneIsValid(points)) return false;
+                    valid_intrusion_zones_.emplace(
+                        static_cast<uint8_t>(valid_intrusion_zones_.size() + 1), std::move(points));
                 }
                 return true;
             }
@@ -326,92 +247,78 @@ namespace ai_stream
                                  const std::shared_ptr<core::InferenceResultPacket> &packet,
                                  const std::vector<int> &object_ids)
             {
-                updateZoneEventAt(zone_no, packet->timestamp_ms, object_ids);
-            }
-
-            void updateZoneEventAt(uint8_t zone_no, int64_t timestamp_ms,
-                                   const std::vector<int> &object_ids)
-            {
-                auto it = zone_alert_map_.find(zone_no);
-                if (it == zone_alert_map_.end())
-                {
-                    auto alert_target = AlertEvent();
-                    alert_target.detect_ms = timestamp_ms;
-                    alert_target.zone_no = zone_no;
-                    alert_target.non_update_count = 0;
-                    alert_target.duration_ms = 0;
-                    alert_target.object_ids = object_ids;
-                    alert_target.alarm_code = getAlarmCode();
-                    zone_alert_map_.insert(std::make_pair(zone_no, alert_target));
-                }
-                else
-                {
-                    auto &alert_target = it->second;
-                    // S3：目标集合完全切换时重置累积，避免不同目标“接力”攒时长导致误报。
-                    // 仅当新旧集合都含有效 track_id 且无交集时判断为切换；
-                    // 全 -1（未跟踪）时无法区分目标，保持原行为。
-                    if (hasPositiveId(object_ids) &&
-                        hasPositiveId(alert_target.object_ids) &&
-                        !hasCommonPositiveId(object_ids, alert_target.object_ids))
-                    {
-                        alert_target.detect_ms = timestamp_ms;
-                        alert_target.duration_ms = 0;
-                        alert_target.status = AlertStatus::ALERT_STATUS_DEFAULT;
-                    }
-                    alert_target.non_update_count = 0;
-                    alert_target.duration_ms = timestamp_ms - alert_target.detect_ms;
-                    alert_target.object_ids = object_ids;
-                }
+                (void)packet;
+                hits_[zone_no] = object_ids;
             }
 
         private:
-            // 事件聚合 + 状态机衰减（原各规则 process() 尾部的重复循环）
-            void finalizeEvents(AlertResult &alert_result)
-            {
-                for (auto it = zone_alert_map_.begin(); it != zone_alert_map_.end(); it++)
-                {
-                    if (it->second.status != AlertStatus::ALERT_STATUS_OCCUR &&
-                        it->second.status != AlertStatus::ALERT_STATUS_LAST &&
-                        it->second.status != AlertStatus::ALERT_STATUS_END)
-                    {
-                        continue;
-                    }
-                    alert_result.alert_events.push_back(it->second);
-                    alert_result.alert_count++;
-                }
+            std::map<uint8_t, std::vector<int>> hits_;
 
+            static void emit(AlertEvent &event, AlertStatus status, AlertResult &out)
+            {
+                event.status = status;
+                event.description = event.alert_name + alert_status_map.at(status);
+                out.alert_events.push_back(event);
+                ++out.alert_count;
+            }
+
+            // Separate event identity from the model label, track ID and video clock.
+            static std::string newEventId()
+            {
+                static const auto epoch = std::chrono::system_clock::now().time_since_epoch().count();
+                static std::atomic<uint64_t> serial{0};
+                return std::to_string(epoch) + "-" +
+                       std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
+            }
+
+            void finalizeEvents(AlertResult &out, int64_t now)
+            {
+                using S = AlertStatus;
                 for (auto it = zone_alert_map_.begin(); it != zone_alert_map_.end();)
                 {
-                    it->second.non_update_count++;
-                    if (it->second.non_update_count > max_disappear_count_)
+                    auto &ev = it->second;
+                    auto hit = hits_.find(it->first);
+                    const bool missing = hit == hits_.end();
+                    const bool changed = !missing && hasPositiveId(ev.object_ids) &&
+                        hasPositiveId(hit->second) && !hasCommonPositiveId(ev.object_ids, hit->second);
+                    const bool expired = missing && ++ev.non_update_count >= max_disappear_count_;
+                    if (expired || changed || now < ev.detect_ms)
                     {
+                        if (ev.status != S::ALERT_STATUS_DEFAULT)
+                            emit(ev, S::ALERT_STATUS_END, out);
                         it = zone_alert_map_.erase(it);
                         continue;
                     }
-                    if (it->second.status == AlertStatus::ALERT_STATUS_OCCUR)
+                    if (missing && ev.status != S::ALERT_STATUS_DEFAULT)
+                        emit(ev, S::ALERT_STATUS_LAST, out);
+                    ++it;
+                }
+
+                for (auto &[zone, ids] : hits_)
+                {
+                    auto [it, created] = zone_alert_map_.try_emplace(zone);
+                    auto &ev = it->second;
+                    if (created)
                     {
-                        it->second.status = AlertStatus::ALERT_STATUS_LAST;
+                        ev.zone_no = zone;
+                        ev.detect_ms = now;
                     }
-                    if (it->second.status == AlertStatus::ALERT_STATUS_END)
+                    ev.duration_ms = now - ev.detect_ms;
+                    ev.non_update_count = 0;
+                    ev.object_ids = std::move(ids);
+                    if (ev.status != S::ALERT_STATUS_DEFAULT)
                     {
-                        it->second.status = AlertStatus::ALERT_STATUS_DEFAULT;
+                        emit(ev, S::ALERT_STATUS_LAST, out);
                     }
-                    if (it->second.duration_ms > alert_duration_ms_ &&
-                        it->second.status == AlertStatus::ALERT_STATUS_DEFAULT)
+                    else if (static_cast<uint64_t>(ev.duration_ms) >= alert_duration_ms_)
                     {
-                        it->second.status = AlertStatus::ALERT_STATUS_OCCUR;
-                        it->second.alert_name = getName();
-                        it->second.alert_type = getType();
-                        it->second.alert_item_type = getAlertItemType();
-                        it->second.alarm_code = getAlarmCode();
+                        ev.alert_name = getName();
+                        ev.alert_type = getType();
+                        ev.alert_item_type = getAlertItemType();
+                        ev.alarm_code = getAlarmCode();
+                        ev.alert_id = newEventId();
+                        emit(ev, S::ALERT_STATUS_OCCUR, out);
                     }
-                    if (it->second.status != AlertStatus::ALERT_STATUS_DEFAULT &&
-                        it->second.non_update_count == max_disappear_count_)
-                    {
-                        it->second.status = AlertStatus::ALERT_STATUS_END;
-                    }
-                    it->second.description = getName() + alert_status_map[it->second.status];
-                    it++;
                 }
             }
         };

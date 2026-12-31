@@ -65,8 +65,21 @@ namespace ai_stream
             LOG_INFO_FMT("PersonLoiteringRule::reset()");
             std::lock_guard<std::mutex> lock(mutex_);
             zone_alert_map_.clear();
+            unknown_since_ = -1;
             first_in_zone_ms_.clear();
             last_seen_ms_.clear();
+        }
+
+        void PersonLoiteringRule::onObservationGap(int64_t gap)
+        {
+            if (gap > leave_grace_ms_)
+            {
+                first_in_zone_ms_.clear();
+                last_seen_ms_.clear();
+                return;
+            }
+            for (auto &entry : first_in_zone_ms_) entry.second += gap;
+            for (auto &entry : last_seen_ms_) entry.second += gap;
         }
 
         nlohmann::json PersonLoiteringRule::getStatistics() const
@@ -92,7 +105,10 @@ namespace ai_stream
 
             for (const auto &det : packet->detections)
             {
-                if (det.class_name != target_class_)
+                const bool is_target = target_class_ == "person"
+                    ? core::isHuman(det.class_name)
+                    : core::canonicalLabel(det.class_name) == core::canonicalLabel(target_class_);
+                if (!is_target)
                     continue;
                 // 滞留时长依赖稳定跟踪 ID；无 track 无法计时，跳过
                 if (det.track_id < 0)

@@ -106,6 +106,7 @@ public:
     ClimbState get_climb_state(int track_id) const;
     std::string get_climb_state_string(int track_id) const;
 
+    void reset() { std::lock_guard<std::mutex> lock(mutex_); track_rising_state_.clear(); }
     void cleanup_old_tracks(const std::unordered_set<int>& active_track_ids, int max_age = 50);
 
     // 设置视频分辨率（用于归一化）

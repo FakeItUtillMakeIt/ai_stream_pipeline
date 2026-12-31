@@ -1,6 +1,6 @@
 // 告警场景目录：与后端 src/core/alert_catalog.cpp 保持一致。
 // 分类用于页面分组；requiredModels/Classes/Labels 用于禁用未绑定模型的规则。
-import { NodeDef } from '../types';
+import { EdgeDef, NodeDef } from '../types';
 
 export const ITEM_PERSON_BEHAVIOR = 'ITEM_PERSON_BEHAVIOR';
 export const ITEM_SCENE_RECOGNITION = 'ITEM_SCENE_RECOGNITION';
@@ -41,8 +41,8 @@ export const RULE_META: Record<string, AlertRuleMeta> = {
   falling: { category: ITEM_PERSON_BEHAVIOR, severity: 'P0', requiredModels: ['person_behavior_det'], requiredClasses: ['person', 'fall_down'], requiredLabels: [] },
   fall_down: { category: ITEM_PERSON_BEHAVIOR, severity: 'P0', requiredModels: ['person_behavior_det'], requiredClasses: ['person', 'fall_down'], requiredLabels: [] },
   rising: { category: ITEM_PERSON_BEHAVIOR, severity: 'P2', requiredModels: ['person_behavior_det'], requiredClasses: ['person'], requiredLabels: [] },
-  photographer: { category: ITEM_PERSON_BEHAVIOR, severity: 'P2', requiredModels: ['person_behavior_det'], requiredClasses: ['person'], requiredLabels: [] },
-  unlicensed_verdor: { category: ITEM_PERSON_BEHAVIOR, severity: 'P2', requiredModels: ['person_behavior_det'], requiredClasses: ['person'], requiredLabels: [] },
+  photographer: { category: ITEM_PERSON_BEHAVIOR, severity: 'P2', requiredModels: ['person_behavior_det'], requiredClasses: ['person', 'camera', 'pad'], requiredLabels: [] },
+  unlicensed_verdor: { category: ITEM_PERSON_BEHAVIOR, severity: 'P2', requiredModels: ['person_behavior_det'], requiredClasses: ['person', 'toy'], requiredLabels: [] },
   missing_helmet: { category: ITEM_PERSON_BEHAVIOR, severity: 'P1', requiredModels: ['person_behavior_det'], requiredClasses: ['person', 'head', 'helmet'], requiredLabels: [] },
   missing_work_clothes: { category: ITEM_PERSON_BEHAVIOR, severity: 'P1', requiredModels: ['person_behavior_det'], requiredClasses: ['person', 'work_clothes'], requiredLabels: [] },
   missing_safety_belt: { category: ITEM_PERSON_BEHAVIOR, severity: 'P1', requiredModels: ['person_behavior_det'], requiredClasses: ['person', 'safety_belt'], requiredLabels: [] },
@@ -72,6 +72,10 @@ export interface ModelCapabilities {
   byRole: Record<string, { classes: Set<string>; labels: Set<string> }>;
 }
 
+export function canonicalRuleType(type: string): string {
+  return type === 'clambing' ? 'climbing' : type;
+}
+
 function asArray(v: unknown): string[] {
   if (Array.isArray(v)) return v.filter((x): x is string => typeof x === 'string');
   if (typeof v === 'string' && v) return [v];
@@ -88,7 +92,15 @@ function normalizeCategory(v: string): string {
   return v;
 }
 
-export function collectModelCapabilities(nodes: NodeDef[]): ModelCapabilities {
+export function collectModelCapabilities(nodes: NodeDef[], edges?: EdgeDef[], alertId?: string): ModelCapabilities {
+  const target = alertId ?? nodes.find(n => n.type === 'alert')?.id;
+  if (target) {
+    const upstream = new Set([target]);
+    for (const id of upstream) {
+      for (const e of edges || []) if (e.to === id) upstream.add(e.from);
+    }
+    nodes = nodes.filter(n => upstream.has(n.id));
+  }
   const caps: ModelCapabilities = { roles: new Set(), categories: new Set(), byRole: {} };
   const add = (role: string, categories: string[], classes: string[], labels: string[]) => {
     if (!role && categories.length === 0) return;
@@ -96,12 +108,17 @@ export function collectModelCapabilities(nodes: NodeDef[]): ModelCapabilities {
     for (const c of categories) caps.categories.add(normalizeCategory(c));
     if (!role) return;
     const slot = caps.byRole[role] || (caps.byRole[role] = { classes: new Set(), labels: new Set() });
-    for (const c of classes) slot.classes.add(c);
+    for (const c of classes) {
+      slot.classes.add(c);
+      if (c === 'down' || c === 'fall_down') { slot.classes.add('down'); slot.classes.add('fall_down'); }
+      if (c === 'uniform' || c === 'work_clothes') { slot.classes.add('uniform'); slot.classes.add('work_clothes'); }
+    }
     for (const l of labels) slot.labels.add(l);
   };
 
   for (const node of nodes) {
     const type = node.type;
+    if (type === 'tracker') caps.roles.add('tracker');
     if (!['detection_infer', 'pose_infer', 'relation_recognition', 'action_recognition_videomae'].includes(type)) continue;
     const p: any = node.params || {};
     const dc: any = p.detector_config && typeof p.detector_config === 'object' ? p.detector_config : {};
@@ -143,24 +160,47 @@ export function collectModelCapabilities(nodes: NodeDef[]): ModelCapabilities {
   return caps;
 }
 
-export function ruleUnavailableReason(type: string, caps: ModelCapabilities): string | null {
-  const meta = RULE_META[type];
-  if (!meta) return null;
-  if (meta.requiredModels.length === 0) return null;
+export function defaultActionMode(caps?: ModelCapabilities) {
+  void caps;
+  return 'model';
+}
 
-  if (!caps.categories.has(meta.category)) {
-    return `当前模板缺少「${categoryLabel(meta.category)}」模型`;
+export function ruleUnavailableReason(type: string, caps: ModelCapabilities,
+                                      params?: Record<string, unknown>): string | null {
+  const ruleType = canonicalRuleType(type);
+  const meta = RULE_META[ruleType];
+  if (!meta || !meta.requiredModels.length) return null;
+  const action = meta.category === ITEM_ACTION_RECOGNITION;
+  const pose = action && params?.action_recongnition_mode === 'pose';
+  const zoned = Array.isArray(params?.rule_zones) && params.rule_zones.length > 0;
+  if (!caps.roles.has('tracker') && (pose ||
+    ['falling', 'moving_phone_call', 'person_loitering', 'rising'].includes(ruleType) ||
+    (ruleType === 'absence' && !zoned)))
+    return ruleType === 'absence' ? '需要跟踪节点或指定岗位区域' : '需要上游跟踪节点';
+  if (action && !pose && zoned) return '全画面动作模型无法定位到区域，请使用姿态模式或清空区域';
+  if (!pose && !caps.categories.has(meta.category)) return '当前模板缺少「' + categoryLabel(meta.category) + '」模型';
+
+  const roles = pose ? ['person_behavior_det', 'pose']
+    : ruleType === 'child_near_boundary' && params?.geometric_fallback ? ['boundary_det'] : meta.requiredModels;
+  for (const role of roles) if (!caps.roles.has(role)) return '缺少模型 ' + role;
+  const has = (cls: string) => roles.some(role => caps.byRole[role]?.classes.has(cls));
+  let classes = meta.requiredClasses;
+  if (['phone_call', 'moving_phone_call', 'smoking', 'missing_work_clothes', 'missing_safety_belt'].includes(ruleType)
+      && !has('head') && !has('helmet')) return '需要 head 或 helmet';
+  if (ruleType === 'falling') {
+    classes = [String(params?.person_class ?? 'person')];
+    const names = asArray(params?.down_class);
+    if (!(names.length ? names : ['down']).some(has)) return '缺少倒地类别 down / fall_down 或指定类别';
   }
-  for (const role of meta.requiredModels) {
-    if (!caps.roles.has(role)) return `缺少模型：${role}`;
+  if (ruleType === 'person_loitering') classes = [String(params?.target_class ?? 'person')];
+  if (ruleType === 'child_near_boundary') {
+    classes = [String(params?.child_class ?? 'child')];
+    const boundaries = asArray(params?.boundary_classes ?? ['wall', 'gate']);
+    if (!boundaries.some(name => caps.byRole.boundary_det?.classes.has(name))) return '缺少边界检测类别';
   }
-  for (const cls of meta.requiredClasses) {
-    const ok = meta.requiredModels.some((role) => caps.byRole[role]?.classes.has(cls));
-    if (!ok) return `缺少模型类别：${cls}`;
-  }
-  for (const label of meta.requiredLabels) {
-    const ok = meta.requiredModels.some((role) => caps.byRole[role]?.labels.has(label));
-    if (!ok) return `动作模型缺少标签：${label}`;
+  for (const cls of classes) if (!has(cls)) return '缺少模型类别 ' + cls;
+  if (!pose) for (const label of meta.requiredLabels) {
+    if (!roles.some(role => caps.byRole[role]?.labels.has(label))) return '动作模型缺少标签 ' + label;
   }
   return null;
 }

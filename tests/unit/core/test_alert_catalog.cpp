@@ -67,8 +67,11 @@ json graphWith(const json& models, const json& alert) {
     json nodes = json::array();
     if (models.is_array()) for (const auto& m : models) nodes.push_back(m);
     else nodes.push_back(models);
+    json edges = json::array();
+    for (const auto& node : nodes)
+        edges.push_back({{"from", node.at("id")}, {"to", alert.at("id")}});
     nodes.push_back(alert);
-    return json{{"nodes", nodes}, {"edges", json::array()}};
+    return json{{"nodes", nodes}, {"edges", edges}};
 }
 
 } // namespace
@@ -110,4 +113,32 @@ TEST(AlertCatalogTest, CatalogCoversEveryRule) {
     auto jsonCatalog = alertCatalogJson();
     EXPECT_EQ(jsonCatalog["categories"].size(), alertCategories().size());
     EXPECT_EQ(jsonCatalog["rules"].size(), alertRules().size());
+}
+
+TEST(AlertCatalogTest, NineClassAliasesAndTrackingDependencies) {
+    auto model = personModel();
+    auto& labels = model["params"]["detector_config"]["model_class_names"];
+    labels[3] = "uniform";
+    labels[6] = "down";
+    EXPECT_TRUE(validateAlertBindings(graphWith(model, alertNode({"fall_down","missing_work_clothes"}))).ok);
+    for (auto rule : {"falling", "moving_phone_call", "unlicensed_verdor", "photographer"})
+        EXPECT_FALSE(validateAlertBindings(graphWith(model, alertNode({rule}))).ok);
+    auto tracker = modelNode("trk", "tracker", json::object());
+    auto graph = graphWith(json::array({model,tracker}), alertNode({"falling"}));
+    graph["edges"] = json::parse(R"([{"from":"person","to":"alert1"}])");
+    EXPECT_FALSE(validateAlertBindings(graph).ok);
+    graph["edges"] = json::parse(R"([{"from":"person","to":"trk"},{"from":"trk","to":"alert1"}])");
+    EXPECT_TRUE(validateAlertBindings(graph).ok);
+    auto action = alertNode({"climbing"});
+    action["params"]["rules"][0]["params"]["action_recongnition_mode"] = "pose";
+    EXPECT_FALSE(validateAlertBindings(graphWith(json::array({model,tracker,actionModel()}),action)).ok);
+    EXPECT_TRUE(validateAlertBindings(graphWith(json::array({model,tracker,modelNode("pose","pose_infer",json::object())}),action)).ok);
+}
+
+TEST(AlertCatalogTest, DisconnectedGraphDoesNotGrantModelCapabilities) {
+    auto graph = graphWith(personModel(), alertNode({"person_intrusion"}));
+    graph["edges"] = json::array();
+    EXPECT_FALSE(validateAlertBindings(graph).ok);
+    graph.erase("edges");
+    EXPECT_FALSE(validateAlertBindings(graph).ok);
 }

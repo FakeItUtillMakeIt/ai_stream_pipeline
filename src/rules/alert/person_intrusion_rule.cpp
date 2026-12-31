@@ -54,7 +54,7 @@ namespace ai_stream
             std::vector<int> person_track_ids;
             for (const auto &detection : packet->detections)
             {
-                if (detection.class_name != "person")
+                if (!core::isHuman(detection.class_name))
                 {
                     continue;
                 }

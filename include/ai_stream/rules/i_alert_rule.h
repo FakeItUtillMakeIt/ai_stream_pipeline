@@ -37,6 +37,7 @@ namespace ai_stream
             virtual int getAlarmCode() const { return has_alarm_code_ ? alarm_code_ : static_cast<int>(getType()); }
             virtual AlertType getType() const = 0;
             virtual AlertItemType getAlertItemType() const = 0;
+            virtual bool requiresHumanFrame() const { return false; }
             virtual void reset() = 0;
             virtual nlohmann::json getStatistics() const = 0;
             virtual RuleStatus rule_logic(
